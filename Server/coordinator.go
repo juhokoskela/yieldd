@@ -426,6 +426,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		if local != nil && !l.CleanupIntent && (local.Phase == localOffered || local.Phase == localDeclined) &&
 			(!c.demandRetryAt.IsZero() || localCleanupInconclusive || (!surplus[name] && completed && !provisioningPaused)) {
+			if localCleanupInconclusive && c.demandRetryAt.IsZero() {
+				// Suppress immediate offer-expiry wakeups in the event loop until the next cleanup retry.
+				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			}
 			continue
 		}
 		if local != nil && l.CleanupIntent && time.Now().Before(c.hostedCleanupRetry[name]) {

@@ -882,4 +882,73 @@ func TestInconclusiveBusyCleanupBlocksSiblingExpiredOfferConversionInBothOrders(
 			}
 		})
 	}
+
+	t.Run("event_loop_spaces_inconclusive_cleanup_with_expired_sibling_offer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := concurrentFixture(t, 2)
+			issued := issueLocal(t, c, 0, 2)
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+				t.Fatal(err)
+			}
+			offer := c.device.pollNow(1)
+			if offer == nil {
+				t.Fatal("expected offer on slot 1")
+			}
+			c.state.Leases[issued.Runner].CleanupIntent = true
+			c.state.Leases[issued.Runner].Local.JobStarted = false
+			c.state.Leases[offer.Runner].Local.Expires = time.Now().Add(-time.Second)
+
+			w.busy = true
+			w.assignedJobs = 1
+			rec := &recordingBusyErrorAPI{bootstrapAPI: w, err: &apiError{status: 503}}
+			c.bootstrap = rec
+
+			ctx, cancel := context.WithCancel(t.Context())
+			loop := newCoordinatorLoop(ctx, c)
+			if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			startLoops(t, cancel, []*coordinatorLoop{loop})
+			if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				time.Sleep(cleanupRetryDelay)
+				synctest.Wait()
+			}
+			rec.mu.Lock()
+			attempts := append([]time.Time(nil), rec.attempts...)
+			rec.mu.Unlock()
+			if len(attempts) != 3 {
+				t.Fatalf("expected exactly 3 spaced busy-check attempts (initial + 2 intervals), got %d (%v)", len(attempts), attempts)
+			}
+			for i := 1; i < len(attempts); i++ {
+				if gap := attempts[i].Sub(attempts[i-1]); gap < cleanupRetryDelay {
+					t.Fatalf("expired sibling offer caused tight retry loop: gap=%v < %v", gap, cleanupRetryDelay)
+				}
+			}
+			if w.dispatched != 0 {
+				t.Fatalf("expected zero hosted dispatches while cleanup stayed inconclusive, got %d", w.dispatched)
+			}
+		})
+	})
+}
+
+type recordingBusyErrorAPI struct {
+	bootstrapAPI
+	mu       sync.Mutex
+	err      error
+	attempts []time.Time
+}
+
+func (r *recordingBusyErrorAPI) runnerBusy(ctx context.Context, name string, runnerID int) (bool, error) {
+	r.mu.Lock()
+	r.attempts = append(r.attempts, time.Now())
+	err := r.err
+	r.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return r.bootstrapAPI.runnerBusy(ctx, name, runnerID)
 }
