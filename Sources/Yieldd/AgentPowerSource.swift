@@ -17,7 +17,7 @@ struct HostPowerStatus: Codable, Equatable, Sendable {
     static let unknown = HostPowerStatus(source: .unknown, batteryPercent: nil, lowPowerMode: false, drainingOnAC: false)
 }
 
-final class AgentPowerSource: @unchecked Sendable {
+final class AgentPowerSource: Sendable {
     static let system = AgentPowerSource(
         notifications: [kIOPSNotifyPowerSource, kIOPSNotifyTimeRemaining],
         refreshTTL: 10,
@@ -31,12 +31,12 @@ final class AgentPowerSource: @unchecked Sendable {
     }
 
     private let state: OSAllocatedUnfairLock<CachedState>
+    private let refreshLock = NSLock()
     private let tokens: [Int32]
     private let refreshTTL: TimeInterval?
     private let observeLowPowerMode: Bool
     private let currentTime: @Sendable () -> TimeInterval
     private let readStatus: @Sendable () -> HostPowerStatus
-    private var lowPowerObserver: (any NSObjectProtocol)?
 
     convenience init(notification: String, read: @escaping @Sendable () -> Bool) {
         self.init(
@@ -60,35 +60,23 @@ final class AgentPowerSource: @unchecked Sendable {
         self.currentTime = currentTime
         state = OSAllocatedUnfairLock(initialState: CachedState(status: .unknown, updatedAt: -.infinity))
         let queue = DispatchQueue(label: "dev.yieldd.agent.power")
+        let refreshCache: @Sendable () -> Void = { [state, readStatus, currentTime] in
+            let current = readStatus()
+            let now = currentTime()
+            state.withLock { $0 = CachedState(status: current, updatedAt: now) }
+        }
         var registered: [Int32] = []
         for name in notifications {
             var registration: Int32 = 0
-            let result = notify_register_dispatch(name, &registration, queue) { [state] _ in
-                let current = readStatus()
-                let now = currentTime()
-                state.withLock { $0 = CachedState(status: current, updatedAt: now) }
+            let result = notify_register_dispatch(name, &registration, queue) { _ in
+                refreshCache()
             }
             if result == NOTIFY_STATUS_OK {
                 registered.append(registration)
             }
         }
         tokens = registered
-        queue.sync {
-            let current = readStatus()
-            let now = currentTime()
-            state.withLock { $0 = CachedState(status: current, updatedAt: now) }
-        }
-        if observeLowPowerMode {
-            lowPowerObserver = NotificationCenter.default.addObserver(
-                forName: .NSProcessInfoPowerStateDidChange,
-                object: nil,
-                queue: nil
-            ) { [state] _ in
-                let current = readStatus()
-                let now = currentTime()
-                state.withLock { $0 = CachedState(status: current, updatedAt: now) }
-            }
-        }
+        queue.sync(execute: refreshCache)
     }
 
     func status() -> HostPowerStatus {
@@ -99,9 +87,17 @@ final class AgentPowerSource: @unchecked Sendable {
         } else if let refreshTTL {
             let cached = state.withLock { $0 }
             if now - cached.updatedAt >= refreshTTL {
-                let refreshed = readStatus()
-                state.withLock { $0 = CachedState(status: refreshed, updatedAt: now) }
-                base = refreshed
+                // Serialize TTL refreshes so concurrent callers do not stampede powerd.
+                base = refreshLock.withLock {
+                    let latest = state.withLock { $0 }
+                    let checkNow = currentTime()
+                    if checkNow - latest.updatedAt < refreshTTL {
+                        return latest.status
+                    }
+                    let refreshed = readStatus()
+                    state.withLock { $0 = CachedState(status: refreshed, updatedAt: checkNow) }
+                    return refreshed
+                }
             } else {
                 base = cached.status
             }
@@ -125,7 +121,6 @@ final class AgentPowerSource: @unchecked Sendable {
 
     deinit {
         for token in tokens { notify_cancel(token) }
-        if let lowPowerObserver { NotificationCenter.default.removeObserver(lowPowerObserver) }
     }
 
     private static func readSystemPowerStatus() -> HostPowerStatus {
@@ -143,17 +138,22 @@ final class AgentPowerSource: @unchecked Sendable {
             source = .unknown
         }
         var percent: Int?
+        var hasInternalBattery = false
         if let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
             for item in list {
-                guard let desc = IOPSGetPowerSourceDescription(info, item)?.takeUnretainedValue() as? [String: Any],
-                      let current = desc[kIOPSCurrentCapacityKey] as? Int,
-                      let maxCap = desc[kIOPSMaxCapacityKey] as? Int,
-                      maxCap > 0 else { continue }
-                percent = max(0, min(100, (current * 100) / maxCap))
-                break
+                guard let desc = IOPSGetPowerSourceDescription(info, item)?.takeUnretainedValue() as? [String: Any] else { continue }
+                if (desc[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType {
+                    hasInternalBattery = true
+                }
+                if percent == nil,
+                   let current = desc[kIOPSCurrentCapacityKey] as? Int,
+                   let maxCap = desc[kIOPSMaxCapacityKey] as? Int,
+                   maxCap > 0 {
+                    percent = max(0, min(100, (current * 100) / maxCap))
+                }
             }
         }
-        let drainingOnAC = source == .ac && isSmartBatteryDraining()
+        let drainingOnAC = source == .ac && hasInternalBattery && isSmartBatteryDraining()
         return HostPowerStatus(source: source, batteryPercent: percent, lowPowerMode: lowPower, drainingOnAC: drainingOnAC)
     }
 

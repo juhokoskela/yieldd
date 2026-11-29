@@ -16,6 +16,8 @@ type deviceSlot struct {
 	runner         string
 	offer          *deviceOffer
 	lease          localLease
+	polling        bool
+	recheck        bool
 	changed        chan struct{}
 }
 
@@ -46,6 +48,21 @@ func (q *deviceQueue) wait(owner string) {
 		q.waiting = append(q.waiting, owner)
 	}
 	q.wakeNext()
+}
+
+func (q *deviceQueue) canClaim(owner string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.waiting) != 0 && q.waiting[0] != owner {
+		return false
+	}
+	now := time.Now()
+	for i := range q.slots {
+		if q.slots[i].idle(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func (q *deviceQueue) claim(owner, runner string) (int, bool) {
@@ -123,20 +140,45 @@ func (q *deviceQueue) clearAvailability(index int) {
 	}
 }
 
-func (q *deviceQueue) slotIdle(index int) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.slots[index].idle(time.Now())
-}
-
 func (q *deviceQueue) expireAllAvailability() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i := range q.slots {
-		if q.slots[i].owner == "" {
-			q.slots[i].availableUntil = time.Time{}
+		slot := &q.slots[i]
+		if slot.owner == "" {
+			slot.availableUntil = time.Time{}
+			if slot.polling {
+				// Wake any live long-poll with 204 so a healthy sibling slot immediately
+				// re-polls and re-advertises itself, while a dead/sleeping Mac stays quiet.
+				slot.recheck = true
+				select {
+				case slot.changed <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}
+}
+
+func (q *deviceQueue) setPolling(index int, active bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot := &q.slots[index]
+	slot.polling = active
+	if !active {
+		slot.recheck = false
+	}
+}
+
+func (q *deviceQueue) consumeRecheck(index int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot := &q.slots[index]
+	if !slot.recheck {
+		return false
+	}
+	slot.recheck = false
+	return true
 }
 
 func (q *deviceQueue) update(s *state) {
@@ -153,15 +195,25 @@ func (q *deviceQueue) publish(s *state) {
 		}
 		previousOffer, previousLease := slot.offer, slot.lease
 		slot.offer = nil
+		released := false
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
+			released = true
 			slot.releasedOwner = slot.owner
 			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
+			if slot.polling {
+				// A live long-poll is already waiting on this slot after async cleanup;
+				// make it immediately claimable and wake the queue.
+				slot.availableUntil = time.Now().Add(availabilityLifetime)
+				q.wakeNext()
+				q.redrive(slot.releasedOwner)
+				slot.releasedOwner = ""
+			}
 		} else if !l.CleanupIntent && l.Local.Phase == localOffered {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
-		if (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
+		if (released && slot.polling) || (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
 			select {
 			case slot.changed <- struct{}{}:
 			default:
@@ -219,6 +271,8 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 	if request.DeviceID == "" || request.DeviceID != d.device {
 		return nil, &deviceError{status: http.StatusForbidden, message: "device identity does not match"}
 	}
+	d.queue.setPolling(request.Slot, true)
+	defer d.queue.setPolling(request.Slot, false)
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 	for {
@@ -236,6 +290,9 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 		case <-timer.C:
 			return nil, nil
 		case <-d.queue.slots[request.Slot].changed:
+			if d.queue.consumeRecheck(request.Slot) {
+				return nil, nil
+			}
 		}
 	}
 }

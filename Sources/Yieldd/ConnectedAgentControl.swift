@@ -87,6 +87,32 @@ struct AgentControlSnapshot: Codable, Equatable, Sendable {
         self.hostPower = hostPower
         self.thermalState = thermalState
     }
+
+    func hasVisibleChanges(from previous: AgentControlSnapshot) -> Bool {
+        version != previous.version
+            || instanceID != previous.instanceID
+            || resumeGeneration != previous.resumeGeneration
+            || paused != previous.paused
+            || ready != previous.ready
+            || activeAssignments != previous.activeAssignments
+            || phase != previous.phase
+            || server != previous.server
+            || deviceID != previous.deviceID
+            || memory != previous.memory
+            || workers != previous.workers
+            || lastError != previous.lastError
+            || pauseOnBattery != previous.pauseOnBattery
+            || pausedByBattery != previous.pausedByBattery
+            || manuallyPaused != previous.manuallyPaused
+            || admissionReasons != previous.admissionReasons
+            || pausedUntil != previous.pausedUntil
+            || meetingMode != previous.meetingMode
+            || meetingModeUntil != previous.meetingModeUntil
+            || meetingModeCPUs != previous.meetingModeCPUs
+            || meetingModeConfiguredCPUs != previous.meetingModeConfiguredCPUs
+            || hostPower != previous.hostPower
+            || thermalState != previous.thermalState
+    }
 }
 
 struct AgentControlRequest: Codable, Equatable, Sendable {
@@ -124,10 +150,12 @@ private struct AgentPersistedPolicy: Codable, Equatable {
 struct AgentSlotControlHandler: Sendable {
     let abort: @Sendable (ConnectedExecutionError, String?) -> Bool
     let severNetwork: @Sendable (DispatchTime) -> Void
-    let applyCPUQuota: @Sendable (Int, String?) -> Void
+    let applyCPUQuota: @Sendable (String?, @escaping @Sendable () -> Int?) -> Void
 }
 
 /// Shared sleep/wake coordination used by both the installed agent control and foreground `yieldd connect`.
+/// Owns its own short-held lock (never held across disk I/O, IPC, or power queries) so
+/// `kIOMessageSystemWillSleep` can latch aborts and sever relays without waiting on policy/disk locks.
 final class ConnectedSleepCoordinator: @unchecked Sendable {
     static let wakeHoldDownDuration: TimeInterval = 30
     private let lock = NSLock()
@@ -135,9 +163,18 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
     private var sleeping = false
     private var wakeHoldDownUntil: Date?
     private var handlers: [String: AgentSlotControlHandler] = [:]
+    private var onWillSleepStateChanged: (@Sendable () -> Void)?
+    private var onDidWakeStateChanged: (@Sendable () -> Void)?
 
     init(currentDate: @escaping @Sendable () -> Date = Date.init) {
         self.currentDate = currentDate
+    }
+
+    func setStateCallbacks(onWillSleep: (@Sendable () -> Void)?, onDidWake: (@Sendable () -> Void)?) {
+        lock.withLock {
+            onWillSleepStateChanged = onWillSleep
+            onDidWakeStateChanged = onDidWake
+        }
     }
 
     func register(worker: String, handler: AgentSlotControlHandler) {
@@ -148,36 +185,51 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
         lock.withLock { _ = handlers.removeValue(forKey: worker) }
     }
 
-    func isPausedForWake() -> Bool {
+    func handler(for worker: String) -> AgentSlotControlHandler? {
+        lock.withLock { handlers[worker] }
+    }
+
+    func sleepState(now: Date) -> (sleeping: Bool, wakeHoldDownUntil: Date?, clearedWakeHoldDown: Bool) {
         lock.withLock {
-            if sleeping { return true }
-            guard let until = wakeHoldDownUntil else { return false }
-            if currentDate() >= until {
+            if sleeping { return (true, nil, false) }
+            guard let until = wakeHoldDownUntil else { return (false, nil, false) }
+            if now >= until {
                 wakeHoldDownUntil = nil
-                return false
+                return (false, nil, true)
             }
-            return true
+            return (false, until, false)
         }
+    }
+
+    func isPausedForWake() -> Bool {
+        let state = sleepState(now: currentDate())
+        return state.sleeping || state.wakeHoldDownUntil != nil
     }
 
     func beginAssignment() -> Bool {
         !isPausedForWake()
     }
 
+    /// Invoked inside `kIOMessageSystemWillSleep` (strictly <= 1.5s budget before `IOAllowPowerChange`).
     func handleSystemWillSleep() {
-        let activeHandlers: [AgentSlotControlHandler] = lock.withLock {
+        let (activeHandlers, callback): ([AgentSlotControlHandler], (@Sendable () -> Void)?) = lock.withLock {
             sleeping = true
             wakeHoldDownUntil = nil
-            return Array(handlers.values)
+            return (Array(handlers.values), onWillSleepStateChanged)
         }
         Self.abortAndSever(activeHandlers)
+        callback?()
     }
 
+    /// Invoked on `kIOMessageSystemHasPoweredOn` to enforce flap damping before new admissions.
     func handleSystemDidWake() {
-        lock.withLock {
+        SystemPowerMonitor.invalidateDarkWakeCache()
+        let callback: (@Sendable () -> Void)? = lock.withLock {
             sleeping = false
             wakeHoldDownUntil = currentDate().addingTimeInterval(Self.wakeHoldDownDuration)
+            return onDidWakeStateChanged
         }
+        callback?()
     }
 
     static func abortAndSever(_ handlers: [AgentSlotControlHandler]) {
@@ -204,8 +256,10 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
 
 // The lock serializes admission with pause/meeting/reclaim and owns the assignment set.
 final class ConnectedAgentControl: @unchecked Sendable {
-    static let wakeHoldDownDuration: TimeInterval = 30
+    static let wakeHoldDownDuration: TimeInterval = ConnectedSleepCoordinator.wakeHoldDownDuration
     static let thermalHoldDownDuration: TimeInterval = 10 * 60
+
+    let sleepCoordinator: ConnectedSleepCoordinator
 
     private let lock = NSLock()
     private let quotaQueue = DispatchQueue(label: "dev.yieldd.agent.quota", qos: .userInitiated)
@@ -226,8 +280,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private var meetingMode: Bool
     private var meetingModeUntil: Date?
     private var meetingModeCPUs: Int
-    private var sleeping = false
-    private var wakeHoldDownUntil: Date?
     private var thermalHoldDownUntil: Date?
     private var thermalCappedToTwo = false
     private var policyTimer: DispatchSourceTimer?
@@ -241,7 +293,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private let deviceID: String?
     private var memory: RunnerMemoryAdmission?
     private var workers: [String: AgentWorkerStatus] = [:]
-    private var slotHandlers: [String: AgentSlotControlHandler] = [:]
     private var lastError: AgentReportedError?
     private var thermalObserver: (any NSObjectProtocol)?
 
@@ -266,6 +317,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
          currentDate: @escaping @Sendable () -> Date = Date.init,
          hardwareProfile: HostHardwareProfile = .current,
          notificationName: String? = agentStateChangedNotification) {
+        sleepCoordinator = ConnectedSleepCoordinator(currentDate: currentDate)
         server = configuration?.server.absoluteString
         deviceID = configuration?.deviceID
         pauseFile = directory.appendingPathComponent("connected-agent.paused")
@@ -281,11 +333,19 @@ final class ConnectedAgentControl: @unchecked Sendable {
         pauseOnBattery = Darwin.lstat(batteryPolicyFile.path, &info) == 0 || errno != ENOENT
         paused = Darwin.lstat(pauseFile.path, &info) == 0 || errno != ENOENT
         let persisted = Self.loadPolicy(at: policyFile)
-        pausedUntil = persisted?.pausedUntil
+        pausedUntil = paused ? persisted?.pausedUntil : nil
         meetingMode = persisted?.meetingMode ?? false
         meetingModeUntil = persisted?.meetingModeUntil
         let configuredCPUs = persisted?.meetingModeCPUs ?? hardwareProfile.defaultMeetingModeCPUs
         meetingModeCPUs = configuredCPUs == 4 ? 4 : 2
+        sleepCoordinator.setStateCallbacks(
+            onWillSleep: { [weak self] in
+                self?.notifyStateChanged()
+            },
+            onDidWake: { [weak self] in
+                self?.reconcilePolicies(forceTimerReschedule: true, notifyAlways: true)
+            }
+        )
         if notificationName != nil {
             thermalObserver = NotificationCenter.default.addObserver(
                 forName: ProcessInfo.thermalStateDidChangeNotification,
@@ -296,7 +356,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             }
         }
         lock.withLock {
-            reschedulePolicyTimerUnlocked(now: currentDate())
+            reschedulePolicyTimerUnlocked(now: currentDate(), force: true)
         }
     }
 
@@ -308,66 +368,69 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     var snapshot: AgentControlSnapshot {
-        let (result, actions, stateChanged) = lock.withLock { () -> (AgentControlSnapshot, [@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
-            var stateChanged = false
-            let snap = snapshotUnlocked(quotaActions: &actions, stateChanged: &stateChanged)
-            return (snap, actions, stateChanged)
+        let power = powerStatus()
+        let thermal = thermalStateProvider()
+        let darkWake = isDarkWakeProvider()
+        return withPolicyLock { syncQuotas, stateChanged in
+            snapshotUnlocked(power: power, thermal: thermal, darkWake: darkWake,
+                             syncQuotas: &syncQuotas, stateChanged: &stateChanged)
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
-        return result
     }
 
     var isPaused: Bool {
-        let (paused, actions, stateChanged) = lock.withLock { () -> (Bool, [@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
-            var stateChanged = false
-            let result = isPausedUnlocked(
+        let power = powerStatus()
+        let thermal = thermalStateProvider()
+        let darkWake = isDarkWakeProvider()
+        return withPolicyLock { syncQuotas, stateChanged in
+            isPausedUnlocked(
                 now: currentDate(),
-                power: powerStatus(),
-                thermal: thermalStateProvider(),
-                darkWake: isDarkWakeProvider(),
-                quotaActions: &actions,
+                power: power,
+                thermal: thermal,
+                darkWake: darkWake,
+                syncQuotas: &syncQuotas,
                 stateChanged: &stateChanged
             )
-            return (result, actions, stateChanged)
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
-        return paused
     }
 
     var effectiveLinuxCPUs: Int {
-        let (cpus, actions, stateChanged) = lock.withLock { () -> (Int, [@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
+        let thermal = thermalStateProvider()
+        return withPolicyLock { syncQuotas, stateChanged in
             let now = currentDate()
-            let thermal = thermalStateProvider()
-            let expired = expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            guard meetingMode else { return (AppleContainerBackend.virtualCPUs, actions, expired) }
-            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            let target = thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
-            return (target, actions, expired || thermalChanged)
+            if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
+                stateChanged = true
+            }
+            guard meetingMode else { return AppleContainerBackend.virtualCPUs }
+            if updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
+                stateChanged = true
+            }
+            return thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
-        return cpus
+    }
+
+    /// Resolves the authoritative target vCPU count for an active Linux worker.
+    /// Intended to be called from inside the backend's serialized quota lock so
+    /// concurrent startup and live policy transitions never write stale values out of order.
+    func resolveLinuxCPUs(worker: String, expectedRunner: String?) -> Int? {
+        lock.withLock {
+            guard assignments.contains(worker) else { return nil }
+            if let expectedRunner, workers[worker]?.runner != expectedRunner { return nil }
+            if !meetingMode { return AppleContainerBackend.virtualCPUs }
+            return thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+        }
     }
 
     /// Re-evaluates timed pauses, Meeting Mode expiry, and thermal state transitions,
     /// pushing any required CPU quota adjustments to active Linux runners.
-    func reconcilePolicies() {
-        let (actions, stateChanged) = lock.withLock { () -> ([@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
+    func reconcilePolicies(forceTimerReschedule: Bool = false, notifyAlways: Bool = false) {
+        let thermal = thermalStateProvider()
+        withPolicyLock { syncQuotas, stateChanged in
             let now = currentDate()
-            let thermal = thermalStateProvider()
-            let expired = expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            reschedulePolicyTimerUnlocked(now: now)
-            return (actions, expired || thermalChanged)
+            let expired = expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
+            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
+            reschedulePolicyTimerUnlocked(now: now, force: forceTimerReschedule)
+            stateChanged = notifyAlways || expired || thermalChanged
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
     }
 
     func starting() {
@@ -396,11 +459,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     func registerSlotHandler(worker: String, handler: AgentSlotControlHandler) {
-        lock.withLock { slotHandlers[worker] = handler }
+        sleepCoordinator.register(worker: worker, handler: handler)
     }
 
     func unregisterSlotHandler(worker: String) {
-        lock.withLock { _ = slotHandlers.removeValue(forKey: worker) }
+        sleepCoordinator.unregister(worker: worker)
     }
 
     func recovering(_ leases: [ConnectedLease]) {
@@ -453,8 +516,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
             let stateChanged = workers[worker]?.connection != state
             workers[worker]?.connection = state
             if state == .connected { workers[worker]?.lastContactAt = currentDate() }
-            if let error { lastError = AgentReportedError(message: error, occurredAt: currentDate()) }
-            return stateChanged || error != nil
+            var errorChanged = false
+            if let error {
+                let bounded = String(error.prefix(2_048))
+                errorChanged = lastError?.message != bounded
+                lastError = AgentReportedError(message: bounded, occurredAt: currentDate())
+            }
+            return stateChanged || errorChanged
         }
         if changed { notifyStateChanged() }
     }
@@ -491,73 +559,46 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     /// Invoked inside `kIOMessageSystemWillSleep` (strictly <= 1.5s budget before `IOAllowPowerChange`).
     func handleSystemWillSleep() {
-        let handlers: [AgentSlotControlHandler] = lock.withLock {
-            let now = currentDate()
-            sleeping = true
-            wakeHoldDownUntil = nil
-            reschedulePolicyTimerUnlocked(now: now)
-            return Array(slotHandlers.values)
-        }
-        ConnectedSleepCoordinator.abortAndSever(handlers)
-        notifyStateChanged()
+        sleepCoordinator.handleSystemWillSleep()
     }
 
     /// Invoked on `kIOMessageSystemHasPoweredOn` to enforce flap damping before new admissions.
     func handleSystemDidWake() {
-        let (actions, stateChanged) = lock.withLock { () -> ([@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
-            let now = currentDate()
-            sleeping = false
-            wakeHoldDownUntil = now.addingTimeInterval(Self.wakeHoldDownDuration)
-            let thermal = thermalStateProvider()
-            _ = expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            scheduledTimerDeadline = nil
-            reschedulePolicyTimerUnlocked(now: now)
-            return (actions, true)
-        }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
+        sleepCoordinator.handleSystemDidWake()
     }
 
     func canPoll(platform: RunnerPlatform) -> Bool {
-        let (allowed, actions, stateChanged) = lock.withLock { () -> (Bool, [@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
-            var stateChanged = false
+        let power = powerStatus()
+        let thermal = thermalStateProvider()
+        let darkWake = isDarkWakeProvider()
+        return withPolicyLock { syncQuotas, stateChanged in
             let now = currentDate()
-            let power = powerStatus()
-            let thermal = thermalStateProvider()
-            let darkWake = isDarkWakeProvider()
             guard !isPausedUnlocked(now: now, power: power, thermal: thermal, darkWake: darkWake,
-                                    quotaActions: &actions, stateChanged: &stateChanged) else {
-                return (false, actions, stateChanged)
+                                    syncQuotas: &syncQuotas, stateChanged: &stateChanged) else {
+                return false
             }
             if meetingMode {
-                if platform == .macOS { return (false, actions, stateChanged) }
-                if assignments.count >= 1 { return (false, actions, stateChanged) }
+                if platform == .macOS { return false }
+                if assignments.count >= 1 { return false }
             }
-            return (true, actions, stateChanged)
+            return true
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
-        return allowed
     }
 
     func beginAssignment(worker: String, platform: RunnerPlatform? = nil, offer: ConnectedOffer? = nil) -> Bool {
         let resolvedPlatform = platform ?? (worker.hasPrefix("macOS-") ? .macOS : .linux)
-        let (allowed, actions, stateChanged) = lock.withLock { () -> (Bool, [@Sendable () -> Void], Bool) in
-            var actions: [@Sendable () -> Void] = []
-            var stateChanged = false
+        let power = powerStatus()
+        let thermal = thermalStateProvider()
+        let darkWake = isDarkWakeProvider()
+        return withPolicyLock { syncQuotas, stateChanged in
             let now = currentDate()
-            let power = powerStatus()
-            let thermal = thermalStateProvider()
-            let darkWake = isDarkWakeProvider()
             guard phase == .ready, !isPausedUnlocked(now: now, power: power, thermal: thermal, darkWake: darkWake,
-                                                     quotaActions: &actions, stateChanged: &stateChanged) else {
-                return (false, actions, stateChanged)
+                                                     syncQuotas: &syncQuotas, stateChanged: &stateChanged) else {
+                return false
             }
             if meetingMode {
                 // Meeting mode atomically caps total active slots across both platforms to 1 Linux guest.
-                guard resolvedPlatform == .linux, assignments.isEmpty else { return (false, actions, stateChanged) }
+                guard resolvedPlatform == .linux, assignments.isEmpty else { return false }
             }
             precondition(!assignments.contains(worker))
             assignments.insert(worker)
@@ -569,11 +610,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 workers[worker]?.workflowRunID = nil
                 workers[worker]?.reclaiming = nil
             }
-            return (true, actions, true)
+            stateChanged = true
+            return true
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
-        return allowed
     }
 
     func finishAssignment(worker: String) {
@@ -601,14 +640,23 @@ final class ConnectedAgentControl: @unchecked Sendable {
         } else {
             parsed = AgentControlRequest(action: command)
         }
+        let power = powerStatus()
+        let thermal = thermalStateProvider()
+        let darkWake = isDarkWakeProvider()
         var abortActions: [@Sendable () -> Void] = []
-        var quotaActions: [@Sendable () -> Void] = []
-        var stateChanged = parsed.action != "status"
-        let snapshot = try lock.withLock { () throws -> AgentControlSnapshot in
+        var syncQuotas = false
+        var stateChanged = false
+        defer {
+            // Latch fast in-memory aborts synchronously before returning the control reply,
+            // and always flush any timer-expiry quota restores/notifications even if the command threw.
+            for action in abortActions { action() }
+            if syncQuotas { syncLinuxQuotas() }
+            if stateChanged { notifyStateChanged() }
+        }
+        return try lock.withLock { () throws -> AgentControlSnapshot in
             let now = currentDate()
-            let thermal = thermalStateProvider()
             let wasMeetingModeBeforeExpiry = meetingMode
-            if expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &quotaActions) {
+            if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true
             }
             switch parsed.action {
@@ -633,8 +681,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 try setManualPauseUnlocked(enabled: true, until: parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) })
                 for id in assignments {
                     workers[id]?.reclaiming = true
-                    if let handler = slotHandlers[id] {
-                        abortActions.append { _ = handler.abort(.reclaimed, nil) }
+                    let runner = workers[id]?.runner
+                    if let handler = sleepCoordinator.handler(for: id) {
+                        abortActions.append { _ = handler.abort(.reclaimed, runner) }
                     }
                 }
             case "abort-job":
@@ -645,10 +694,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     throw AgentControlError.rejected("That job is no longer running on \(worker).")
                 }
                 workers[worker]?.reclaiming = true
-                if let handler = slotHandlers[worker] {
+                if let handler = sleepCoordinator.handler(for: worker) {
                     abortActions.append { _ = handler.abort(.reclaimed, runner) }
                 }
             case "meeting-mode":
+                guard parsed.enabled != nil || parsed.cpus != nil else {
+                    throw AgentControlError.invalidRequest
+                }
                 let nextCPUs: Int
                 if let cpus = parsed.cpus {
                     guard cpus == 2 || cpus == 4 else { throw AgentControlError.invalidRequest }
@@ -672,13 +724,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     } else {
                         nextUntil = nil
                     }
-                } else if parsed.cpus != nil {
+                } else {
                     // CPU-only update from Settings preserves current enabled state and timer.
                     nextEnabled = meetingMode
                     nextUntil = meetingModeUntil
-                } else {
-                    nextEnabled = !meetingMode
-                    nextUntil = nextEnabled ? parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } : nil
                 }
                 var nextThermalCapped = (wasMeetingMode && nextEnabled) ? thermalCappedToTwo : false
                 var nextThermalHoldDown = (wasMeetingMode && nextEnabled) ? thermalHoldDownUntil : nil
@@ -699,103 +748,119 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 meetingModeCPUs = nextCPUs
                 thermalCappedToTwo = nextThermalCapped
                 thermalHoldDownUntil = nextThermalHoldDown
-                // Replace any earlier timer-expiry quota actions with the single authoritative target.
-                quotaActions.removeAll()
                 if wasMeetingMode || nextEnabled {
-                    let effectiveTarget = nextEnabled ? (nextThermalCapped ? min(nextCPUs, 2) : nextCPUs) : AppleContainerBackend.virtualCPUs
-                    appendLinuxCPUQuotaActionsUnlocked(targetCPUs: effectiveTarget, to: &quotaActions)
+                    syncQuotas = true
                 }
             case "status": break
             default: throw AgentControlError.invalidRequest
             }
+            if parsed.action != "status" {
+                stateChanged = true
+            }
             reschedulePolicyTimerUnlocked(now: now)
-            return snapshotUnlocked(quotaActions: &quotaActions, stateChanged: &stateChanged)
-        }
-        // Latch fast in-memory aborts synchronously before returning the control reply.
-        for action in abortActions { action() }
-        dispatchQuotaActions(quotaActions)
-        if stateChanged { notifyStateChanged() }
-        return snapshot
-    }
-
-    private func dispatchQuotaActions(_ actions: [@Sendable () -> Void]) {
-        guard !actions.isEmpty else { return }
-        quotaQueue.async {
-            for action in actions { action() }
+            return snapshotUnlocked(power: power, thermal: thermal, darkWake: darkWake,
+                                    syncQuotas: &syncQuotas, stateChanged: &stateChanged)
         }
     }
 
-    private func appendLinuxCPUQuotaActionsUnlocked(targetCPUs: Int, to actions: inout [@Sendable () -> Void]) {
-        for (id, status) in workers where status.platform == .linux && assignments.contains(id) {
-            if let handler = slotHandlers[id] {
-                let runner = status.runner
-                actions.append { [weak self] in
-                    guard let self else { return }
-                    // Re-read the latest authoritative CPU target under lock so concurrent
-                    // policy updates can never apply an older value out of order.
-                    let latestTarget: Int? = self.lock.withLock {
-                        guard self.assignments.contains(id), self.workers[id]?.runner == runner else {
-                            return nil
-                        }
-                        if !self.meetingMode { return AppleContainerBackend.virtualCPUs }
-                        return self.thermalCappedToTwo ? min(self.meetingModeCPUs, 2) : self.meetingModeCPUs
-                    }
-                    guard let latestTarget else { return }
-                    handler.applyCPUQuota(latestTarget, runner)
+    private func withPolicyLock<T>(_ body: (inout Bool, inout Bool) throws -> T) rethrows -> T {
+        var syncQuotas = false
+        var stateChanged = false
+        defer {
+            if syncQuotas { syncLinuxQuotas() }
+            if stateChanged { notifyStateChanged() }
+        }
+        return try lock.withLock {
+            try body(&syncQuotas, &stateChanged)
+        }
+    }
+
+    private func syncLinuxQuotas() {
+        let targets: [(worker: String, runner: String?, handler: AgentSlotControlHandler)] = lock.withLock {
+            workers.compactMap { id, status in
+                guard status.platform == .linux, assignments.contains(id),
+                      let handler = sleepCoordinator.handler(for: id) else { return nil }
+                return (id, status.runner, handler)
+            }
+        }
+        guard !targets.isEmpty else { return }
+        quotaQueue.async { [weak self] in
+            guard let self else { return }
+            for target in targets {
+                target.handler.applyCPUQuota(target.runner) { [weak self] in
+                    self?.resolveLinuxCPUs(worker: target.worker, expectedRunner: target.runner)
                 }
             }
         }
     }
 
-    private func reschedulePolicyTimerUnlocked(now: Date) {
+    private func reschedulePolicyTimerUnlocked(now: Date, force: Bool = false) {
+        let wakeHoldDownUntil = sleepCoordinator.sleepState(now: now).wakeHoldDownUntil
         let nextDeadline = [pausedUntil, meetingModeUntil, wakeHoldDownUntil, thermalHoldDownUntil]
             .compactMap { $0 }
             .min()
-        guard nextDeadline != scheduledTimerDeadline else { return }
-        policyTimer?.cancel()
-        policyTimer = nil
-        scheduledTimerDeadline = nextDeadline
-        guard let nextDeadline else { return }
-        let delay = max(0.01, nextDeadline.timeIntervalSince(now))
-        let timer = DispatchSource.makeTimerSource(queue: policyTimerQueue)
-        timer.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(50))
-        timer.setEventHandler { [weak self, weak timer] in
-            guard let self, let timer else { return }
-            self.handlePolicyTimerFired(timer)
+        guard let nextDeadline else {
+            policyTimer?.cancel()
+            policyTimer = nil
+            scheduledTimerDeadline = nil
+            return
         }
-        policyTimer = timer
-        timer.resume()
+        if !force, let scheduled = scheduledTimerDeadline {
+            if nextDeadline == scheduled { return }
+            // Avoid churn from frequent thermal hold-down bumps slightly pushing out an already-armed timer.
+            if nextDeadline > scheduled && nextDeadline.timeIntervalSince(scheduled) < 15 { return }
+        }
+        scheduledTimerDeadline = nextDeadline
+        let delay = max(0.01, nextDeadline.timeIntervalSince(now))
+        if let timer = policyTimer {
+            timer.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(50))
+        } else {
+            let timer = DispatchSource.makeTimerSource(queue: policyTimerQueue)
+            timer.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(50))
+            timer.setEventHandler { [weak self, weak timer] in
+                guard let self, let timer else { return }
+                self.handlePolicyTimerFired(timer)
+            }
+            policyTimer = timer
+            timer.resume()
+        }
     }
 
     private func handlePolicyTimerFired(_ timer: DispatchSourceTimer) {
-        let (actions, stateChanged) = lock.withLock { () -> ([@Sendable () -> Void], Bool) in
+        let thermal = thermalStateProvider()
+        withPolicyLock { syncQuotas, stateChanged in
             if policyTimer === timer {
-                policyTimer = nil
                 scheduledTimerDeadline = nil
             }
-            var actions: [@Sendable () -> Void] = []
             let now = currentDate()
-            let thermal = thermalStateProvider()
-            let expired = expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, quotaActions: &actions)
-            reschedulePolicyTimerUnlocked(now: now)
-            return (actions, expired || thermalChanged)
+            let expired = expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
+            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
+            reschedulePolicyTimerUnlocked(now: now, force: true)
+            stateChanged = expired || thermalChanged
         }
-        dispatchQuotaActions(actions)
-        if stateChanged { notifyStateChanged() }
     }
 
     private func setManualPauseUnlocked(enabled: Bool, until: Date?) throws {
         if enabled {
+            // Persist timed-pause policy BEFORE creating the pause marker so a failed write
+            // never leaves behind an indefinite pause marker on disk.
+            if until != nil || FileManager.default.fileExists(atPath: policyFile.path) {
+                let nextPolicy = AgentPersistedPolicy(
+                    pausedUntil: until,
+                    meetingMode: meetingMode,
+                    meetingModeUntil: meetingModeUntil,
+                    meetingModeCPUs: meetingModeCPUs
+                )
+                try savePolicyUnlocked(nextPolicy)
+                pausedUntil = until
+            } else {
+                pausedUntil = nil
+            }
             if !paused {
                 try Self.createMarker(pauseFile)
                 paused = true
             }
-            pausedUntil = until
             try synchronizeRunnerState(pauseFile.deletingLastPathComponent())
-            if until != nil || FileManager.default.fileExists(atPath: policyFile.path) {
-                try savePolicyUnlocked()
-            }
         } else {
             if paused {
                 guard Darwin.unlink(pauseFile.path) == 0 || errno == ENOENT else {
@@ -813,7 +878,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     @discardableResult
-    private func expireTimersUnlocked(now: Date, thermal: HostThermalState, quotaActions: inout [@Sendable () -> Void]) -> Bool {
+    private func expireTimersUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         var changed = false
         if let until = pausedUntil, now >= until {
             pausedUntil = nil
@@ -832,11 +897,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
             thermalCappedToTwo = false
             thermalHoldDownUntil = nil
             try? savePolicyUnlocked()
-            appendLinuxCPUQuotaActionsUnlocked(targetCPUs: AppleContainerBackend.virtualCPUs, to: &quotaActions)
+            syncQuotas = true
             changed = true
         }
-        if let until = wakeHoldDownUntil, now >= until {
-            wakeHoldDownUntil = nil
+        if sleepCoordinator.sleepState(now: now).clearedWakeHoldDown {
             changed = true
         }
         if let until = thermalHoldDownUntil, now >= until {
@@ -846,7 +910,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if thermalHoldDownUntil == nil && thermalCappedToTwo && (!meetingMode || thermal == .nominal) {
             thermalCappedToTwo = false
             if meetingMode && meetingModeCPUs > 2 {
-                appendLinuxCPUQuotaActionsUnlocked(targetCPUs: meetingModeCPUs, to: &quotaActions)
+                syncQuotas = true
             }
             changed = true
         }
@@ -857,7 +921,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     @discardableResult
-    private func updateThermalGuardUnlocked(now: Date, thermal: HostThermalState, quotaActions: inout [@Sendable () -> Void]) -> Bool {
+    private func updateThermalGuardUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         let wasCapped = thermalCappedToTwo
         if thermal.isSevere {
             thermalHoldDownUntil = now.addingTimeInterval(Self.thermalHoldDownDuration)
@@ -869,7 +933,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             reschedulePolicyTimerUnlocked(now: now)
         }
         if !wasCapped && thermalCappedToTwo && meetingMode {
-            appendLinuxCPUQuotaActionsUnlocked(targetCPUs: min(meetingModeCPUs, 2), to: &quotaActions)
+            syncQuotas = true
             return true
         }
         return !wasCapped && thermalCappedToTwo
@@ -877,10 +941,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     private func admissionReasonsUnlocked(
         now: Date, power: HostPowerStatus, thermal: HostThermalState, darkWake: Bool,
-        quotaActions: inout [@Sendable () -> Void], stateChanged: inout Bool
+        syncQuotas: inout Bool, stateChanged: inout Bool
     ) -> [AgentAdmissionReason] {
-        if expireTimersUnlocked(now: now, thermal: thermal, quotaActions: &quotaActions) { stateChanged = true }
-        if updateThermalGuardUnlocked(now: now, thermal: thermal, quotaActions: &quotaActions) { stateChanged = true }
+        if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) { stateChanged = true }
+        if updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) { stateChanged = true }
+        let sleepState = sleepCoordinator.sleepState(now: now)
         var reasons: [AgentAdmissionReason] = []
         if paused {
             reasons.append(pausedUntil != nil ? .timedPause : .manual)
@@ -900,7 +965,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if darkWake {
             reasons.append(.darkWake)
         }
-        if sleeping || (wakeHoldDownUntil != nil && now < wakeHoldDownUntil!) {
+        if sleepState.sleeping || sleepState.wakeHoldDownUntil != nil {
             reasons.append(.wakeHoldDown)
         }
         if thermal.isSevere || (meetingMode && thermal == .fair && meetingModeCPUs <= 2) {
@@ -914,11 +979,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     private func isPausedUnlocked(
         now: Date, power: HostPowerStatus, thermal: HostThermalState, darkWake: Bool,
-        quotaActions: inout [@Sendable () -> Void], stateChanged: inout Bool
+        syncQuotas: inout Bool, stateChanged: inout Bool
     ) -> Bool {
         let blocking = admissionReasonsUnlocked(
             now: now, power: power, thermal: thermal, darkWake: darkWake,
-            quotaActions: &quotaActions, stateChanged: &stateChanged
+            syncQuotas: &syncQuotas, stateChanged: &stateChanged
         )
         return blocking.contains { $0 != .reclaiming }
     }
@@ -951,14 +1016,12 @@ final class ConnectedAgentControl: @unchecked Sendable {
         _ = notify_post(stateChangedNotificationName)
     }
 
-    private func snapshotUnlocked(quotaActions: inout [@Sendable () -> Void], stateChanged: inout Bool) -> AgentControlSnapshot {
+    private func snapshotUnlocked(power: HostPowerStatus, thermal: HostThermalState, darkWake: Bool,
+                                  syncQuotas: inout Bool, stateChanged: inout Bool) -> AgentControlSnapshot {
         let now = currentDate()
-        let power = powerStatus()
-        let thermal = thermalStateProvider()
-        let darkWake = isDarkWakeProvider()
         let reasons = admissionReasonsUnlocked(
             now: now, power: power, thermal: thermal, darkWake: darkWake,
-            quotaActions: &quotaActions, stateChanged: &stateChanged
+            syncQuotas: &syncQuotas, stateChanged: &stateChanged
         )
         let battery = (pauseOnBattery || meetingMode) && power.source == .battery
         let effectivePaused = reasons.contains { $0 != .reclaiming }
@@ -1048,11 +1111,17 @@ struct AgentPauseCommand: ParsableCommand {
     @Option(name: .long, help: "Automatically resume after this many minutes.")
     var minutes: Int?
 
+    mutating func validate() throws {
+        if let minutes, minutes <= 0 || minutes > 10_080 {
+            throw ValidationError("--minutes must be between 1 and 10080 (7 days).")
+        }
+    }
+
     mutating func run() throws {
         try requireInstalledConnectedAgent()
         let command: String
-        if let minutes, minutes > 0 {
-            command = try AgentControlRequest(action: "pause", durationSeconds: TimeInterval(minutes * 60)).encodedCommand()
+        if let minutes {
+            command = try AgentControlRequest(action: "pause", durationSeconds: TimeInterval(minutes) * 60).encodedCommand()
         } else {
             command = "pause"
         }
@@ -1066,9 +1135,15 @@ struct AgentReclaimCommand: ParsableCommand {
     @Option(name: .long, help: "Automatically resume accepting jobs after this many minutes.")
     var minutes: Int?
 
+    mutating func validate() throws {
+        if let minutes, minutes <= 0 || minutes > 10_080 {
+            throw ValidationError("--minutes must be between 1 and 10080 (7 days).")
+        }
+    }
+
     mutating func run() throws {
         try requireInstalledConnectedAgent()
-        let request = AgentControlRequest(action: "reclaim", durationSeconds: minutes.flatMap { $0 > 0 ? TimeInterval($0 * 60) : nil })
+        let request = AgentControlRequest(action: "reclaim", durationSeconds: minutes.map { TimeInterval($0) * 60 })
         let snapshot = try requestAgentControl(try request.encodedCommand())
         print("Reclaiming compute and paused new jobs. \(snapshot.activeAssignments) assignment(s) stopping.")
     }

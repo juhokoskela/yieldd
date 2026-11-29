@@ -67,17 +67,20 @@ protocol RunnerBackend {
     func destroy(_ id: RunnerID) throws
     func severNetwork(_ id: RunnerID, deadline: DispatchTime)
     func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws
+    func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws
     func gracefulStopRunner(_ id: RunnerID)
 }
 
 extension RunnerBackend {
     func prepare() throws {}
     func severNetwork(_ id: RunnerID, deadline: DispatchTime) {}
-    func severNetwork(_ id: RunnerID) { severNetwork(id, deadline: .now() + .milliseconds(500)) }
     func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws {}
-    func gracefulStopRunner(_ id: RunnerID) {
-        _ = try? exec(["yieldd-runner-control", "stop"], timeout: 4, outputCapture: .tail(maxBytes: 4096), as: .root, on: id)
+    func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws {
+        if let cpus = resolveCPUs() {
+            try applyCPUQuota(cpus, on: id)
+        }
     }
+    func gracefulStopRunner(_ id: RunnerID) {}
 
     func create(id: RunnerID, memory: RunnerMemoryAllocation, recordIntent: () throws -> Void) throws {
         try prepare()

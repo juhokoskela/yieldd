@@ -448,7 +448,8 @@ func meetingModeBatteryGateTimerPreservationAndLiveThermalReconciliation() throw
     control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
         abort: { _, _ in true },
         severNetwork: { _ in },
-        applyCPUQuota: { cpus, _ in
+        applyCPUQuota: { _, resolveCPUs in
+            guard let cpus = resolveCPUs() else { return }
             appliedQuotas.withLock { $0.append(cpus) }
             quotaEvent.signal()
         }
@@ -774,7 +775,8 @@ func meetingModeQuotaWritesAreSerializedBoundToRunnerAndRestoredOnThermalAndTime
     control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
         abort: { _, _ in true },
         severNetwork: { _ in },
-        applyCPUQuota: { cpus, runner in
+        applyCPUQuota: { runner, resolveCPUs in
+            guard let cpus = resolveCPUs() else { return }
             if cpus == 2 && blockFirst.withLock({ $0 }) {
                 blockFirst.withLock { $0 = false }
                 firstStarted.signal()
@@ -841,7 +843,8 @@ func timedMeetingModeExpiresAutomaticallyViaScheduledTimer() throws {
     control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
         abort: { _, _ in true },
         severNetwork: { _ in },
-        applyCPUQuota: { cpus, _ in
+        applyCPUQuota: { _, resolveCPUs in
+            guard let cpus = resolveCPUs() else { return }
             applied.withLock { $0.append(cpus) }
             if cpus == 4 { restored.signal() }
         }
@@ -932,7 +935,8 @@ func staleThermalCapDoesNotPinFreshMeetingModeAndSettingsAtExpiryRestoresQuota()
     control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
         abort: { _, _ in true },
         severNetwork: { _ in },
-        applyCPUQuota: { cpus, _ in
+        applyCPUQuota: { _, resolveCPUs in
+            guard let cpus = resolveCPUs() else { return }
             applied.withLock { $0.append(cpus) }
             quotaEvent.signal()
         }
@@ -946,4 +950,427 @@ func staleThermalCapDoesNotPinFreshMeetingModeAndSettingsAtExpiryRestoresQuota()
     #expect(afterExpiryPrefChange.meetingMode == false)
     #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last } == 4)
+}
+
+@Test
+func reclaimCapturesRunnerUUIDAndDoesNotAbortReplacementAfterResume() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reclaim-uuid-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let control = ConnectedAgentControl(directory: dir, usingBattery: { false })
+    control.markReady()
+    let memory = RunnerMemoryAdmission(physicalMemoryBytes: 48 * 1_024 * 1_024 * 1_024)
+    control.configure(workers: [ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/usr/bin/true")), slot: 0)], memory: memory)
+    #expect(control.beginAssignment(worker: "linux-0", platform: .linux, offer: testOfferLinux))
+
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
+    auth.start(testOfferLinux)
+
+    let abortEntered = DispatchSemaphore(value: 0)
+    let allowAbort = DispatchSemaphore(value: 0)
+    let capturedExpected = Mutex<[String?]>([])
+    control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { reason, expected in
+            capturedExpected.withLock { $0.append(expected) }
+            abortEntered.signal()
+            _ = allowAbort.wait(timeout: .now() + 5)
+            return auth.abort(reason: reason, expectedRunner: expected)
+        },
+        severNetwork: { _ in },
+        applyCPUQuota: { _, _ in }
+    ))
+
+    let reclaimDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        _ = try? control.request("reclaim")
+        reclaimDone.signal()
+    }
+    #expect(abortEntered.wait(timeout: .now() + 2) == .success)
+
+    // While reclaim's abort is in flight, finish job A, resume, and start replacement job B on the same slot.
+    control.finishAssignment(worker: "linux-0")
+    auth.stop()
+    _ = try control.request("resume")
+    auth.start(testOfferLinuxSecond)
+    #expect(control.beginAssignment(worker: "linux-0", platform: .linux, offer: testOfferLinuxSecond))
+
+    // Unblock reclaim's queued abort and confirm replacement job B is untouched.
+    allowAbort.signal()
+    #expect(reclaimDone.wait(timeout: .now() + 2) == .success)
+    #expect(capturedExpected.withLock { $0 } == [testOfferLinux.runner])
+    try auth.check()
+}
+
+@Test
+func throwingRequestAfterMeetingModeExpiryStillDispatchesQuotaRestore() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("throw-restore-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Mutex(Date(timeIntervalSince1970: 7_000_000))
+    let control = ConnectedAgentControl(
+        directory: dir,
+        powerStatus: { HostPowerStatus(source: .ac, batteryPercent: 100, lowPowerMode: false, drainingOnAC: false) },
+        thermalState: { .nominal },
+        isDarkWake: { false },
+        currentDate: { now.withLock { $0 } },
+        notificationName: nil
+    )
+    control.markReady()
+    let memory = RunnerMemoryAdmission(physicalMemoryBytes: 48 * 1_024 * 1_024 * 1_024)
+    control.configure(workers: [ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/usr/bin/true")), slot: 0)], memory: memory)
+    #expect(control.beginAssignment(worker: "linux-0", platform: .linux, offer: testOfferLinux))
+
+    let applied = Mutex<[Int]>([])
+    let quotaEvent = DispatchSemaphore(value: 0)
+    control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { _, _ in true },
+        severNetwork: { _ in },
+        applyCPUQuota: { _, resolveCPUs in
+            guard let cpus = resolveCPUs() else { return }
+            applied.withLock { $0.append(cpus) }
+            quotaEvent.signal()
+        }
+    ))
+
+    _ = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 60, enabled: true, cpus: 2).encodedCommand())
+    #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
+    #expect(applied.withLock { $0.last } == 2)
+
+    // Expire meetingModeUntil, then hit a throwing request (stale abort-job).
+    now.withLock { $0 = $0.addingTimeInterval(61) }
+    let staleAbort = try AgentControlRequest(action: "abort-job", worker: "linux-0", runner: testOfferLinuxSecond.runner).encodedCommand()
+    #expect(throws: AgentControlError.self) { try control.request(staleAbort) }
+
+    // The 4-vCPU restore triggered by expiry must still have been dispatched!
+    #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
+    #expect(applied.withLock { $0.last } == 4)
+}
+
+@Test
+func startupNonExit2QuotaFailureWarnsAndContinuesAssignment() throws {
+    final class FailingQuotaBackend: RunnerBackend {
+        let platform = RunnerPlatform.linux
+        var ranJob = false
+        func create(id: RunnerID, memory: RunnerMemoryAllocation) throws {}
+        func exec(_ arguments: [String], standardInput: Data?, timeout: TimeInterval?,
+                  outputCapture: ProcessOutputCapture, as user: RunnerGuestUser, on id: RunnerID) throws -> ProcessResult {
+            if arguments.count == 2 && arguments[1] == "--protocol-version" {
+                return ProcessResult(stdout: Data("2\n".utf8), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+            if arguments == ["yieldd-runner-control", "start"] {
+                ranJob = true
+                return ProcessResult(stdout: Data(), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+            if arguments == ["yieldd-runner-control", "status"] {
+                return ProcessResult(stdout: Data("{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":0}\n".utf8),
+                                     stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+            return ProcessResult(stdout: Data(), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+        }
+        func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws {
+            let req = ProcessRequest(executableURL: URL(fileURLWithPath: "/usr/bin/true"), arguments: ["cpu"])
+            let res = ProcessResult(stdout: Data(), stderr: Data("cgroup unavailable\n".utf8), terminationReason: .exit, terminationStatus: 1)
+            throw ProcessExecutionError.nonZeroExit(request: req, result: res)
+        }
+        func destroy(_ id: RunnerID) throws {}
+    }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("quota-warn-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = FailingQuotaBackend()
+    let store = ConnectedRunnerStore(directory: dir, platform: .linux, slot: 0)
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
+    var warnings: [String] = []
+    let runner = ConnectedRunner(
+        backend: backend,
+        store: store,
+        server: "http://127.0.0.1:18080",
+        deviceID: "01234567-89ab-4def-8123-456789abcdef",
+        accept: { _ in
+            let runnerJSON = try JSONSerialization.data(withJSONObject: [
+                "AgentName": testOfferLinux.runner,
+                "WorkFolder": "_work",
+                "Ephemeral": "True",
+            ]).base64EncodedString()
+            return try JSONEncoder().encode([".runner": runnerJSON, ".credentials": "e30="]).base64EncodedString()
+        },
+        complete: { _ in },
+        authorization: auth,
+        wait: { _ in },
+        initialLinuxCPUs: { 2 },
+        onWarning: { warnings.append($0) }
+    )
+    try runner.run(testOfferLinux, memory: .full)
+    #expect(backend.ranJob)
+    #expect(warnings.count == 1)
+    #expect(warnings[0].contains("Failed to apply initial Linux CPU quota"))
+}
+
+@Test
+func connectedAgentControlSleepDoesNotBlockOnPowerQueryAndHoldsUntilWake() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sleep-nonblock-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Mutex(Date(timeIntervalSince1970: 8_000_000))
+    let powerEntered = DispatchSemaphore(value: 0)
+    let releasePower = DispatchSemaphore(value: 0)
+    let blockPower = Mutex(true)
+
+    let control = ConnectedAgentControl(
+        directory: dir,
+        powerStatus: {
+            if blockPower.withLock({ $0 }) {
+                blockPower.withLock { $0 = false }
+                powerEntered.signal()
+                _ = releasePower.wait(timeout: .now() + 5)
+            }
+            return HostPowerStatus(source: .ac, batteryPercent: 100, lowPowerMode: false, drainingOnAC: false)
+        },
+        thermalState: { .nominal },
+        isDarkWake: { false },
+        currentDate: { now.withLock { $0 } },
+        notificationName: nil
+    )
+    control.markReady()
+
+    let aborted = Mutex(false)
+    control.registerSlotHandler(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { reason, _ in
+            if reason == .sleepInterrupted { aborted.withLock { $0 = true } }
+            return true
+        },
+        severNetwork: { _ in },
+        applyCPUQuota: { _, _ in }
+    ))
+
+    let pollDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        _ = control.isPaused
+        pollDone.signal()
+    }
+    #expect(powerEntered.wait(timeout: .now() + 2) == .success)
+
+    // handleSystemWillSleep must complete immediately without waiting for blocked powerStatus().
+    let start = continuousMonotonicSeconds()
+    control.handleSystemWillSleep()
+    #expect(continuousMonotonicSeconds() - start < 0.5)
+    #expect(aborted.withLock { $0 })
+
+    releasePower.signal()
+    #expect(pollDone.wait(timeout: .now() + 2) == .success)
+
+    // Even after 1 hour asleep, admission stays closed until didWake arrives.
+    now.withLock { $0 = $0.addingTimeInterval(3600) }
+    #expect(!control.beginAssignment(worker: "linux-0", platform: .linux))
+
+    control.handleSystemDidWake()
+    now.withLock { $0 = $0.addingTimeInterval(15) }
+    #expect(!control.beginAssignment(worker: "linux-0", platform: .linux))
+
+    now.withLock { $0 = $0.addingTimeInterval(16) }
+    #expect(control.beginAssignment(worker: "linux-0", platform: .linux))
+}
+
+@Test
+func networkRelayStopBudgetKillsStubbornProcessWithinDeadline() throws {
+    let shortID = String(UUID().uuidString.prefix(8))
+    let dir = URL(fileURLWithPath: "/tmp/yr-\(shortID)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let script = URL(fileURLWithPath: "/tmp/yr-script-\(shortID).sh")
+    let body = """
+    #!/bin/sh
+    trap '' TERM
+    printf '{"version":2,"ssh":"%s.ssh"}\\n' "$2"
+    exec /bin/sleep 30
+    """
+    try Data(body.utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script) }
+
+    let relay = try RunnerNetworkRelay.start(executableURL: script, directory: dir, startupTimeout: 5)
+    #expect(relay.isRunning)
+
+    let start = continuousMonotonicSeconds()
+    try relay.stop(deadline: .now() + .milliseconds(800))
+    let elapsed = continuousMonotonicSeconds() - start
+    #expect(elapsed < 1.2)
+    #expect(!relay.isRunning)
+}
+
+@Test
+func pauseAndReclaimCommandsRejectInvalidMinutesAndAmbiguousMeetingMode() throws {
+    #expect(throws: Error.self) {
+        var cmd = try AgentPauseCommand.parse(["--minutes", "0"])
+        try cmd.validate()
+    }
+    #expect(throws: Error.self) {
+        var cmd = try AgentPauseCommand.parse(["--minutes", "-5"])
+        try cmd.validate()
+    }
+    #expect(throws: Error.self) {
+        var cmd = try AgentReclaimCommand.parse(["--minutes", "0"])
+        try cmd.validate()
+    }
+    #expect(throws: Error.self) {
+        var cmd = try AgentReclaimCommand.parse(["--minutes", "20000"])
+        try cmd.validate()
+    }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("invalid-meeting-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let control = ConnectedAgentControl(directory: dir, usingBattery: { false })
+    let ambiguous = try AgentControlRequest(action: "meeting-mode").encodedCommand()
+    #expect(throws: AgentControlError.self) { try control.request(ambiguous) }
+}
+
+@MainActor @Test
+func companionGuardsStaleRefreshErrorsHidesBatteryToggleInMeetingModeAndDetectsThermalChange() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("companion-fixes-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let thermal = Mutex(HostThermalState.nominal)
+    let control = ConnectedAgentControl(
+        directory: dir,
+        powerStatus: { HostPowerStatus(source: .ac, batteryPercent: 100, lowPowerMode: false, drainingOnAC: false) },
+        thermalState: { thermal.withLock { $0 } },
+        isDarkWake: { false },
+        notificationName: nil
+    )
+    control.markReady()
+
+    let snapNominal = control.snapshot
+    thermal.withLock { $0 = .fair }
+    let snapFair = control.snapshot
+    #expect(snapFair.hasVisibleChanges(from: snapNominal))
+    #expect(!snapNominal.hasVisibleChanges(from: snapNominal))
+
+    // Hide "Allow New Jobs on Battery" while Meeting Mode is active.
+    _ = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: true, cpus: 2).encodedCommand())
+    let model = CompanionModel(request: { try control.request($0) }, loadDiagnostics: { nil })
+    await model.update()
+    let delegate = CompanionDelegate(model: model)
+    let menu = NSMenu()
+    delegate.menuNeedsUpdate(menu)
+    #expect(menu.item(withTitle: "Allow New Jobs on Battery") == nil)
+    #expect(menu.item(withTitle: "Pause New Jobs on Battery") == nil)
+
+    // Stale refresh error must NOT overwrite a newer successful send() even across await loadDiagnostics().
+    let diagEntered = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let diagEnteredFlag = Mutex(false)
+    let releaseDiag = DispatchSemaphore(value: 0)
+    let firstRefresh = Mutex(true)
+    let raceModel = CompanionModel(
+        request: { command in
+            if command == "status" && firstRefresh.withLock({ $0 }) {
+                firstRefresh.withLock { $0 = false }
+                throw AgentControlError.unavailable
+            }
+            return try control.request(command)
+        },
+        loadDiagnostics: {
+            diagEnteredFlag.withLock { $0 = true }
+            diagEntered.withLock { cont in
+                cont?.resume()
+                cont = nil
+            }
+            _ = releaseDiag.wait(timeout: .now() + 5)
+            return AgentStatusReport(registration: .enabled, configuration: nil, live: nil,
+                                     unavailableReason: "stale", lastFailure: nil)
+        }
+    )
+    let refreshTask = Task { await raceModel.update() }
+    await withCheckedContinuation { continuation in
+        let already = diagEnteredFlag.withLock { $0 }
+        if already {
+            continuation.resume()
+        } else {
+            diagEntered.withLock { $0 = continuation }
+            if diagEnteredFlag.withLock({ $0 }) {
+                diagEntered.withLock { cont in
+                    cont?.resume()
+                    cont = nil
+                }
+            }
+        }
+    }
+    _ = await raceModel.update("resume")
+    releaseDiag.signal()
+    _ = await refreshTask.value
+    #expect(raceModel.snapshot != nil)
+    #expect(raceModel.error == nil)
+    #expect(raceModel.unavailableReport == nil)
+}
+
+@Test
+func repeatedIdenticalConnectionErrorsDoNotSpamNotifications() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("err-dedup-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let notificationName = "dev.yieldd.test.errdedup.\(UUID().uuidString)"
+    let count = Mutex(0)
+    var token: Int32 = 0
+    let queue = DispatchQueue(label: "dev.yieldd.test.errdedup")
+    #expect(notify_register_dispatch(notificationName, &token, queue) { _ in
+        count.withLock { $0 += 1 }
+    } == NOTIFY_STATUS_OK)
+    defer { notify_cancel(token) }
+
+    let control = ConnectedAgentControl(directory: dir, notificationName: notificationName)
+    let memory = RunnerMemoryAdmission(physicalMemoryBytes: 48 * 1_024 * 1_024 * 1_024)
+    control.configure(workers: [ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/usr/bin/true")), slot: 0)], memory: memory)
+    control.connection(worker: "linux-0", state: .retrying, error: "transient outage")
+
+    Thread.sleep(forTimeInterval: 0.1)
+    let baseline = count.withLock { $0 }
+
+    for _ in 0..<15 {
+        control.connection(worker: "linux-0", state: .retrying, error: "transient outage")
+    }
+    Thread.sleep(forTimeInterval: 0.1)
+    #expect(count.withLock { $0 } == baseline)
+}
+
+@Test
+func singlePassRecoveryDestroysLocalGuestBeforeRequiringToken() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("single-pass-rec-\(UUID().uuidString)")
+    _ = try RunnerLeaseStore(directory: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = ConnectedRunnerStore(directory: dir, platform: .linux, slot: 0)
+    try store.save(ConnectedLease(server: "http://127.0.0.1:18080", deviceID: "01234567-89ab-4def-8123-456789abcdef", offer: testOfferLinux))
+
+    let steps = Mutex<[String]>([])
+    struct KeychainLocked: Error {}
+    let fakeContainer = dir.appendingPathComponent("fake-container.sh")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeContainer)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeContainer.path)
+
+    #expect(throws: KeychainLocked.self) {
+        try recoverConnectedPlatforms(
+            directory: dir,
+            server: URL(string: "http://127.0.0.1:18080")!,
+            deviceID: "01234567-89ab-4def-8123-456789abcdef",
+            loadToken: {
+                steps.withLock { $0.append("loadToken") }
+                throw KeychainLocked()
+            },
+            confirmation: nil,
+            stop: RunnerPoolStop(),
+            resolveContainer: {
+                steps.withLock { $0.append("destroyLocal") }
+                return fakeContainer
+            }
+        )
+    }
+    #expect(steps.withLock { $0 } == ["destroyLocal", "loadToken"])
 }

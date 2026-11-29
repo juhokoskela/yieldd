@@ -38,12 +38,11 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
     private let maximumExecutionDeadline: () -> DispatchTime?
     private let bootTimeout: TimeInterval
     private let stopTimeout: TimeInterval
-    // Provisioning and destruction are serialized. SSH job waits run outside this lock
-    // so another caller can stop the runner or destroy its VM.
+    // Provisioning and destruction are serialized by `lock`. `stateLock` guards
+    // `guests` briefly so SSH waits, sleep severing, and graceful stop never stall behind create/destroy.
     private let lock = NSLock()
-    private let relayLock = NSLock()
+    private let stateLock = NSLock()
     private var guests: [RunnerID: Guest] = [:]
-    private var activeRelays: [RunnerID: any RunnerNetworkRelaying] = [:]
 
     init(
         stateDirectory: URL,
@@ -103,7 +102,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
             try checkCancellation()
             try prepare()
             try validateStorage(id)
-            if let guest = guests[id], case let .ready(machine) = guest.phase,
+            if let guest = stateLock.withLock({ guests[id] }), case let .ready(machine) = guest.phase,
                case .running = machine.state, guest.relay.isRunning {
                 return
             }
@@ -119,14 +118,13 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                 let relay = try network.start(for: id, checkCancellation: checkCancellation)
                 let ssh = MacOSGuestSSH(templateURL: templateURL, socketURL: relay.sshSocketURL, executor: executor)
                 let guest = Guest(relay: relay, ssh: ssh)
-                guests[id] = guest
-                relayLock.withLock { activeRelays[id] = relay }
+                stateLock.withLock { guests[id] = guest }
                 let machine = try makeMachine(
                     clone.url,
                     MacOSVirtualMachineLifecycle.memoryBytes(for: memory),
                     relay.socketURL
                 )
-                guest.phase = .booting(machine)
+                stateLock.withLock { guest.phase = .booting(machine) }
                 let checkGuest = {
                     try self.checkCancellation()
                     try relay.check()
@@ -147,7 +145,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                     wait: wait
                 )
                 try checkRunningGuest()
-                guest.phase = .ready(machine)
+                stateLock.withLock { guest.phase = .ready(machine) }
             } catch {
                 do {
                     try destroyLocked(id)
@@ -170,7 +168,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
         on id: RunnerID
     ) throws -> ProcessResult {
         try checkCancellation()
-        let ssh = try lock.withLock { () throws -> MacOSGuestSSH in
+        let ssh = try stateLock.withLock { () throws -> MacOSGuestSSH in
             guard let guest = guests[id], case let .ready(machine) = guest.phase else {
                 throw MacOSVirtualizationBackendError.notReady(id)
             }
@@ -193,12 +191,12 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
     }
 
     func severNetwork(_ id: RunnerID, deadline: DispatchTime) {
-        let relay = relayLock.withLock { activeRelays[id] }
+        let relay = stateLock.withLock { guests[id]?.relay }
         try? relay?.stop(deadline: deadline)
     }
 
     func gracefulStopRunner(_ id: RunnerID) {
-        let ssh: MacOSGuestSSH? = lock.withLock {
+        let ssh: MacOSGuestSSH? = stateLock.withLock {
             guard let guest = guests[id], case let .ready(machine) = guest.phase,
                   case .running = machine.state, guest.relay.isRunning else {
                 return nil
@@ -224,7 +222,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
 
     private func destroyLocked(_ id: RunnerID) throws {
         var failures: [RunnerSessionCleanupFailure] = []
-        if let guest = guests[id] {
+        if let guest = stateLock.withLock({ guests[id] }) {
             var machineStopped = true
             // Revoke networking even when the VM cannot stop. Still attempt both
             // operations; retain ownership and capacity until both have succeeded.
@@ -245,8 +243,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                 throw RunnerSessionError.cleanupFailed(failures)
             }
             if failures.isEmpty {
-                guests.removeValue(forKey: id)
-                relayLock.withLock { _ = activeRelays.removeValue(forKey: id) }
+                stateLock.withLock { _ = guests.removeValue(forKey: id) }
             }
         }
         do {

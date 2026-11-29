@@ -68,7 +68,7 @@ func TestIdleBusyCheckDoesNotRearmFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Expire the 2-minute fast path and report runner idle from GitHub.
-	c.lastBusyCheck[request.Runner] = time.Now().Add(-busyCheckInterval - time.Second)
+	c.busyConfirmedAt[request.Runner] = time.Now().Add(-busyCheckInterval - time.Second)
 	w.busy = false
 
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -77,6 +77,19 @@ func TestIdleBusyCheckDoesNotRearmFastPath(t *testing.T) {
 		if !errors.As(err, &devErr) || devErr.status != http.StatusServiceUnavailable {
 			t.Fatalf("attempt %d: expected 503 for idle runner, got %v", attempt, err)
 		}
+	}
+
+	// Subsequent authoritative busy response re-arms the 2-minute cache cleanly.
+	busyCalls := 0
+	c.bootstrap = busyCounter{w, &busyCalls}
+	w.busy = true
+	auth, err := c.renewDevice(t.Context(), request)
+	if err != nil || !auth.Continue || busyCalls != 1 {
+		t.Fatalf("expected busy renew to re-arm cache: auth=%+v err=%v calls=%d", auth, err, busyCalls)
+	}
+	auth, err = c.renewDevice(t.Context(), request)
+	if err != nil || !auth.Continue || busyCalls != 1 {
+		t.Fatalf("expected cached renew after busy confirmation: auth=%+v err=%v calls=%d", auth, err, busyCalls)
 	}
 }
 
@@ -150,32 +163,49 @@ func TestTransientFenceErrorRetriesWithoutPausingQueue(t *testing.T) {
 }
 
 func TestExpiredOfferConversionDoesNotDispatchHostedWithZeroLiveDemand(t *testing.T) {
-	c, w, _ := concurrentFixture(t, 2)
-	slot0 := issueLocal(t, c, 0, 1)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-		t.Fatal(err)
-	}
-	offer1 := c.device.pollNow(1)
-	if offer1 == nil {
-		t.Fatal("expected offer on slot 1")
-	}
-	c.state.Leases[slot0.Runner].Local.Expires = time.Now().Add(-time.Minute)
-	c.state.Leases[offer1.Runner].Local.Expires = time.Now().Add(-time.Second)
-	w.busy = false
-	w.assignedJobs = 0
+	t.Run("with_expired_sibling_skips_unnecessary_fencing", func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		slot0 := issueLocal(t, c, 0, 1)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		offer1 := c.device.pollNow(1)
+		if offer1 == nil {
+			t.Fatal("expected offer on slot 1")
+		}
+		c.state.Leases[slot0.Runner].Local.Expires = time.Now().Add(-time.Minute)
+		c.state.Leases[offer1.Runner].Local.Expires = time.Now().Add(-time.Second)
+		w.busy = false
+		w.assignedJobs = 0
 
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if !c.state.Leases[slot0.Runner].Local.Fenced {
-		t.Fatal("expected expired idle sibling fenced")
-	}
-	if w.dispatched != 0 {
-		t.Fatalf("expected 0 hosted dispatches when live scale-set demand is 0, got %d", w.dispatched)
-	}
-	if c.state.Leases[offer1.Runner] != nil {
-		t.Fatal("expected expired offer retired when live demand is 0")
-	}
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.state.Leases[slot0.Runner].Local.Fenced {
+			t.Fatal("should not fence sibling when live demand is 0")
+		}
+		if w.dispatched != 0 {
+			t.Fatalf("expected 0 hosted dispatches when live scale-set demand is 0, got %d", w.dispatched)
+		}
+		if c.state.Leases[offer1.Runner] != nil {
+			t.Fatal("expected expired offer retired when live demand is 0")
+		}
+	})
+
+	t.Run("lone_expired_offer_at_zero_live_demand", func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		singleLease(c.state).Local.Expires = time.Now().Add(-time.Second)
+		w.assignedJobs = 0
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if w.dispatched != 0 {
+			t.Fatalf("lone expired offer dispatched hosted runner at zero live demand: %d", w.dispatched)
+		}
+		if c.state.Leases[request.Runner] != nil {
+			t.Fatal("expected lone expired offer retired at zero live demand")
+		}
+	})
 }
 
 func TestBusyCleanupEventOrderingsDoNotSpawnHosted(t *testing.T) {
@@ -530,4 +560,179 @@ type failingBusyAPI struct {
 
 func (f failingBusyAPI) runnerBusy(context.Context, string, int) (bool, error) {
 	return false, f.err
+}
+
+func (q *deviceQueue) slotIdle(index int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.slots[index].idle(time.Now())
+}
+
+func TestAsyncLocalCleanupSDK500RetriesWithoutPausingAndInconclusiveBusyRetainsSupply(t *testing.T) {
+	t.Run("sdk_500_on_async_remove_recovers_cleanly", func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		w.busy = true
+		w.assignedJobs = 1
+		if err := c.completeDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		// Runner becomes idle, but async RemoveRunner returns untyped SDK 500.
+		w.busy = false
+		origRunners := c.runners
+		c.runners = failingRemoveRunnerAPI{origRunners, errors.New("unexpected status code: 500")}
+		c.hostedCleanupRetry[request.Runner] = time.Now().Add(-time.Second)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatalf("async SDK 500 errored queue: %v", err)
+		}
+		if c.paused != nil {
+			t.Fatalf("async SDK 500 paused queue permanently: %v", c.paused)
+		}
+		// Recovery succeeds and serves the next job.
+		c.runners = origRunners
+		c.hostedCleanupRetry[request.Runner] = time.Now().Add(-time.Second)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 0); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.state.Leases) != 0 || c.paused != nil {
+			t.Fatalf("expected empty journal and unpaused queue: leases=%d paused=%v", len(c.state.Leases), c.paused)
+		}
+	})
+
+	t.Run("inconclusive_503_busy_check_keeps_supply_until_confirmed", func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		c.device.slots[0].availableUntil = time.Time{}
+		w.busy = true
+		w.assignedJobs = 1
+		c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+		_ = c.completeDevice(t.Context(), request)
+		// Even before JobStarted arrives, unresolved CleanupIntent counts as supply so no hosted runner spawns.
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if w.dispatched != 0 {
+			t.Fatalf("inconclusive busy cleanup dispatched phantom hosted runner: %d", w.dispatched)
+		}
+	})
+}
+
+func TestFenceTimeoutPreservesRetryAndFenceIntentIgnoresBackwardClockStep(t *testing.T) {
+	t.Run("deadline_exceeded_during_offer_fence_does_not_pause_queue", func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		slot0 := issueLocal(t, c, 0, 1)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		offer1 := c.device.pollNow(1)
+		if offer1 == nil {
+			t.Fatal("expected offer on slot 1")
+		}
+		c.state.Leases[slot0.Runner].Local.Expires = time.Now().Add(-time.Minute)
+		c.state.Leases[offer1.Runner].Local.Expires = time.Now().Add(-time.Second)
+		w.assignedJobs = 1
+
+		deadlineCtx, cancel := context.WithDeadline(t.Context(), time.Now().Add(20*time.Millisecond))
+		defer cancel()
+		origRunners := c.runners
+		c.runners = blockingRemoveRunnerAPI{origRunners}
+		if _, err := c.HandleDesiredRunnerCount(deadlineCtx, 1); err != nil {
+			t.Fatalf("fence timeout errored queue: %v", err)
+		}
+		if c.paused != nil || c.demandRetryAt.IsZero() {
+			t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v", c.paused, c.demandRetryAt)
+		}
+		// Recover API and verify next retry completes fence and dispatches hosted.
+		c.runners = origRunners
+		c.demandRetryAt = time.Now().Add(-time.Second)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.paused != nil || w.dispatched != 1 {
+			t.Fatalf("expected recovery after deadline timeout: paused=%v dispatched=%d", c.paused, w.dispatched)
+		}
+	})
+
+	t.Run("fence_intent_with_backward_clock_step_still_fences", func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		c.device.slots[0].availableUntil = time.Time{}
+		lease := c.state.Leases[request.Runner]
+		lease.Local.FenceIntent = true
+		lease.Local.Expires = time.Now().Add(5 * time.Minute) // simulated backward clock step
+		w.assignedJobs = 1
+		if lease.countsAsSupply() {
+			t.Fatal("FenceIntent lease must not count as supply")
+		}
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if !c.state.Leases[request.Runner].Local.Fenced || w.dispatched != 1 {
+			t.Fatalf("expected FenceIntent completed despite future Expires: fenced=%v dispatched=%d", c.state.Leases[request.Runner].Local.Fenced, w.dispatched)
+		}
+	})
+}
+
+func TestAsyncCleanupWakesWaitingLongPollAndRechecksLiveSibling(t *testing.T) {
+	c, _, _ := concurrentFixture(t, 0)
+	loop := newCoordinatorLoop(t.Context(), c)
+	router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Issue slot 0, then start a live poll on slot 0 while CleanupIntent holds the slot.
+	c.device.pollNow(0)
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	offer := c.device.pollNow(0)
+	if offer == nil {
+		t.Fatal("expected offer")
+	}
+	req := deviceRequest{DeviceID: testDevice, Owner: c.state.Owner, Runner: offer.Runner, Slot: 0}
+	if _, err := c.acceptDevice(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan *deviceOffer, 1)
+	go func() {
+		o, _ := router.poll(ctx, deviceRequest{DeviceID: testDevice, Slot: 0})
+		done <- o
+	}()
+	// Wait until poll registers as active.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		router.queue.mu.Lock()
+		active := router.queue.slots[0].polling
+		router.queue.mu.Unlock()
+		if active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Complete cleanup: slot becomes immediately claimable without waiting 20s for poll timeout.
+	if err := c.completeDevice(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if !router.queue.slotIdle(0) {
+		t.Fatal("expected live waiting poll to make slot immediately claimable after async cleanup")
+	}
+	cancel()
+	<-done
+}
+
+type blockingRemoveRunnerAPI struct {
+	runnerAPI
+}
+
+func (b blockingRemoveRunnerAPI) RemoveRunner(ctx context.Context, _ int64) error {
+	<-ctx.Done()
+	return ctx.Err()
 }

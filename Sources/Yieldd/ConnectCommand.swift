@@ -84,21 +84,15 @@ func runConnectedService(
         }
         let directory = leaseStore.directory
         let ownershipDescriptor = leaseStore.ownershipDescriptor
-        // Destroy any orphaned local guests while holding runner ownership BEFORE requiring
-        // Keychain credentials so a locked Keychain cannot leave an abandoned guest burning CPU,
-        // and another active yieldd process's guest is never touched.
-        let locallyDestroyed = try destroyLocalConnectedGuests(
-            leaseStore: leaseStore, server: serverURL, deviceID: deviceID,
-            confirmation: confirmation, stop: stop,
+        // Single-pass startup recovery: destroys any orphaned local guests while holding runner
+        // ownership BEFORE calling loadToken() so a locked Keychain cannot leave an abandoned
+        // guest burning CPU, then loads credentials and finishes remote acknowledgements.
+        // Recovers every persisted platform even if it is no longer enabled.
+        let token = try recoverConnectedPlatforms(
+            directory: directory, server: serverURL, deviceID: deviceID,
+            loadToken: loadToken, confirmation: confirmation, stop: stop,
             resolveContainer: resolveContainer, output: output, control: control
         )
-        let token = try loadToken()
-        // Recover every persisted platform, even if it is no longer enabled.
-        // macOS recovery removes abandoned clones without requiring the template.
-        try recoverConnectedPlatforms(directory: directory, server: serverURL, deviceID: deviceID,
-                                      token: token, confirmation: confirmation, stop: stop,
-                                      alreadyDestroyed: locallyDestroyed,
-                                      resolveContainer: resolveContainer, output: output, control: control)
         control?.starting()
         if confirmation != nil {
             output.info("Local guest destroyed and connected journal cleared after operator-confirmed registration removal.")
@@ -150,22 +144,10 @@ func runConnectedService(
         }
         defer { archiveService?.stop() }
         let cacheSocket = archiveService?.socketURL
-        let sleepCoordinator = ConnectedSleepCoordinator()
+        let sleepCoordinator = control?.sleepCoordinator ?? ConnectedSleepCoordinator()
         let powerMonitor = SystemPowerMonitor(
-            onWillSleep: {
-                if let control {
-                    control.handleSystemWillSleep()
-                } else {
-                    sleepCoordinator.handleSystemWillSleep()
-                }
-            },
-            onDidWake: {
-                if let control {
-                    control.handleSystemDidWake()
-                } else {
-                    sleepCoordinator.handleSystemDidWake()
-                }
-            }
+            onWillSleep: { sleepCoordinator.handleSystemWillSleep() },
+            onDidWake: { sleepCoordinator.handleSystemDidWake() }
         )
         guard powerMonitor.start() else {
             throw SystemPowerMonitorError.registrationFailed
@@ -188,26 +170,18 @@ func runConnectedService(
             )
             let executor = ProcessExecutor(checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline)
             let network = try RunnerNetwork(stateDirectory: directory, platform: platform, cacheSocket: cacheSocket)
-            let backend: any RunnerBackend
-            let severNetworkHandler: @Sendable (RunnerID, DispatchTime) -> Void
-            let applyCPUQuotaHandler: @Sendable (Int, RunnerID) -> Void
+            let backend: any RunnerBackend & Sendable
             switch worker.backend {
             case let .linux(containerURL):
-                let linuxBackend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
+                backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
                     checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline,
                     dockerReadiness: DockerReadiness(wait: stop.wait, checkCancellation: authorization.check))
-                backend = linuxBackend
-                severNetworkHandler = { linuxBackend.severNetwork($0, deadline: $1) }
-                applyCPUQuotaHandler = { cpus, id in try? linuxBackend.applyCPUQuota(cpus, on: id) }
             case let .macOS(templateURL):
-                let macBackend = try MacOSVirtualizationBackend(stateDirectory: directory, templateURL: templateURL,
+                backend = try MacOSVirtualizationBackend(stateDirectory: directory, templateURL: templateURL,
                     cloneRootURL: RunnerStorage.cloneRoot(in: directory),
                     executor: executor, network: network, checkCancellation: authorization.check, wait: stop.wait,
                     maximumExecutionDeadline: stop.executionDeadline)
-                backend = macBackend
-                severNetworkHandler = { macBackend.severNetwork($0, deadline: $1) }
-                applyCPUQuotaHandler = { _, _ in }
             }
             let store = ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot)
             let runner = ConnectedRunner(backend: backend, store: store,
@@ -224,27 +198,29 @@ func runConnectedService(
                 abort: { reason, expected in authorization.abort(reason: reason, expectedRunner: expected) },
                 severNetwork: { deadline in
                     if let id = activeRunnerID.withLock({ $0 }) {
-                        severNetworkHandler(id, deadline)
+                        backend.severNetwork(id, deadline: deadline)
                     }
                 },
-                applyCPUQuota: { cpus, expectedRunner in
+                applyCPUQuota: { expectedRunner, resolveCPUs in
                     guard let id = activeRunnerID.withLock({ $0 }) else { return }
                     if let expectedRunner, id.value != expectedRunner { return }
-                    applyCPUQuotaHandler(cpus, id)
+                    do {
+                        try backend.applyResolvedCPUQuota(resolveCPUs, on: id)
+                    } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
+                        let message = "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
+                        output.warning(message)
+                        control?.recordError(message)
+                    } catch AppleContainerBackendError.notReady {
+                        // Guest has not finished booting yet; startup will apply the latest quota under quotaLock.
+                    } catch {
+                        let message = "Failed to apply Linux CPU quota for \(id.value): \(describeError(error))"
+                        output.warning(message)
+                        control?.recordError(message)
+                    }
                 }
             )
-            if let control {
-                control.registerSlotHandler(worker: workerID, handler: slotHandler)
-            } else {
-                sleepCoordinator.register(worker: workerID, handler: slotHandler)
-            }
-            defer {
-                if let control {
-                    control.unregisterSlotHandler(worker: workerID)
-                } else {
-                    sleepCoordinator.unregister(worker: workerID)
-                }
-            }
+            sleepCoordinator.register(worker: workerID, handler: slotHandler)
+            defer { sleepCoordinator.unregister(worker: workerID) }
             let slotReservation = ConnectedSlotReservation()
             var platformBackoff: TimeInterval = 5
             while true {

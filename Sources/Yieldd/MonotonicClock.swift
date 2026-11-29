@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import IOKit
 
 /// Monotonic time in seconds that advances across macOS system sleep.
 /// Unlike `ProcessInfo.processInfo.systemUptime` (`CLOCK_UPTIME_RAW`),
@@ -31,29 +30,23 @@ struct HostHardwareProfile: Equatable, Sendable {
     let modelIdentifier: String
     let logicalCPUs: Int
 
+    private static let twoCPUModels: Set<String> = [
+        // Fanless MacBook Air identifiers
+        "mac14,2", "mac14,15", "mac15,12", "mac15,13", "mac16,12", "mac16,13",
+        // 14" MacBook Pro families
+        "macbookpro18,3", "macbookpro18,4",
+        "mac14,5", "mac14,9",
+        "mac15,3", "mac15,6", "mac15,8", "mac15,10",
+        "mac16,1", "mac16,6", "mac16,8",
+        "mac17,2", "mac17,6", "mac17,8",
+    ]
+
     /// Conservative quiet-mode Linux vCPU default based on chassis class.
     /// 16" MacBook Pros and desktops (Studio/Mini/Pro) default to 4 vCPUs;
     /// 14" MacBook Pros and fanless MacBook Airs default to 2 vCPUs.
     var defaultMeetingModeCPUs: Int {
         let model = modelIdentifier.lowercased()
-        // Known 14" MacBook Pro and MacBook Air identifiers have tighter quiet thermal budgets.
-        if model.contains("macbookair") || model.hasPrefix("mac14,2") || model.hasPrefix("mac14,15")
-            || model.hasPrefix("mac15,12") || model.hasPrefix("mac15,13")
-            || model.hasPrefix("mac16,12") || model.hasPrefix("mac16,13") {
-            return 2
-        }
-        // 14" MacBook Pro families (MacBookPro18,3/4, Mac14,5/9, Mac15,3/6/8/10, Mac16,1/6/8, Mac17,x 14")
-        let compactProPrefixes = [
-            "macbookpro18,3", "macbookpro18,4",
-            "mac14,5", "mac14,9",
-            "mac15,3", "mac15,6", "mac15,8", "mac15,10",
-            "mac16,1", "mac16,6", "mac16,8",
-            "mac17,2", "mac17,6", "mac17,8",
-        ]
-        if compactProPrefixes.contains(where: { model == $0 }) {
-            return 2
-        }
-        if logicalCPUs <= 10 {
+        if model.contains("macbookair") || Self.twoCPUModels.contains(model) || logicalCPUs <= 10 {
             return 2
         }
         return 4

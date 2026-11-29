@@ -477,11 +477,8 @@ struct ProcessExecutor: ProcessExecuting {
     ) -> ProcessWaitOutcome {
         let pollsForCancellation = cancellable && checkCancellation != nil
         guard pollsForCancellation || maximumExecutionDeadline != nil || continuousDeadline != nil else {
-            guard let deadline else {
-                waitIndefinitely()
-                return .exited
-            }
-            return wait(deadline) == .success ? .exited : .timedOut
+            waitIndefinitely()
+            return .exited
         }
 
         while true {

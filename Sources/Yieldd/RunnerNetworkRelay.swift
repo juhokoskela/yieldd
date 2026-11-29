@@ -123,10 +123,20 @@ final class RunnerNetworkRelay: @unchecked Sendable {
             guard !removed else { return }
             try? lifetime.fileHandleForWriting.close()
             if launched, process.isRunning {
-                waitForExit(seconds: 1, deadline: deadline)
+                let stage1Limit: TimeInterval
+                let stage2Limit: TimeInterval
+                if let deadline {
+                    let remaining = max(0, Double(Int64(bitPattern: deadline.uptimeNanoseconds) - Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)) / 1_000_000_000)
+                    stage1Limit = min(1, remaining * 0.25)
+                    stage2Limit = min(1, remaining * 0.35)
+                } else {
+                    stage1Limit = 1
+                    stage2Limit = 1
+                }
+                waitForExit(seconds: stage1Limit, deadline: deadline)
                 if process.isRunning {
                     process.terminate()
-                    waitForExit(seconds: 1, deadline: deadline)
+                    waitForExit(seconds: stage2Limit, deadline: deadline)
                 }
                 if process.isRunning {
                     guard kill(process.processIdentifier, SIGKILL) == 0 || errno == ESRCH else { throw Self.posixError() }

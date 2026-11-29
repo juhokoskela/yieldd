@@ -179,7 +179,7 @@ func (s *stateStore) read() (*state, error) {
 	if value.ScaleSetID < 0 || (len(value.Leases) != 0 && value.ScaleSetID == 0) {
 		return nil, errors.New("invalid scale set identity")
 	}
-	if len(value.Leases) > maximumAssignments*2 {
+	if len(value.Leases) > maximumLeases {
 		return nil, errors.New("too many saved assignments")
 	}
 	var slots [maximumAssignments]bool

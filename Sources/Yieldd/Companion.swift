@@ -15,6 +15,7 @@ final class CompanionModel {
     private(set) var checking = true
     private var revision = 0
     private var refreshing = false
+    private var pendingRefresh = false
     private let request: @Sendable (String) throws -> AgentControlSnapshot
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
 
@@ -38,41 +39,61 @@ final class CompanionModel {
     @discardableResult
     func update(_ command: String = "status") async -> String? {
         let refresh = command == "status"
-        guard !changing, !refresh || !refreshing else { return nil }
-        if refresh { refreshing = true } else { changing = true }
+        if changing || (refresh && refreshing) {
+            if refresh { pendingRefresh = true }
+            return nil
+        }
+        if refresh {
+            refreshing = true
+        } else {
+            changing = true
+            // A mutating command fetches a fresh snapshot from the agent, superseding any
+            // earlier coalesced refresh request queued before this command began.
+            pendingRefresh = false
+        }
         revision += 1
         let current = revision
-        defer { if refresh { refreshing = false } else { changing = false } }
+        var resultMessage: String?
         do {
             let value: AgentControlSnapshot = try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async { [request] in
                     continuation.resume(with: Result { try request(command) })
                 }
             }
-            guard current == revision else { return nil }
-            if !refresh { rejectedChange = nil }
-            error = rejectedChange
-            unavailableReport = nil
-            snapshot = value
+            if current == revision {
+                if !refresh { rejectedChange = nil }
+                error = rejectedChange
+                unavailableReport = nil
+                snapshot = value
+                checking = false
+            }
         } catch {
-            guard current == revision else { return nil }
-            if refresh {
-                snapshot = nil
-                let report: AgentStatusReport? = await withCheckedContinuation { continuation in
+            var report: AgentStatusReport?
+            if refresh && current == revision {
+                report = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .utility).async { [loadDiagnostics] in
                         continuation.resume(returning: loadDiagnostics())
                     }
                 }
-                if current == revision { unavailableReport = report }
             }
-            let message = describeError(error)
-            if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
-            self.error = message
-            checking = false
-            return message
+            if current == revision {
+                if refresh {
+                    snapshot = nil
+                    unavailableReport = report
+                }
+                let message = describeError(error)
+                if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
+                self.error = message
+                checking = false
+                resultMessage = message
+            }
         }
-        checking = false
-        return nil
+        if refresh { refreshing = false } else { changing = false }
+        if pendingRefresh && !refreshing && !changing {
+            pendingRefresh = false
+            await update("status")
+        }
+        return resultMessage
     }
 
     func dismissRejection() {
@@ -147,6 +168,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private var polling: Task<Void, Never>?
     private var stateChangeToken: Int32?
     private weak var openMenu: NSMenu?
+    private var lastIconSymbol: String?
 
     init(model: CompanionModel = CompanionModel()) { self.model = model }
 
@@ -218,7 +240,8 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         else { symbol = "square.stack.3d.up" }
         let description = ["yieldd", model.admission, running > 0 ? "\(running) running" : nil, issue ? "Connection issue" : nil]
             .compactMap { $0 }.joined(separator: ", ")
-        guard button.toolTip != description else { return }
+        guard button.toolTip != description || lastIconSymbol != symbol else { return }
+        lastIconSymbol = symbol
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         image?.isTemplate = true
         button.image = image
@@ -342,7 +365,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 timed.submenu = timedMenu
                 menu.addItem(timed)
             }
-            if snapshot.pausedByBattery == true && snapshot.pauseOnBattery == true && !manual {
+            if snapshot.pausedByBattery == true && snapshot.pauseOnBattery == true && snapshot.meetingMode != true && !manual {
                 let allow = command("Allow New Jobs on Battery", #selector(allowOnBattery))
                 allow.subtitle = "Turns off the battery pause setting"
                 allow.isEnabled = !model.changing
@@ -402,16 +425,18 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @discardableResult
     private func refreshPresentation(_ command: String = "status") async -> String? {
         let previous = model.snapshot
+        let previousFailure = model.unavailableReport?.lastFailure
         let admission = model.admission
         let error = await model.update(command)
         updateIcon()
         if let menu = openMenu {
             let current = model.snapshot
-            if admission != model.admission || previous?.workers != current?.workers ||
-                previous?.manuallyPaused != current?.manuallyPaused || previous?.meetingMode != current?.meetingMode ||
-                previous?.meetingModeCPUs != current?.meetingModeCPUs ||
-                previous?.meetingModeConfiguredCPUs != current?.meetingModeConfiguredCPUs ||
-                previous?.lastError != current?.lastError || previous?.memory != current?.memory {
+            let snapshotChanged = switch (previous, current) {
+            case (nil, nil): false
+            case let (lhs?, rhs?): rhs.hasVisibleChanges(from: lhs)
+            default: true
+            }
+            if admission != model.admission || snapshotChanged || previousFailure != model.unavailableReport?.lastFailure {
                 menuNeedsUpdate(menu)
             }
         }

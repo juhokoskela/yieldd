@@ -37,6 +37,10 @@ type localLease struct {
 	WorkflowRunID int64      `json:"workflow_run_id,omitempty"`
 }
 
+func (l *localLease) retired() bool {
+	return l.Fenced || l.JobCompleted || (!l.JobStarted && (l.expired() || l.FenceIntent))
+}
+
 func (l *localLease) expired() bool {
 	remaining := time.Until(l.Expires)
 	lifetime := offerLifetime
@@ -216,7 +220,7 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 	if l.Local.Fenced {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
-	if !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && a.jobStartedByEvent[l.Name] && time.Since(a.lastBusyCheck[l.Name]) < busyCheckInterval {
+	if checkedAt, ok := a.busyConfirmedAt[l.Name]; ok && !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && time.Since(checkedAt) < busyCheckInterval {
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	busy, err := a.bootstrap.runnerBusy(ctx, a.state.Config.Repository, l.RunnerID)
@@ -224,22 +228,19 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 		return nil, err
 	}
 	if busy {
-		if a.lastBusyCheck == nil {
-			a.lastBusyCheck = make(map[string]time.Time)
+		wasStarted := l.Local.JobStarted
+		if err := a.promoteToStarted(); err != nil {
+			return nil, err
 		}
-		a.lastBusyCheck[l.Name] = time.Now()
-		if !l.Local.JobStarted || l.Local.FenceIntent {
-			next := *l.Local
-			next.JobStarted = true
-			next.FenceIntent = false
-			if err := a.saveLocal(&next); err != nil {
-				return nil, err
+		if wasStarted {
+			if a.busyConfirmedAt == nil {
+				a.busyConfirmedAt = make(map[string]time.Time)
 			}
+			a.busyConfirmedAt[l.Name] = time.Now()
 		}
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
-	delete(a.lastBusyCheck, l.Name)
-	delete(a.jobStartedByEvent, l.Name)
+	delete(a.busyConfirmedAt, l.Name)
 	if l.Local.FenceIntent {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
@@ -266,7 +267,12 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 	}
 	if (l.Local.Fenced || l.Local.FenceIntent) && event == jobStarted {
 		// A fenced or pending-fence runner cannot be reauthorized by a delayed start event;
-		// only an authoritative GitHub REST busy check or JobStillRunningError can clear FenceIntent.
+		// preserve WorkflowRunID if useful, without setting JobStarted or arming the cache.
+		if l.Local.FenceIntent && workflowRunID > 0 && l.Local.WorkflowRunID == 0 {
+			next := *l.Local
+			next.WorkflowRunID = workflowRunID
+			return a.saveLocal(&next)
+		}
 		return nil
 	}
 	next := *l.Local
@@ -277,16 +283,15 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 	if event != jobStarted && !next.JobCompleted {
 		next.JobCompleted = true
 		next.JobSucceeded = event == jobSucceeded
+		// Job completion unblocks any pending local busy-cleanup backoff immediately.
+		delete(a.hostedCleanupRetry, l.Name)
+		delete(a.localCleanupDelay, l.Name)
 	}
 	if event == jobStarted && !l.CleanupIntent {
-		if a.jobStartedByEvent == nil {
-			a.jobStartedByEvent = make(map[string]bool)
+		if a.busyConfirmedAt == nil {
+			a.busyConfirmedAt = make(map[string]time.Time)
 		}
-		if a.lastBusyCheck == nil {
-			a.lastBusyCheck = make(map[string]time.Time)
-		}
-		a.jobStartedByEvent[l.Name] = true
-		a.lastBusyCheck[l.Name] = time.Now()
+		a.busyConfirmedAt[l.Name] = time.Now()
 	}
 	if next == *l.Local {
 		return nil
@@ -314,14 +319,14 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	}
 	_, err := a.finishCleanup(ctx, true)
 	if errors.Is(err, runnerStillBusy) {
+		a.scheduleLocalCleanupRetry(l.Name)
 		a.logger.Info("Local cleanup recorded; waiting asynchronously for GitHub runner to become idle before removal", "runner", l.Name)
-		a.device.redrive(a.state.Owner)
 		return nil
 	}
 	return err
 }
 
-func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool) (bool, error) {
+func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveDemand *int) (bool, error) {
 	l := a.lease
 	if l.Local.Phase == localIssued {
 		a.reportLocalHold("Local assignment retains its slot until the Mac confirms guest destruction")
@@ -351,34 +356,40 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool) (bool
 	if !expired {
 		return false, nil
 	}
-	busyPromoted := false
-	if a.hasUnfencedExpiredLocal() {
-		var ready bool
+	// Confirm live GitHub scale-set demand before fencing siblings or converting to paid hosted fallback.
+	var demand int
+	if liveDemand != nil {
+		demand = *liveDemand
+	} else {
 		var err error
-		ready, busyPromoted, err = a.fenceExpiredLocalForOverflow(ctx)
-		if err != nil {
-			return false, err
-		}
-		if !ready {
-			return false, nil
-		}
-	}
-	if busyPromoted || a.hasNonSupplyLease() {
-		count, err := a.readPlacementDemand(ctx)
+		demand, err = a.readPlacementDemand(ctx)
 		if err != nil {
 			return false, err
 		}
 		if !a.demandRetryAt.IsZero() {
 			return false, nil
 		}
-		// Supply count includes this expired offer, so subtract 1 to check whether
-		// remaining active runners already cover current demand.
-		if count <= a.supplyCount()-1 {
-			if err := a.beginCleanup(""); err != nil {
-				return false, err
-			}
-			return a.finishCleanup(ctx, true)
+	}
+	// Supply count includes this expired offer, so subtract 1 to check whether
+	// remaining active runners already cover live demand.
+	if demand <= a.supplyCount()-1 {
+		if err := a.beginCleanup(""); err != nil {
+			return false, err
 		}
+		return a.finishCleanup(ctx, true)
+	}
+	ready, busyPromoted, err := a.fenceExpiredLocalForOverflow(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !ready {
+		return false, nil
+	}
+	if busyPromoted && demand <= a.supplyCount()-1 {
+		if err := a.beginCleanup(""); err != nil {
+			return false, err
+		}
+		return a.finishCleanup(ctx, true)
 	}
 	// An expired, unaccepted offer never carried credentials. Convert it to hosted provisioning.
 	if err := a.saveLocal(nil); err != nil {

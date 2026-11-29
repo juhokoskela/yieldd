@@ -130,18 +130,42 @@ final class SystemPowerMonitor: @unchecked Sendable {
         return (capabilities & cpuBit) != 0 && (capabilities & graphicsBit) == 0
     }
 
+    private struct DarkWakeCache {
+        var value = false
+        var updatedAt: TimeInterval = -.infinity
+    }
+    private static let darkWakeCache = OSAllocatedUnfairLock(initialState: DarkWakeCache())
+    private static let darkWakeCacheTTL: TimeInterval = 2
+
+    static func invalidateDarkWakeCache() {
+        darkWakeCache.withLock { $0.updatedAt = -.infinity }
+    }
+
     /// Reads whether the Mac is currently in a DarkWake (background maintenance wake
-    /// while display/user session is asleep) from `IOPMrootDomain`.
+    /// while display/user session is asleep) from `IOPMrootDomain`, cached briefly
+    /// to avoid repeated IOKit registry lookups across 1Hz slot polls.
     static func isDarkWake() -> Bool {
-        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        guard rootDomain != 0 else { return false }
-        defer { IOObjectRelease(rootDomain) }
-        if let capabilities = IORegistryEntryCreateCFProperty(
-            rootDomain, "System Capabilities" as CFString, kCFAllocatorDefault, 0
-        )?.takeRetainedValue() as? NSNumber {
-            return isDarkWakeCapabilities(capabilities.uint32Value)
+        let now = continuousMonotonicSeconds()
+        let cached = darkWakeCache.withLock { $0 }
+        if now - cached.updatedAt < darkWakeCacheTTL {
+            return cached.value
         }
-        return false
+        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        let value: Bool
+        if rootDomain != 0 {
+            defer { IOObjectRelease(rootDomain) }
+            if let capabilities = IORegistryEntryCreateCFProperty(
+                rootDomain, "System Capabilities" as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue() as? NSNumber {
+                value = isDarkWakeCapabilities(capabilities.uint32Value)
+            } else {
+                value = false
+            }
+        } else {
+            value = false
+        }
+        darkWakeCache.withLock { $0 = DarkWakeCache(value: value, updatedAt: now) }
+        return value
     }
 }
 
