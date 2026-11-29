@@ -933,6 +933,34 @@ func TestInconclusiveBusyCleanupBlocksSiblingExpiredOfferConversionInBothOrders(
 			}
 		})
 	})
+
+	t.Run("fresh_sibling_offer_still_accepted_during_inconclusive_cleanup", func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		issued := issueLocal(t, c, 0, 2)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		offer := c.device.pollNow(1)
+		if offer == nil {
+			t.Fatal("expected fresh offer on slot 1")
+		}
+		c.state.Leases[issued.Runner].CleanupIntent = true
+		c.state.Leases[issued.Runner].Local.JobStarted = false
+
+		w.busy = true
+		w.assignedJobs = 2
+		c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		// Fresh sibling offer must still be accepted cleanly without HTTP 410.
+		if !c.demandRetryAt.IsZero() {
+			t.Fatalf("inconclusive cleanup should not set demandRetryAt: %v", c.demandRetryAt)
+		}
+		if _, err := c.acceptDevice(t.Context(), requestFor(offer)); err != nil {
+			t.Fatalf("expected fresh sibling offer to be accepted during inconclusive cleanup: %v", err)
+		}
+	})
 }
 
 type recordingBusyErrorAPI struct {

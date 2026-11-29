@@ -60,6 +60,7 @@ type coordinator struct {
 	verificationRetryDelay time.Duration
 	maxFallbackRunners     int
 	demandRetryAt          time.Time
+	offerFallbackRetryAt   time.Time
 	hostedCleanupRetry     map[string]time.Time
 	localCleanupDelay      map[string]time.Duration
 	hostedBackoffUntil     time.Time
@@ -406,6 +407,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	})
 	provisioningPaused := c.paused != nil
 	localCleanupInconclusive := false
+	c.offerFallbackRetryAt = time.Time{}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && !c.demandRetryAt.IsZero() && len(failures) == 0 {
@@ -426,9 +428,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		if local != nil && !l.CleanupIntent && (local.Phase == localOffered || local.Phase == localDeclined) &&
 			(!c.demandRetryAt.IsZero() || localCleanupInconclusive || (!surplus[name] && completed && !provisioningPaused)) {
-			if localCleanupInconclusive && c.demandRetryAt.IsZero() {
-				// Suppress immediate offer-expiry wakeups in the event loop until the next cleanup retry.
-				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			if localCleanupInconclusive && local.expired() && c.offerFallbackRetryAt.IsZero() {
+				// Suppress immediate expired-offer wakeups without touching demandRetryAt so
+				// fresh sibling offers can still confirm demand and be accepted.
+				c.offerFallbackRetryAt = time.Now().Add(cleanupRetryDelay)
 			}
 			continue
 		}

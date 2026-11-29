@@ -72,6 +72,9 @@ func (s *coordinatorLoop) run() error {
 				when := l.Local.Expires
 				if l.Local.expired() {
 					when = time.Now()
+					if l.Local.Phase != localAccepted && s.worker.offerFallbackRetryAt.After(when) {
+						when = s.worker.offerFallbackRetryAt
+					}
 				}
 				if deadline.IsZero() || when.Before(deadline) {
 					deadline = when
