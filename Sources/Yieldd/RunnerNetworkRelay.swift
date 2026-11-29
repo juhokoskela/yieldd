@@ -1,6 +1,73 @@
 import Darwin
 import Foundation
 
+private final class RelayStopSignal: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var exited = false
+    private var activeStops = 0
+    private var stopDeadline: DispatchTime?
+
+    func signalExited() {
+        condition.lock()
+        exited = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func enterStop(deadline: DispatchTime?) {
+        condition.lock()
+        activeStops += 1
+        if let deadline {
+            if let existing = stopDeadline {
+                if deadline < existing {
+                    stopDeadline = deadline
+                    condition.broadcast()
+                }
+            } else {
+                stopDeadline = deadline
+                condition.broadcast()
+            }
+        }
+        condition.unlock()
+    }
+
+    func leaveStop() {
+        condition.lock()
+        activeStops -= 1
+        if activeStops == 0 {
+            stopDeadline = nil
+        }
+        condition.unlock()
+    }
+
+    func waitForExit(defaultSeconds: TimeInterval, stageFraction: Double?) {
+        let stageStart = DispatchTime.now()
+        condition.lock()
+        defer { condition.unlock() }
+        while !exited {
+            let now = DispatchTime.now()
+            let stageLimit: DispatchTime
+            if let deadline = stopDeadline {
+                if let fraction = stageFraction {
+                    let budget = max(0, Self.seconds(from: stageStart, to: deadline)) * fraction
+                    stageLimit = min(stageStart + min(defaultSeconds, budget), deadline)
+                } else {
+                    stageLimit = min(stageStart + defaultSeconds, deadline)
+                }
+            } else {
+                stageLimit = stageStart + defaultSeconds
+            }
+            let remaining = Self.seconds(from: now, to: stageLimit)
+            if remaining <= 0 { return }
+            condition.wait(until: Date(timeIntervalSinceNow: remaining))
+        }
+    }
+
+    private static func seconds(from start: DispatchTime, to end: DispatchTime) -> TimeInterval {
+        Double(Int64(bitPattern: end.uptimeNanoseconds) - Int64(bitPattern: start.uptimeNanoseconds)) / 1_000_000_000
+    }
+}
+
 // Process and descriptor operations are serialized by lock. The relay's stdin
 // is a lifetime pipe: only this owner holds its write end, marked close-on-exec.
 final class RunnerNetworkRelay: @unchecked Sendable {
@@ -11,7 +78,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
     private let lifetime = Pipe()
     private let readiness = Pipe()
     private let lock = NSLock()
-    private let exited = DispatchSemaphore(value: 0)
+    private let stopSignal = RelayStopSignal()
     private var launched = false
     private var removed = false
 
@@ -63,7 +130,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         process.standardOutput = readiness
         // The trusted relay emits bounded per-reason summaries, not packet contents.
         process.standardError = FileHandle.standardError
-        process.terminationHandler = { [exited] _ in exited.signal() }
+        process.terminationHandler = { [stopSignal] _ in stopSignal.signalExited() }
     }
 
     private func launch(timeout: TimeInterval, checkCancellation: () throws -> Void) throws {
@@ -119,28 +186,23 @@ final class RunnerNetworkRelay: @unchecked Sendable {
     }
 
     func stop(deadline: DispatchTime? = nil) throws {
+        // Tighten any in-flight stop's deadline before waiting on lock so a sleep
+        // callback can immediately shorten an ordinary teardown's wait stages, and
+        // reset the shared deadline once all concurrent stop callers have exited.
+        stopSignal.enterStop(deadline: deadline)
+        defer { stopSignal.leaveStop() }
         try lock.withLock {
             guard !removed else { return }
             try? lifetime.fileHandleForWriting.close()
             if launched, process.isRunning {
-                let stage1Limit: TimeInterval
-                let stage2Limit: TimeInterval
-                if let deadline {
-                    let remaining = max(0, Double(Int64(bitPattern: deadline.uptimeNanoseconds) - Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)) / 1_000_000_000)
-                    stage1Limit = min(1, remaining * 0.25)
-                    stage2Limit = min(1, remaining * 0.35)
-                } else {
-                    stage1Limit = 1
-                    stage2Limit = 1
-                }
-                waitForExit(seconds: stage1Limit, deadline: deadline)
+                stopSignal.waitForExit(defaultSeconds: 1, stageFraction: 0.25)
                 if process.isRunning {
                     process.terminate()
-                    waitForExit(seconds: stage2Limit, deadline: deadline)
+                    stopSignal.waitForExit(defaultSeconds: 1, stageFraction: 0.35)
                 }
                 if process.isRunning {
                     guard kill(process.processIdentifier, SIGKILL) == 0 || errno == ESRCH else { throw Self.posixError() }
-                    waitForExit(seconds: 2, deadline: deadline)
+                    stopSignal.waitForExit(defaultSeconds: 2, stageFraction: nil)
                 }
                 guard !process.isRunning else { throw RunnerNetworkRelayError.stopTimedOut }
             }
@@ -151,10 +213,6 @@ final class RunnerNetworkRelay: @unchecked Sendable {
             catch CocoaError.fileNoSuchFile {}
             removed = true
         }
-    }
-
-    private func waitForExit(seconds: TimeInterval, deadline: DispatchTime?) {
-        _ = exited.wait(timeout: min(.now() + seconds, deadline ?? .distantFuture))
     }
 
     deinit { try? stop() }

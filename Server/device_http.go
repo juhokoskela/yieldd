@@ -146,9 +146,18 @@ func (s *coordinatorLoop) redrive() error {
 			if l.Local == nil || !(l.CleanupIntent || ((l.Local.Phase == localAccepted || l.Local.Phase == localDeclined) && l.Local.expired())) {
 				continue
 			}
+			if l.CleanupIntent && time.Now().Before(s.worker.hostedCleanupRetry[name]) {
+				continue
+			}
 			if _, err := a.reconcile(ctx, true); err != nil {
 				if isJournalWrite(err) || onlyCancellation(err) {
 					return err
+				}
+				if errors.Is(err, runnerStillBusy) {
+					s.worker.scheduleLocalCleanupRetry(name)
+				} else {
+					delete(s.worker.hostedCleanupRetry, name)
+					delete(s.worker.localCleanupDelay, name)
 				}
 				s.worker.logger.Warn("Local cleanup retained during session setup", "runner", name, "error", err)
 			}

@@ -1374,3 +1374,128 @@ func singlePassRecoveryDestroysLocalGuestBeforeRequiringToken() throws {
     }
     #expect(steps.withLock { $0 } == ["destroyLocal", "loadToken"])
 }
+
+@Test
+func sleepDeadlineShortensInFlightOrdinaryRelayStop() throws {
+    let shortID = String(UUID().uuidString.prefix(8))
+    let dir = URL(fileURLWithPath: "/tmp/yr2-\(shortID)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let script = URL(fileURLWithPath: "/tmp/yr2-script-\(shortID).sh")
+    let body = """
+    #!/bin/sh
+    trap '' TERM
+    printf '{"version":2,"ssh":"%s.ssh"}\\n' "$2"
+    exec /bin/sleep 30
+    """
+    try Data(body.utf8).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script) }
+
+    let relay = try RunnerNetworkRelay.start(executableURL: script, directory: dir, startupTimeout: 5)
+    #expect(relay.isRunning)
+
+    // Start an ordinary teardown (deadline: nil, 1s stage1 + 1s stage2) FIRST.
+    let ordinaryDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        _ = try? relay.stop(deadline: nil)
+        ordinaryDone.signal()
+    }
+    Thread.sleep(forTimeInterval: 0.1)
+
+    // Sleep arrives while ordinary stop holds relay.lock; sleep must shorten it and exit with relay dead.
+    let start = continuousMonotonicSeconds()
+    try relay.stop(deadline: .now() + .milliseconds(800))
+    let elapsed = continuousMonotonicSeconds() - start
+    #expect(elapsed < 0.9)
+    #expect(!relay.isRunning)
+    #expect(ordinaryDone.wait(timeout: .now() + 1) == .success)
+}
+
+@Test
+func appleContainerTeardownBlocksConcurrentCPUQuotaImmediately() throws {
+    final class PausingDeleteExecutor: ProcessExecuting, @unchecked Sendable {
+        let deleteEntered = DispatchSemaphore(value: 0)
+        let allowDelete = DispatchSemaphore(value: 0)
+        let requests = Mutex<[ProcessRequest]>([])
+        func execute(_ request: ProcessRequest) throws -> ProcessResult {
+            requests.withLock { $0.append(request) }
+            if request.arguments.starts(with: ["machine", "inspect"]) {
+                let id = request.arguments[2]
+                let socket = requests.withLock {
+                    $0.first(where: { $0.arguments.starts(with: ["machine", "create"]) })
+                        .flatMap { req -> String? in
+                            guard let idx = req.arguments.firstIndex(of: "--network-socket"),
+                                  idx + 1 < req.arguments.count else { return nil }
+                            return req.arguments[idx + 1]
+                        } ?? ""
+                }
+                let json = "[{\"id\":\"\(id)\",\"homeMount\":\"none\",\"networkSocket\":\"\(socket)\"}]"
+                return ProcessResult(stdout: Data(json.utf8), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+            if request.arguments.starts(with: ["machine", "list"]) {
+                return ProcessResult(stdout: Data("\(testOfferLinux.runner)\n".utf8), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+            if request.arguments.starts(with: ["machine", "delete"]) {
+                deleteEntered.signal()
+                _ = allowDelete.wait(timeout: .now() + 5)
+            }
+            return ProcessResult(stdout: Data(), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+        }
+    }
+    final class DummyRelay: RunnerNetworkRelaying, @unchecked Sendable {
+        let socketURL: URL
+        let sshSocketURL: URL
+        init(socketURL: URL, sshSocketURL: URL) {
+            self.socketURL = socketURL
+            self.sshSocketURL = sshSocketURL
+        }
+        var isRunning: Bool { true }
+        func check() throws {}
+        func stop(deadline: DispatchTime?) throws {}
+    }
+    struct DummyNetwork: RunnerNetworking {
+        let dir: URL
+        func start(for id: RunnerID, checkCancellation: () throws -> Void) throws -> any RunnerNetworkRelaying {
+            DummyRelay(socketURL: dir.appendingPathComponent("relay.sock"), sshSocketURL: dir.appendingPathComponent("ssh.sock"))
+        }
+    }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("teardown-quota-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let executor = PausingDeleteExecutor()
+    let backend = try AppleContainerBackend(
+        containerURL: URL(fileURLWithPath: "/usr/bin/true"),
+        executor: executor,
+        stateDirectory: dir,
+        loadStorage: { nil },
+        network: DummyNetwork(dir: dir),
+        checkCancellation: {},
+        dockerReadiness: DockerReadiness(wait: { _ in }, checkCancellation: {})
+    )
+    let id = RunnerID(value: testOfferLinux.runner)
+    try backend.create(id: id, memory: .full)
+
+    let destroyDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        _ = try? backend.destroy(id)
+        destroyDone.signal()
+    }
+    #expect(executor.deleteEntered.wait(timeout: .now() + 2) == .success)
+
+    // While deletion is paused, concurrent quota updates must be rejected with .notReady and never exec `cpu`.
+    #expect(throws: AppleContainerBackendError.notReady(id)) {
+        try backend.applyResolvedCPUQuota({ 2 }, on: id)
+    }
+
+    executor.allowDelete.signal()
+    #expect(destroyDone.wait(timeout: .now() + 2) == .success)
+
+    let cpuRequests = executor.requests.withLock { list in
+        list.filter { $0.arguments.contains("cpu") }
+    }
+    #expect(cpuRequests.isEmpty)
+}

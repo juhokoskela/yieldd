@@ -388,17 +388,21 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 		}
 	}
-	// Verify dispatched identities before any sibling can resume provisioning.
+	// Verify dispatched identities first, then reconcile cleanup obligations before offers
+	// so inconclusive busy cleanups block sibling offer conversions regardless of UUID order.
 	names := c.names()
-	slices.SortStableFunc(names, func(a, b string) int {
-		first, second := c.state.Leases[a].DispatchIntent, c.state.Leases[b].DispatchIntent
-		if first == second {
+	reconcilePriority := func(name string) int {
+		l := c.state.Leases[name]
+		if l.DispatchIntent {
 			return 0
 		}
-		if first {
-			return -1
+		if l.CleanupIntent {
+			return 1
 		}
-		return 1
+		return 2
+	}
+	slices.SortStableFunc(names, func(a, b string) int {
+		return reconcilePriority(a) - reconcilePriority(b)
 	})
 	provisioningPaused := c.paused != nil
 	localCleanupInconclusive := false
@@ -421,7 +425,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			continue
 		}
 		if local != nil && !l.CleanupIntent && (local.Phase == localOffered || local.Phase == localDeclined) &&
-			(!c.demandRetryAt.IsZero() || completed && !provisioningPaused) {
+			(!c.demandRetryAt.IsZero() || localCleanupInconclusive || (!surplus[name] && completed && !provisioningPaused)) {
 			continue
 		}
 		if local != nil && l.CleanupIntent && time.Now().Before(c.hostedCleanupRetry[name]) {
@@ -452,8 +456,14 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if err != nil && !isJournalWrite(err) && !onlyCancellation(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && (transientFailure(err) || errors.As(err, &sdkErr)) {
 			if errors.Is(err, runnerStillBusy) {
 				c.scheduleLocalCleanupRetry(name)
-			} else if a.lease.Local.Phase == localIssued && !a.lease.Local.JobCompleted && !a.lease.Local.Fenced {
-				localCleanupInconclusive = true
+			} else {
+				// Clear any expired per-runner retry deadline so the event loop falls back
+				// to bounded cleanupRetryDelay instead of spinning on a past timestamp.
+				delete(c.hostedCleanupRetry, name)
+				delete(c.localCleanupDelay, name)
+				if a.lease.Local.Phase == localIssued && !a.lease.Local.JobCompleted && !a.lease.Local.Fenced {
+					localCleanupInconclusive = true
+				}
 			}
 			delay := c.localCleanupDelay[name]
 			if delay == 0 {

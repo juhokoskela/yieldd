@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -735,4 +737,149 @@ type blockingRemoveRunnerAPI struct {
 func (b blockingRemoveRunnerAPI) RemoveRunner(ctx context.Context, _ int64) error {
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+type recordingRemoveErrorAPI struct {
+	runnerAPI
+	mu       sync.Mutex
+	err      error
+	attempts []time.Time
+}
+
+func (r *recordingRemoveErrorAPI) RemoveRunner(ctx context.Context, id int64) error {
+	r.mu.Lock()
+	r.attempts = append(r.attempts, time.Now())
+	err := r.err
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return r.runnerAPI.RemoveRunner(ctx, id)
+}
+
+func TestLocalCleanupRetrySpacingInEventLoopAndStartupProtection(t *testing.T) {
+	t.Run("sdk_500_after_busy_complete_spaces_retries_by_cleanup_delay", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, request := localFixture(t)
+			if _, err := c.acceptDevice(t.Context(), request); err != nil {
+				t.Fatal(err)
+			}
+			w.busy = true
+			if err := c.completeDevice(t.Context(), request); err != nil {
+				t.Fatalf("busy /v1/complete must return 200 OK: %v", err)
+			}
+			// Now runner becomes idle, but RemoveRunner returns an untyped SDK 500 across multiple intervals.
+			w.busy = false
+			rec := &recordingRemoveErrorAPI{runnerAPI: c.runners, err: errors.New("sdk 500 internal error")}
+			c.runners = rec
+
+			ctx, cancel := context.WithCancel(t.Context())
+			loop := newCoordinatorLoop(ctx, c)
+			if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			startLoops(t, cancel, []*coordinatorLoop{loop})
+			if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			// Advance across 3 retry intervals (first is the initial 5s busy backoff, then two 5s SDK retry windows).
+			for range 3 {
+				time.Sleep(cleanupRetryDelay)
+				synctest.Wait()
+			}
+			rec.mu.Lock()
+			attempts := append([]time.Time(nil), rec.attempts...)
+			rec.mu.Unlock()
+			if len(attempts) != 3 {
+				t.Fatalf("expected exactly 3 spaced RemoveRunner attempts across 3 intervals, got %d (%v)", len(attempts), attempts)
+			}
+			for i := 1; i < len(attempts); i++ {
+				if gap := attempts[i].Sub(attempts[i-1]); gap < cleanupRetryDelay {
+					t.Fatalf("tight retry loop detected between attempt %d and %d: gap=%v < %v", i-1, i, gap, cleanupRetryDelay)
+				}
+			}
+		})
+	})
+
+	t.Run("protect_cold_devices_advances_busy_cleanup_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, request := localFixture(t)
+			if _, err := c.acceptDevice(t.Context(), request); err != nil {
+				t.Fatal(err)
+			}
+			w.busy = true
+			if err := c.completeDevice(t.Context(), request); err != nil {
+				t.Fatal(err)
+			}
+			c.demandUnavailable = true
+			ctx, cancel := context.WithCancel(t.Context())
+			loop := newCoordinatorLoop(ctx, c)
+			loop.demandObserved = false
+			if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			startLoops(t, cancel, []*coordinatorLoop{loop})
+			// Expire initial 5s backoff while runner stays busy: protectColdDevices must advance to 10s, not spin.
+			time.Sleep(cleanupRetryDelay)
+			synctest.Wait()
+			if err := loop.invoke(t.Context(), func(context.Context) error {
+				retryAt := c.hostedCleanupRetry[request.Runner]
+				if !retryAt.After(time.Now().Add(cleanupRetryDelay)) {
+					t.Fatalf("expected startup redrive to advance busy backoff beyond %v, got %v", cleanupRetryDelay, time.Until(retryAt))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func TestInconclusiveBusyCleanupBlocksSiblingExpiredOfferConversionInBothOrders(t *testing.T) {
+	for _, cleanupFirst := range []bool{true, false} {
+		name := "offer_before_cleanup"
+		if cleanupFirst {
+			name = "cleanup_before_offer"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, w, _ := concurrentFixture(t, 2)
+			issued := issueLocal(t, c, 0, 2)
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+				t.Fatal(err)
+			}
+			offer := c.device.pollNow(1)
+			if offer == nil {
+				t.Fatal("expected offer on slot 1")
+			}
+			// Re-key leases to deterministically test both alphabetical UUID orderings.
+			issuedLease := c.state.Leases[issued.Runner]
+			offerLease := c.state.Leases[offer.Runner]
+			delete(c.state.Leases, issued.Runner)
+			delete(c.state.Leases, offer.Runner)
+			if cleanupFirst {
+				issuedLease.Name = "yieldd-bootstrap-00000000-0000-4000-8000-000000000001"
+				offerLease.Name = "yieldd-bootstrap-ffffffff-ffff-4000-8000-ffffffffffff"
+			} else {
+				offerLease.Name = "yieldd-bootstrap-00000000-0000-4000-8000-000000000001"
+				issuedLease.Name = "yieldd-bootstrap-ffffffff-ffff-4000-8000-ffffffffffff"
+			}
+			c.state.Leases[issuedLease.Name] = issuedLease
+			c.state.Leases[offerLease.Name] = offerLease
+			issuedLease.CleanupIntent = true
+			issuedLease.Local.JobStarted = false
+			offerLease.Local.Expires = time.Now().Add(-time.Second)
+
+			w.busy = true
+			w.assignedJobs = 1
+			c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			if w.dispatched != 0 {
+				t.Fatalf("inconclusive busy cleanup allowed sibling offer conversion in order %s: dispatched=%d", name, w.dispatched)
+			}
+		})
+	}
 }

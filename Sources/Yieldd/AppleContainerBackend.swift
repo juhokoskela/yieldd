@@ -180,7 +180,14 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
     func destroy(_ id: RunnerID) throws {
         try lock.withLock {
             var failures: [RunnerSessionCleanupFailure] = []
-            let guest = stateLock.withLock { guests[id] }
+            // Clear boot eligibility immediately so concurrent quota/stop calls cannot target a
+            // guest being deleted, while retaining the relay reference until cleanup completes.
+            let guest: Guest? = stateLock.withLock {
+                guard var entry = guests[id] else { return nil }
+                entry.booted = false
+                guests[id] = entry
+                return entry
+            }
             if let guest {
                 do { try guest.relay.stop(deadline: maximumExecutionDeadline()) }
                 catch { failures.append(.init(step: .network, error: error)) }
