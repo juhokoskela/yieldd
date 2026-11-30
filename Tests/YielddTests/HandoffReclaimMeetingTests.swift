@@ -284,13 +284,25 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
         unavailableReason: "unavailable",
         lastFailure: AgentReportedError(message: "Keychain locked")
     )
-    let offlineModel = CompanionModel(
-        request: { _ in throw AgentControlError.unavailable },
-        loadDiagnostics: { report }
-    )
-    await offlineModel.update()
-    #expect(offlineModel.admission == "Approval required in Login Items")
-    #expect(offlineModel.unavailableReport?.lastFailure?.message == "Keychain locked")
+    let suite = "dev.yieldd.tests.history." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    func offlineModel(_ report: AgentStatusReport) -> CompanionModel {
+        CompanionModel(request: { _ in throw AgentControlError.unavailable },
+                       loadDiagnostics: { report }, defaults: defaults)
+    }
+    let offline = offlineModel(report)
+    await offline.update()
+    #expect(offline.admission == "Approval required in Login Items")
+    #expect(offline.visibleFailure?.message == "Keychain locked")
+    offline.dismissFailure()
+    let relaunched = offlineModel(report)
+    await relaunched.update()
+    #expect(relaunched.visibleFailure == nil)
+    let newer = offlineModel(AgentStatusReport(registration: .enabled, configuration: nil, live: nil,
+        unavailableReason: "unavailable", lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
+    await newer.update()
+    #expect(newer.visibleFailure?.message == "New failure")
 
     let control = ConnectedAgentControl(directory: directory, usingBattery: { false })
     control.markReady()
@@ -312,6 +324,15 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
     let submenu = try #require(workerRow.submenu)
     #expect(submenu.item(withTitle: "Open GitHub Run…") != nil)
     #expect(submenu.item(withTitle: "Abort Job") != nil)
+    control.session(worker: "linux-0", state: .interrupted(RunnerID(value: testOfferLinux.runner), reason: .operatorAborted))
+    control.finishAssignment(worker: "linux-0")
+    await onlineModel.update()
+    delegate.menuNeedsUpdate(menu)
+    let idleMenu = try #require(menu.item(withTitle: "Linux")?.submenu)
+    let copied = try #require(idleMenu.item(withTitle: "Copy Runner Details")?.representedObject as? String)
+    #expect(copied.contains(testOfferLinux.runner))
+    #expect(copied.contains("an operator request"))
+    #expect(copied.contains("/actions/runs/777"))
 }
 
 @Test
@@ -1383,7 +1404,8 @@ func companionGuardsStaleRefreshErrorsHidesBatteryToggleInMeetingModeAndDetectsT
             }
         }
     }
-    _ = await raceModel.update("resume")
+    _ = await raceModel.update("status")
+    #expect(raceModel.snapshot != nil)
     releaseDiag.signal()
     _ = await refreshTask.value
     #expect(raceModel.snapshot != nil)

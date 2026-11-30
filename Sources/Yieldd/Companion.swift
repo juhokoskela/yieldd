@@ -16,7 +16,8 @@ final class CompanionModel {
     private(set) var recordedFailure: AgentReportedError?
     var receivesNotifications = false
     var historyChanged: (() -> Void)?
-    private var dismissedFailure = UserDefaults.standard.object(forKey: "dismissedAgentFailureDate") as? Date
+    private let defaults: UserDefaults
+    private var dismissedFailure: Date?
     var visibleFailure: AgentReportedError? {
         guard let recordedFailure, dismissedFailure != recordedFailure.occurredAt else { return nil }
         return recordedFailure
@@ -24,7 +25,7 @@ final class CompanionModel {
 
     func dismissFailure() {
         dismissedFailure = recordedFailure?.occurredAt
-        UserDefaults.standard.set(dismissedFailure, forKey: "dismissedAgentFailureDate")
+        defaults.set(dismissedFailure, forKey: "dismissedAgentFailureDate")
         historyChanged?()
     }
 
@@ -32,11 +33,15 @@ final class CompanionModel {
     private var refreshing = false
     private var pendingRefresh = false
     private let request: @Sendable (String) throws -> AgentControlSnapshot
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
 
     init(request: @escaping @Sendable (String) throws -> AgentControlSnapshot = {
         try requestAgentControl($0, timeout: 3)
-    }, loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = CompanionModel.defaultDiagnostics) {
+    }, loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = CompanionModel.defaultDiagnostics,
+       defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        dismissedFailure = defaults.object(forKey: "dismissedAgentFailureDate") as? Date
         self.request = request
         self.loadDiagnostics = loadDiagnostics
     }
@@ -69,6 +74,7 @@ final class CompanionModel {
         revision += 1
         let current = revision
         var resultMessage: String?
+        var needsOfflineDiagnostics = false
         do {
             let value: AgentControlSnapshot = try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async { [request] in
@@ -83,24 +89,24 @@ final class CompanionModel {
                 if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
                 checking = false
                 if changedInstance {
-                    Task {
-                        let report = await diagnostics()
-                        guard snapshot?.instanceID == value.instanceID, recordedFailure != report?.lastFailure else { return }
-                        recordedFailure = report?.lastFailure
+                    historyTask?.cancel()
+                    historyTask = Task { [weak self] in
+                        let failure = await Task.detached(priority: .utility) {
+                            try? AgentFailureStore(directory: yielddApplicationSupportDirectory()).load()
+                        }.value
+                        guard !Task.isCancelled, let self, let snapshot = self.snapshot,
+                              snapshot.instanceID == value.instanceID, recordedFailure != failure else { return }
+                        recordedFailure = failure
                         historyChanged?()
                     }
                 }
             }
         } catch {
-            var report: AgentStatusReport?
-            if refresh && current == revision {
-                report = await diagnostics()
-            }
             if current == revision {
                 if refresh {
                     snapshot = nil
-                    unavailableReport = report
-                    recordedFailure = report?.lastFailure
+                    historyTask?.cancel()
+                    needsOfflineDiagnostics = true
                 }
                 let message = describeError(error)
                 if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
@@ -113,6 +119,14 @@ final class CompanionModel {
         if pendingRefresh && !refreshing && !changing {
             pendingRefresh = false
             await update("status")
+        }
+        if needsOfflineDiagnostics && current == revision {
+            let report = await diagnostics()
+            if current == revision {
+                unavailableReport = report
+                recordedFailure = report?.lastFailure
+                historyChanged?()
+            }
         }
         return resultMessage
     }
@@ -221,7 +235,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             while !Task.isCancelled {
                 await refreshPresentation()
                 let visible = openMenu != nil || settings?.window?.isVisible == true
-                let delay = visible ? .seconds(5) : model.idleRefreshInterval
+                let delay = visible && !model.receivesNotifications ? .seconds(5) : model.idleRefreshInterval
                 do { try await Task.sleep(for: delay, tolerance: .seconds(1)) } catch { return }
             }
         }
@@ -367,7 +381,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     details.addItem(abort)
                 }
                 let copy = command("Copy Runner Details", #selector(copyText(_:)))
-                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact, worker.slotFault, worker.quotaWarning]
+                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact, worker.slotFault, worker.quotaWarning, worker.lastInterruption?.summary, worker.lastInterruption?.runURL?.absoluteString]
                     .compactMap { $0 }.joined(separator: "\n")
                 details.addItem(copy)
                 row.submenu = details

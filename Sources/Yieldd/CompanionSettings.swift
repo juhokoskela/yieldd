@@ -6,8 +6,17 @@ struct CompanionSettings: View {
     let setBatteryPolicy: @MainActor @Sendable (Bool) -> Void
     let setMeetingCPUs: @MainActor @Sendable (Int) -> Void
     @State private var showingError = false
-    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var showingHistory = false
+    @State private var loginStatus: SMAppService.Status?
     @State private var loginItemError: String?
+
+    private func errorDetails(_ failure: AgentReportedError) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(failure.occurredAt, format: .dateTime.hour().minute().day().month())
+                .foregroundStyle(.secondary)
+            ScrollView { Text(failure.message).textSelection(.enabled) }.frame(maxHeight: 88)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -68,6 +77,7 @@ struct CompanionSettings: View {
                     }
                 ))
                 .toggleStyle(.checkbox)
+                .disabled(loginStatus == nil)
                 Text("Shows the yieldd icon automatically at login. Separate from the background runner agent.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -112,15 +122,13 @@ struct CompanionSettings: View {
                     }
                 }
             }
-            if let last = model.snapshot?.lastError ?? model.visibleFailure {
-                DisclosureGroup(model.snapshot?.lastError == nil ? "Recorded agent failure" : "Last agent error", isExpanded: $showingError) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(last.occurredAt, format: .dateTime.hour().minute().day().month())
-                            .foregroundStyle(.secondary)
-                        ScrollView { Text(last.message).textSelection(.enabled) }
-                            .frame(maxHeight: 88)
-                        if model.snapshot?.lastError == nil { Button("Dismiss this failure") { model.dismissFailure() } }
-                    }
+            if let current = model.snapshot?.lastError {
+                DisclosureGroup("Last agent error", isExpanded: $showingError) { errorDetails(current) }
+            }
+            if let previous = model.visibleFailure {
+                DisclosureGroup("Recorded agent failure", isExpanded: $showingHistory) {
+                    errorDetails(previous)
+                    Button("Dismiss this failure") { model.dismissFailure() }
                 }
             }
             if let error = model.error {
