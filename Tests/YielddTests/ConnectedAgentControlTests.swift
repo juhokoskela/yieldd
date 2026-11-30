@@ -454,6 +454,100 @@ func timedReclaimStillAbortsAndAutomaticallyExpiresWhenDirectorySyncFails() thro
 }
 
 @Test
+func reclaimRestoresPauseMarkerAfterFailedResumeSync() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let failSync = Mutex(false)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        synchronizePauseDirectory: { directory in
+            if failSync.withLock({ $0 }) { throw POSIXError(.EIO) }
+            try synchronizeRunnerState(directory)
+        }, notificationName: nil)
+    _ = try control.request("pause")
+    failSync.withLock { $0 = true }
+    #expect(throws: POSIXError(.EIO)) { try control.request("resume") }
+    #expect(control.snapshot.manuallyPaused == true)
+    failSync.withLock { $0 = false }
+    let reclaimed = try control.request("reclaim")
+    #expect(reclaimed.manuallyPaused == true)
+    #expect(ConnectedAgentControl(directory: fixture.directory).snapshot.manuallyPaused == true)
+}
+
+@Test
+func timedReclaimPolicyWriteFailureWhileAlreadyPausedDoesNotAbortActiveJob() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
+    let workers = connectedWorkers(backends: [.linux(containerURL: fixture.directory)], memory: mem, report: { _, _ in })
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        notificationName: nil)
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    let aborted = Mutex(false)
+    try #require(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
+    control.sleepCoordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { _, _ in aborted.withLock { $0 = true }; return true },
+        severNetwork: { _ in }, applyCPUQuota: { _, _ in }))
+    _ = try control.request("pause")
+    let policy = fixture.directory.appendingPathComponent("connected-agent-policy.json")
+    try FileManager.default.createDirectory(at: policy, withIntermediateDirectories: false)
+    let command = try AgentControlRequest(action: "reclaim", durationSeconds: 1800).encodedCommand()
+    #expect(throws: (any Error).self) { try control.request(command) }
+    #expect(!aborted.withLock { $0 })
+    let snapshot = control.snapshot
+    #expect(snapshot.manuallyPaused == true && snapshot.pausedUntil == nil)
+    let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
+    #expect(worker.reclaiming == nil)
+}
+
+@Test
+func timedReclaimSyncFailureWhileAlreadyPausedStillAbortsAndNotifies() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let notification = "dev.yieldd.test.reclaim-sync." + UUID().uuidString
+    let notified = DispatchSemaphore(value: 0)
+    var token: Int32 = 0
+    try #require(notify_register_dispatch(notification, &token, DispatchQueue.global()) { _ in
+        notified.signal()
+    } == NOTIFY_STATUS_OK)
+    defer { notify_cancel(token) }
+
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
+    let workers = connectedWorkers(backends: [.linux(containerURL: fixture.directory)], memory: mem, report: { _, _ in })
+    let failSync = Mutex(false)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        synchronizePauseDirectory: { directory in
+            if failSync.withLock({ $0 }) { throw POSIXError(.EIO) }
+            try synchronizeRunnerState(directory)
+        }, notificationName: notification)
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    let aborted = Mutex(false)
+    try #require(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
+    control.sleepCoordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { reason, _ in
+            if reason == .reclaimed { aborted.withLock { $0 = true } }
+            return true
+        }, severNetwork: { _ in }, applyCPUQuota: { _, _ in }))
+    _ = try control.request("pause")
+    try #require(notified.wait(timeout: .now() + 2) == .success)
+    while notified.wait(timeout: .now()) == .success {}
+
+    failSync.withLock { $0 = true }
+    let command = try AgentControlRequest(action: "reclaim", durationSeconds: 1800).encodedCommand()
+    #expect(throws: POSIXError(.EIO)) { try control.request(command) }
+    #expect(aborted.withLock { $0 })
+    #expect(notified.wait(timeout: .now() + 2) == .success)
+    let snapshot = control.snapshot
+    #expect(snapshot.pausedUntil != nil)
+    let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
+    #expect(worker.reclaiming == true)
+}
+
+@Test
 func connectedControlRejectsMissingInstallationAndKeepsUnexpectedPauseMarkersSafe() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }

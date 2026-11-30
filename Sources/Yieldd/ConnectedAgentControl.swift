@@ -594,10 +594,17 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 stateChanged = true
             }
             let originalPause = paused
+            let originalPausedUntil = pausedUntil
+            let originalResumeGeneration = resumeGeneration
             let originalBatteryPolicy = pauseOnBattery
             defer {
                 reschedulePolicyTimerUnlocked()
-                if paused != originalPause || pauseOnBattery != originalBatteryPolicy { stateChanged = true }
+                if paused != originalPause
+                    || pausedUntil != originalPausedUntil
+                    || resumeGeneration != originalResumeGeneration
+                    || pauseOnBattery != originalBatteryPolicy {
+                    stateChanged = true
+                }
             }
             switch parsed.action {
             case "pause":
@@ -619,8 +626,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 try synchronizeRunnerState(batteryPolicyFile.deletingLastPathComponent())
             case "reclaim":
                 let until = parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } ?? (paused ? pausedUntil : nil)
+                var committed = false
                 defer {
-                    if paused {
+                    if committed {
+                        if !assignments.isEmpty { stateChanged = true }
                         for id in assignments {
                             workers[id]?.reclaiming = true
                             let runner = workers[id]?.runner
@@ -630,7 +639,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                         }
                     }
                 }
-                try setManualPauseUnlocked(enabled: true, until: until)
+                try setManualPauseUnlocked(enabled: true, until: until, committed: &committed)
             case "abort-job":
                 guard let worker = parsed.worker, let runner = parsed.runner, !runner.isEmpty else {
                     throw AgentControlError.invalidRequest
@@ -769,6 +778,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     private func setManualPauseUnlocked(enabled: Bool, until: Date?) throws {
+        var committed = false
+        try setManualPauseUnlocked(enabled: enabled, until: until, committed: &committed)
+    }
+
+    private func setManualPauseUnlocked(enabled: Bool, until: Date?, committed: inout Bool) throws {
         if enabled {
             // Persist timed-pause policy BEFORE creating the pause marker so a failed write
             // never leaves behind an indefinite pause marker on disk.
@@ -781,13 +795,14 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 )
                 try savePolicyUnlocked(nextPolicy)
             }
+            // Always ensure the pause marker exists (createMarker accepts EEXIST),
+            // even if a previous resume unlinked it before a failed directory sync.
+            try Self.createMarker(pauseFile)
             if paused && pausedUntil == nil && until != nil { resumeGeneration += 1 }
-            if !paused {
-                try Self.createMarker(pauseFile)
-                paused = true
-            }
+            paused = true
             pausedUntil = until
             pauseExpiryRetryAt = nil
+            committed = true
             try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
         } else {
             if paused {
