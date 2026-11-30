@@ -22,6 +22,10 @@ struct Member {
 #[derive(Debug, Default)]
 pub(crate) struct Policy(BTreeMap<Member, String>);
 
+fn is_valid_repository_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Policy {
     pub(crate) fn load() -> Result<Self> {
         let Some(value) = std::env::var_os("YIELDD_CACHE_POLICY") else {
@@ -50,9 +54,7 @@ impl Policy {
             let mut hash = Sha256::new();
             hash.update(b"yieldd/shared/v1\0");
             for member in &group {
-                if member.repository_id.is_empty()
-                    || member.repository_id.starts_with('0')
-                    || !member.repository_id.bytes().all(|b| b.is_ascii_digit())
+                if !is_valid_repository_id(&member.repository_id)
                     || !member.reference.starts_with("refs/heads/")
                     || member.reference.len() == "refs/heads/".len()
                     || member.reference.contains(char::is_control)
@@ -89,10 +91,16 @@ impl Policy {
         })
     }
 
-    fn apply(&self, grants: &mut CacheScope) {
+    fn apply(&self, grants: &mut CacheScope) -> Result<(), Unauthorized> {
+        if !is_valid_repository_id(&grants.repo_id) {
+            return Err(Unauthorized("Invalid repository ID in token"));
+        }
         for grant in &mut grants.scopes {
             grant.scope = self.scope(&grants.repo_id, &grant.scope);
         }
+        // The resolved scope already includes the repository or its trusted sharing group.
+        grants.repo_id = "yieldd".to_owned();
+        Ok(())
     }
 }
 
@@ -102,9 +110,7 @@ impl AppState {
         headers: &HeaderMap,
     ) -> Result<CacheScope, Unauthorized> {
         let mut grants = self.verifier.cache_scope(headers).await?;
-        self.policy.apply(&mut grants);
-        // The resolved scope already includes the repository or its trusted sharing group.
-        grants.repo_id = "yieldd".to_owned();
+        self.policy.apply(&mut grants)?;
         Ok(grants)
     }
 }
@@ -142,6 +148,43 @@ pub(crate) fn owner() -> Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::Policy;
+    use crate::scope::{CacheScope, ScopeGrant, Unauthorized};
+
+    fn main_branch_grants(repo_id: &str) -> CacheScope {
+        CacheScope {
+            repo_id: repo_id.to_owned(),
+            scopes: vec![ScopeGrant {
+                scope: "refs/heads/main".to_owned(),
+                permission: 3,
+            }],
+            writer: [0; 32],
+        }
+    }
+
+    #[test]
+    fn invalid_repository_ids_are_rejected_before_grants_change() {
+        let policy = Policy::default();
+        for id in ["", "0", "0123", "123\0extra", "repo", "-1", "123 ", "１２３"] {
+            let mut grants = main_branch_grants(id);
+            let original = grants.clone();
+            assert!(
+                matches!(policy.apply(&mut grants), Err(Unauthorized(_))),
+                "{id:?}"
+            );
+            assert_eq!(grants, original, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn valid_repository_id_preserves_the_private_namespace() {
+        let mut grants = main_branch_grants("123456");
+        Policy::default().apply(&mut grants).unwrap();
+        assert_eq!(grants.repo_id, "yieldd");
+        assert_eq!(
+            grants.scopes[0].scope,
+            "842bbfb31ac1e304c9a24ca406bc24b9f8dee68e05d65e0b9f012a75399f2fcc"
+        );
+    }
 
     #[test]
     fn sharing_is_exact_and_membership_changes_invalidate_the_namespace() {
