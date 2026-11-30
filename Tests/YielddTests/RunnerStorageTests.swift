@@ -154,6 +154,25 @@ func storageCLIRejectsRelativeVolume() throws {
     #expect(StorageConfigureCommand.message(for: error) == "--volume must be an absolute mount point.")
 }
 
+@Test
+func storageRejectsDotComponentsBeforeWalkingCreationPaths() throws {
+    let fixture = try StorageFixture()
+    defer { fixture.remove() }
+    let root = fixture.directory.appendingPathComponent("volume")
+    let parent = root.appendingPathComponent("a")
+    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: parent.appendingPathComponent("link"), withDestinationURL: fixture.directory)
+    let storage = RunnerStorage(volumePath: root.path, volumeUUID: UUID().uuidString)
+    for relative in ["a/link/../nonexistent.txt", "a/./missing", "a/../missing", "missing/../target"] {
+        let url = URL(fileURLWithPath: root.path + "/" + relative)
+        #expect(throws: RunnerStorageError.outsideVolume(path: url.path)) { try storage.validatePaths([url]) }
+    }
+    for path in [root.path + "/.", parent.path + "/.."] {
+        let invalid = RunnerStorage(volumePath: path, volumeUUID: storage.volumeUUID)
+        #expect(throws: RunnerStorageError.volumeUnavailable(path: path)) { try invalid.validatePaths([parent]) }
+    }
+}
+
 @Test(arguments: [false, true])
 func storageRejectsExistingAndDanglingSymlinkPrefixes(dangling: Bool) throws {
     let fixture = try StorageFixture()

@@ -17,12 +17,13 @@ struct ExecutableLocator {
             throw ExecutableLocatorError.invalidName(name)
         }
 
-        let directories = searchPath
+        let entries = searchPath
             .split(separator: ":", omittingEmptySubsequences: false)
             .map(String.init)
-        guard directories.allSatisfy({ !$0.isEmpty }) else {
+        guard entries.allSatisfy({ !$0.isEmpty }) else {
             throw ExecutableLocatorError.emptySearchPathComponent
         }
+        let directories = entries.filter { $0.hasPrefix("/") }
         for directory in directories {
             let candidate = URL(fileURLWithPath: directory, isDirectory: true)
                 .appendingPathComponent(name, isDirectory: false)
