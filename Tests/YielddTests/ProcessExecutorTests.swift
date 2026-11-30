@@ -199,6 +199,68 @@ func drainsOutputLargerThanAPipeBuffer() throws {
 }
 
 @Test
+func drainsBothPipesThroughEOF() throws {
+    let script = #"print STDOUT "a" x 262145; print STDERR "b" x 262147;"#
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/usr/bin/perl"), arguments: ["-e", script])
+    let result = try ProcessExecutor().execute(request).requireSuccess(for: request)
+    #expect(result.stdout == Data(repeating: 97, count: 262145))
+    #expect(result.stderr == Data(repeating: 98, count: 262147))
+}
+
+@Test
+func repeatedExecutionsReleasePipeDescriptors() async {
+    await #expect(processExitsWith: .success) {
+        let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/cat"), arguments: [],
+                                     standardInput: Data([1]))
+        func openFDCount() throws -> Int {
+            try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+        }
+        _ = try ProcessExecutor().execute(request)
+        let before = try openFDCount()
+        for _ in 0..<32 {
+            _ = try ProcessExecutor().execute(request).requireSuccess(for: request)
+        }
+        if try openFDCount() != before { exit(1) }
+    }
+}
+
+@Test
+func cancellationWakesAllPipesHeldByDescendantOutsideProcessGroup() throws {
+    let pidURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+        if let pid = processIdentifierRecorded(at: pidURL) { Darwin.kill(pid, SIGKILL) }
+        try? FileManager.default.removeItem(at: pidURL)
+    }
+    let script = #"""
+        defined(my $pid = fork) or die $!;
+        exit 0 if $pid;
+        setpgrp(0, 0) or die $!;
+        open(my $file, '>', $ARGV[0]) or die $!;
+        print $file $$;
+        close $file;
+        sleep 6;
+        """#
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/usr/bin/perl"),
+        arguments: ["-e", script, pidURL.path], standardInput: Data(repeating: 0, count: 1_000_000), timeout: 3)
+    var cancelledAt: ContinuousClock.Instant?
+    let executor = ProcessExecutor(cancellationPollInterval: 0.01, checkCancellation: {
+        if processIdentifierRecorded(at: pidURL) != nil {
+            cancelledAt = .now
+            throw TestFailure.cancelled
+        }
+    })
+    do {
+        _ = try executor.execute(request)
+        Issue.record("Expected cancellation with all pipe peers still open")
+    } catch let ProcessExecutionError.cancelled(_, _, cause) {
+        #expect(cause as? TestFailure == .cancelled)
+        #expect(cancelledAt.map { $0.duration(to: .now) < .seconds(1.5) } == true)
+        let pid = try #require(processIdentifierRecorded(at: pidURL))
+        #expect(Darwin.kill(pid, 0) == 0)
+    }
+}
+
+@Test
 func retainsOnlyConfiguredOutputTails() throws {
     let stdout = String(repeating: "stdout-", count: 1_000) + "stdout tail"
     let stderr = String(repeating: "stderr-", count: 1_000) + "stderr tail"

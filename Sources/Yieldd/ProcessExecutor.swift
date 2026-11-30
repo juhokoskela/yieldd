@@ -217,11 +217,22 @@ struct ProcessExecutor: ProcessExecuting {
         let stdinPipe = request.standardInput.map { _ in Pipe() }
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        let wakeup = Pipe()
+        let cancellationFD = wakeup.fileHandleForReading.fileDescriptor
+        defer {
+            try? wakeup.fileHandleForReading.close()
+            try? wakeup.fileHandleForWriting.close()
+        }
 
         let process: SpawnedProcess
         do {
+            for handle in [stdoutPipe.fileHandleForReading, stderrPipe.fileHandleForReading,
+                           wakeup.fileHandleForReading, wakeup.fileHandleForWriting] {
+                try configurePipeDescriptor(handle.fileDescriptor)
+            }
             if let stdinPipe {
                 let descriptor = stdinPipe.fileHandleForWriting.fileDescriptor
+                try configurePipeDescriptor(descriptor)
                 guard fcntl(descriptor, F_SETNOSIGPIPE, 1) != -1 else {
                     throw ProcessExecutionError.inputWriteFailed(
                         request: request,
@@ -253,10 +264,12 @@ struct ProcessExecutor: ProcessExecuting {
         let continuousTimeoutDeadline = request.timeout.map { continuousMonotonicSeconds() + $0 }
         let stdoutReader = PipeReader(
             fileHandle: stdoutPipe.fileHandleForReading,
+            cancellationFD: cancellationFD,
             capture: request.outputCapture
         )
         let stderrReader = PipeReader(
             fileHandle: stderrPipe.fileHandleForReading,
+            cancellationFD: cancellationFD,
             capture: request.outputCapture
         )
         let readers = [(CapturedStream.stdout, stdoutReader), (.stderr, stderrReader)]
@@ -264,6 +277,7 @@ struct ProcessExecutor: ProcessExecuting {
             stdinPipe.map { pipe in
                 PipeWriter(
                     fileHandle: pipe.fileHandleForWriting,
+                    cancellationFD: cancellationFD,
                     data: standardInput
                 )
             }
@@ -305,10 +319,8 @@ struct ProcessExecutor: ProcessExecuting {
         switch waitOutcome {
         case .timedOut, .cancelled, .executionDeadlineExceeded:
             terminate(process)
-            for (_, reader) in readers {
-                reader.cancel()
-            }
-            inputWriter?.cancel()
+            // Closing the writer broadcasts EOF to every poller, including workers starting late.
+            try? wakeup.fileHandleForWriting.close()
             group.wait()
         case .exited:
             break
@@ -360,8 +372,7 @@ struct ProcessExecutor: ProcessExecuting {
         }
 
         if let inputWriter, case let .failure(error) = inputWriter.result(),
-           result.terminationReason == .exit, result.terminationStatus == 0,
-           !isBrokenPipe(error) {
+           result.terminationReason == .exit, result.terminationStatus == 0 {
             throw ProcessExecutionError.inputWriteFailed(
                 request: request,
                 underlying: error
@@ -611,15 +622,12 @@ struct ProcessExecutor: ProcessExecuting {
         try? stderr.fileHandleForWriting.close()
     }
 
-    private func isBrokenPipe(_ error: any Error) -> Bool {
-        var current: NSError? = error as NSError
-        while let error = current {
-            if error.domain == NSPOSIXErrorDomain, error.code == Int(EPIPE) {
-                return true
-            }
-            current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    private func configurePipeDescriptor(_ fd: Int32) throws {
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return false
     }
 }
 
@@ -707,41 +715,52 @@ private final class SpawnedProcess: @unchecked Sendable {
     }
 }
 
-// Access to the result and cancellation state is serialized. One task owns the file handle reads.
-private final class PipeReader: @unchecked Sendable {
-    private static let chunkSize = 64 * 1_024
+private func waitForPipe(_ fd: Int32, events: Int32, cancellationFD: Int32) throws -> Bool {
+    var descriptors = [
+        pollfd(fd: fd, events: Int16(events), revents: 0),
+        pollfd(fd: cancellationFD, events: Int16(POLLIN), revents: 0),
+    ]
+    while poll(&descriptors, 2, -1) == -1 {
+        if errno == EINTR { continue }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    // When all writers have closed, finish reading the finite buffered output even during cancellation.
+    if events == POLLIN, descriptors[0].revents & Int16(POLLHUP) != 0 { return true }
+    return descriptors[1].revents == 0
+}
 
+// One worker reads and closes the handle. The result is published under the lock.
+private final class PipeReader: @unchecked Sendable {
     private let fileHandle: FileHandle
+    private let cancellationFD: Int32
     private let capture: ProcessOutputCapture
     private let lock = NSLock()
     private var storedResult: Result<Data, any Error>?
-    private var isCancelled = false
 
-    init(fileHandle: FileHandle, capture: ProcessOutputCapture) {
+    init(fileHandle: FileHandle, cancellationFD: Int32, capture: ProcessOutputCapture) {
         self.fileHandle = fileHandle
+        self.cancellationFD = cancellationFD
         self.capture = capture
     }
 
     func readToEnd() {
-        var output = CapturedOutput(capture: capture)
-        let result: Result<Data, any Error>
-        do {
-            while let chunk = try autoreleasepool(invoking: {
-                try fileHandle.read(upToCount: Self.chunkSize)
-            }), !chunk.isEmpty {
-                output.append(chunk)
+        let result = Result {
+            defer { try? fileHandle.close() }
+            let fd = fileHandle.fileDescriptor
+            var output = CapturedOutput(capture: capture)
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while try waitForPipe(fd, events: POLLIN, cancellationFD: cancellationFD) {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                if count == 0 { break }
+                if count < 0 {
+                    if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                output.append(Data(buffer.prefix(count)))
             }
-            result = .success(output.data)
-        } catch {
-            result = lock.withLock {
-                isCancelled ? .success(output.data) : .failure(error)
-            }
+            return output.data
         }
-        try? fileHandle.close()
-
-        lock.withLock {
-            storedResult = result
-        }
+        lock.withLock { storedResult = result }
     }
 
     func result() -> Result<Data, any Error> {
@@ -751,13 +770,6 @@ private final class PipeReader: @unchecked Sendable {
             }
             return storedResult
         }
-    }
-
-    func cancel() {
-        lock.withLock {
-            isCancelled = true
-        }
-        try? fileHandle.close()
     }
 }
 
@@ -792,30 +804,40 @@ private struct CapturedOutput {
     }
 }
 
-// Access to the result is serialized, and one task owns the file handle writes.
+// One worker writes and closes the handle. The result is published under the lock.
 private final class PipeWriter: @unchecked Sendable {
     private let fileHandle: FileHandle
+    private let cancellationFD: Int32
     private let data: Data
     private let lock = NSLock()
     private var storedResult: Result<Void, any Error>?
 
-    init(fileHandle: FileHandle, data: Data) {
+    init(fileHandle: FileHandle, cancellationFD: Int32, data: Data) {
         self.fileHandle = fileHandle
+        self.cancellationFD = cancellationFD
         self.data = data
     }
 
     func write() {
-        let result = Result<Void, any Error> {
-            try fileHandle.write(contentsOf: data)
-            try fileHandle.close()
+        let result = Result {
+            defer { try? fileHandle.close() }
+            let fd = fileHandle.fileDescriptor
+            try data.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                var offset = 0
+                while offset < bytes.count {
+                    guard try waitForPipe(fd, events: POLLOUT, cancellationFD: cancellationFD) else { return }
+                    let count = Darwin.write(fd, base + offset, bytes.count - offset)
+                    if count < 0 {
+                        if errno == EPIPE { return }
+                        if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    offset += count
+                }
+            }
         }
-        if case .failure = result {
-            try? fileHandle.close()
-        }
-
-        lock.withLock {
-            storedResult = result
-        }
+        lock.withLock { storedResult = result }
     }
 
     func result() -> Result<Void, any Error> {
@@ -825,9 +847,5 @@ private final class PipeWriter: @unchecked Sendable {
             }
             return storedResult
         }
-    }
-
-    func cancel() {
-        try? fileHandle.close()
     }
 }
