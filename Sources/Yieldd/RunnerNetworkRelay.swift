@@ -146,7 +146,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         try lifetime.fileHandleForReading.close()
         try readiness.fileHandleForWriting.close()
 
-        let deadline = continuousMonotonicSeconds() + timeout
+        let deadline = Self.monotonicSeconds() + timeout
         var payload = Data()
         var buffer = [UInt8](repeating: 0, count: 1_025)
         while true {
@@ -169,7 +169,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
             } else if errno != EAGAIN && errno != EINTR {
                 throw Self.posixError()
             }
-            guard continuousMonotonicSeconds() < deadline else { throw RunnerNetworkRelayError.startupTimedOut }
+            guard Self.monotonicSeconds() < deadline else { throw RunnerNetworkRelayError.startupTimedOut }
             var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
             if poll(&descriptorState, 1, 20) < 0, errno != EINTR { throw Self.posixError() }
         }
@@ -234,6 +234,11 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         guard lstat(url.path, &info) == 0 else { throw posixError() }
         guard info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700,
               info.st_uid == getuid() else { throw POSIXError(.EACCES) }
+    }
+
+    // Self-contained because RunnerNetworkRelay.swift is also compiled standalone by network probes.
+    private static func monotonicSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
     }
 
     private static func posixError() -> POSIXError {
