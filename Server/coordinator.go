@@ -458,6 +458,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		if c.demandRetryAt.IsZero() {
 			demandRefreshed = true
+			// Reconciliation can retire a surplus offer and finish before placement.
+			if count != listenerCount {
+				c.refreshOnPlacement = true
+			}
 		}
 	}
 	var surplus map[string]bool

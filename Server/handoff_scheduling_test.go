@@ -79,26 +79,48 @@ func TestRateLimitedCleanupHonorsProviderDeadline(t *testing.T) {
 }
 
 func TestRetiredOfferRequiresFreshPlacementDemand(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, w, _ := concurrentFixture(t, 1)
-		c.device.pollNow(0)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
-		if c.device.pollNow(0) == nil {
-			t.Fatal("expected local offer")
-		}
-		time.Sleep(offerLifetime)
-		w.assignedJobs = 0
-		for range 3 {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-				t.Fatal(err)
-			}
-			if len(c.state.Leases) != 0 || w.dispatched != 0 {
-				t.Fatal("placed runner after live demand fell to zero")
-			}
-		}
-	})
+	for _, test := range []struct {
+		name         string
+		firstReadErr error
+	}{
+		{"immediate", nil},
+		{"after timeout", context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, _ := concurrentFixture(t, 1)
+				c.device.pollNow(0)
+				desired := func() {
+					t.Helper()
+					if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+				desired()
+				if c.device.pollNow(0) == nil {
+					t.Fatal("expected local offer")
+				}
+				time.Sleep(offerLifetime)
+				w.assignedJobs = 0
+				if test.firstReadErr != nil {
+					w.demandErr = test.firstReadErr
+					desired()
+					if c.demandRetryAt.IsZero() {
+						t.Fatal("expected demand retry")
+					}
+					time.Sleep(time.Until(c.demandRetryAt))
+					w.demandErr = nil
+				}
+				for range 3 {
+					reads := w.demandCalls
+					desired()
+					if len(c.state.Leases) != 0 || w.dispatched != 0 || w.demandCalls == reads {
+						t.Fatal("stale listener demand survived offer retirement", w.dispatched, w.demandCalls)
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestPersistentFailuresKeepMaximumBackoff(t *testing.T) {
