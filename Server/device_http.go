@@ -17,10 +17,9 @@ import (
 const cleanupRetryDelay = 5 * time.Second
 
 type coordinatorCall struct {
-	yieldToRenewals bool
-	ctx             context.Context
-	run             func(context.Context) error
-	result          chan error
+	ctx    context.Context
+	run    func(context.Context) error
+	result chan error
 }
 
 // One event loop owns all coordinator state, including writes that span remote API calls.
@@ -28,14 +27,14 @@ type coordinatorLoop struct {
 	worker          *coordinator
 	ctx             context.Context
 	calls           chan coordinatorCall
-	renewals        chan coordinatorCall
+	leaseEvents     chan coordinatorCall
 	capacityChanged chan struct{}
 	demandObserved  bool
 	desiredCount    int
 }
 
 func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLoop {
-	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
+	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), leaseEvents: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
 }
 
 func (s *coordinatorLoop) run() error {
@@ -145,12 +144,12 @@ func (s *coordinatorLoop) run() error {
 			if err := s.redrive(); err != nil {
 				return err
 			}
-		case call := <-s.renewals:
+		case call := <-s.leaseEvents:
 			if err := s.runCall(call); err != nil {
 				return err
 			}
 		case call := <-s.calls:
-			if err := s.runCall(call); err != nil {
+			if err := s.runOrdinaryCall(call); err != nil {
 				return err
 			}
 		}
@@ -158,14 +157,18 @@ func (s *coordinatorLoop) run() error {
 	}
 }
 
-func (s *coordinatorLoop) runCall(call coordinatorCall) error {
-	// Renewals run on their own budgets before the listener callback starts its turn.
-	if call.yieldToRenewals && call.ctx.Err() == nil && s.ctx.Err() == nil {
-		if err := s.yieldToRenewals(); err != nil {
+func (s *coordinatorLoop) runOrdinaryCall(call coordinatorCall) error {
+	// Lease events run on their own budgets before the listener callback starts its turn.
+	if call.ctx.Err() == nil && s.ctx.Err() == nil {
+		if err := s.yieldToLeaseEvents(); err != nil {
 			call.result <- err
 			return err
 		}
 	}
+	return s.runCall(call)
+}
+
+func (s *coordinatorLoop) runCall(call coordinatorCall) error {
 	ctx, cancel := context.WithTimeout(call.ctx, 60*time.Second)
 	// The upstream listener detaches callback cancellation; restore shutdown here.
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -189,14 +192,15 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasIssuedLocal()
 }
 
-func (s *coordinatorLoop) yieldToRenewals() error {
-	if !s.worker.fenceContinuation {
-		return nil
+func (s *coordinatorLoop) yieldToLeaseEvents() error {
+	limit := 1
+	if s.worker.fenceAttempted {
+		limit = maximumAssignments
 	}
 	// Bound each batch by the slot limit so fencing progresses under renewal load.
-	for range maximumAssignments {
+	for range limit {
 		select {
-		case call := <-s.renewals:
+		case call := <-s.leaseEvents:
 			if err := s.runCall(call); err != nil {
 				return err
 			}
@@ -208,7 +212,7 @@ func (s *coordinatorLoop) yieldToRenewals() error {
 }
 
 func (s *coordinatorLoop) redrive() error {
-	if err := s.yieldToRenewals(); err != nil {
+	if err := s.yieldToLeaseEvents(); err != nil {
 		return err
 	}
 	if s.ctx.Err() != nil {
@@ -216,10 +220,6 @@ func (s *coordinatorLoop) redrive() error {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
-	if !s.worker.hostedBackoffUntil.IsZero() && !time.Now().Before(s.worker.hostedBackoffUntil) {
-		s.worker.refreshDemand = true
-		s.worker.hostedBackoffUntil = time.Time{}
-	}
 	for name, when := range s.worker.fenceRetryAt {
 		if !time.Now().Before(when) {
 			delete(s.worker.fenceRetryAt, name)
@@ -227,6 +227,7 @@ func (s *coordinatorLoop) redrive() error {
 		}
 	}
 	if s.protectColdDevices() {
+		s.worker.expireHostedBackoff()
 		for _, name := range s.worker.names() {
 			a := s.worker.assigned(name)
 			l := a.lease
@@ -283,7 +284,7 @@ func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count in
 		actual, err = s.worker.HandleDesiredRunnerCount(ctx, count)
 		return err
 	}
-	err := s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run, yieldToRenewals: true})
+	err := s.invoke(ctx, run)
 	if err != nil {
 		return actual, &callbackError{err}
 	}
@@ -299,14 +300,14 @@ func (s *coordinatorLoop) suspendProvisioning() error {
 }
 
 func (s *coordinatorLoop) HandleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
-	err := s.invoke(ctx, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
+	err := s.submit(ctx, s.leaseEvents, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
 	if err != nil {
 		return &callbackError{err}
 	}
 	return nil
 }
 func (s *coordinatorLoop) HandleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
-	err := s.invoke(ctx, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
+	err := s.submit(ctx, s.leaseEvents, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
 	if err != nil {
 		return &callbackError{err}
 	}

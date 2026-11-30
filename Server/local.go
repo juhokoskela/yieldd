@@ -322,7 +322,7 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	}
 	_, err := a.finishCleanup(ctx, true)
 	if errors.Is(err, runnerStillBusy) {
-		a.scheduleLocalCleanupRetry(l.Name)
+		a.scheduleCleanupRetry(l.Name)
 		a.logger.Info("Local cleanup recorded; waiting asynchronously for GitHub runner to become idle before removal", "runner", l.Name)
 		return nil
 	}

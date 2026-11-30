@@ -54,36 +54,45 @@ func (q *deviceQueue) wait(owner string) {
 func (q *deviceQueue) canClaim(owner string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if first := q.firstWaiter(); first != "" && first != owner {
-		return false
+	return q.claimableSlot(owner) >= 0
+}
+
+// Each waiting queue has first choice of one returning slot. A slow first
+// queue keeps its place without withholding additional idle slots.
+func (q *deviceQueue) claimableSlot(owner string) int {
+	ahead := 0
+	for _, waiter := range q.waiting {
+		if waiter == owner {
+			break
+		}
+		if !q.verifying[waiter] {
+			ahead++
+		}
 	}
 	now := time.Now()
 	for i := range q.slots {
 		if q.slots[i].idle(now) {
-			return true
+			if ahead == 0 {
+				return i
+			}
+			ahead--
 		}
 	}
-	return false
+	return -1
 }
 
 func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if first := q.firstWaiter(); first != "" && first != owner {
+	i := q.claimableSlot(owner)
+	if i < 0 {
 		return 0, false
 	}
-	now := time.Now()
-	for i := range q.slots {
-		slot := &q.slots[i]
-		if !slot.idle(now) {
-			continue
-		}
-		q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
-		slot.owner, slot.runner, slot.availableUntil = owner, runner, time.Time{}
-		q.wakeNext()
-		return i, true
-	}
-	return 0, false
+	q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
+	slot := &q.slots[i]
+	slot.owner, slot.runner, slot.availableUntil = owner, runner, time.Time{}
+	q.wakeNext()
+	return i, true
 }
 
 func (q *deviceQueue) forget(owner string) {
@@ -91,17 +100,6 @@ func (q *deviceQueue) forget(owner string) {
 	defer q.mu.Unlock()
 	q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
 	q.wakeNext()
-}
-
-// Keep the queue's place while another repository uses a slot that arrives
-// during hosted verification. All callers of firstWaiter hold mu.
-func (q *deviceQueue) firstWaiter() string {
-	for _, owner := range q.waiting {
-		if !q.verifying[owner] {
-			return owner
-		}
-	}
-	return ""
 }
 
 func (q *deviceQueue) setVerifying(owner string, active bool) {
@@ -126,15 +124,23 @@ func (q *deviceQueue) redrive(owner string) {
 }
 
 func (q *deviceQueue) wakeNext() {
-	owner := q.firstWaiter()
-	if owner == "" {
+	if len(q.waiting) == 0 {
 		return
 	}
+	idle := 0
 	now := time.Now()
 	for i := range q.slots {
 		if q.slots[i].idle(now) {
+			idle++
+		}
+	}
+	for _, owner := range q.waiting {
+		if idle == 0 {
+			break
+		}
+		if !q.verifying[owner] {
 			q.redrive(owner)
-			return
+			idle--
 		}
 	}
 }
@@ -338,7 +344,7 @@ func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, re
 	}
 	calls := loop.calls
 	if renewal {
-		calls = loop.renewals
+		calls = loop.leaseEvents
 	}
 	err := loop.submit(ctx, calls, func(ctx context.Context) error { return run(ctx, loop.worker) })
 	var rejection *deviceError
