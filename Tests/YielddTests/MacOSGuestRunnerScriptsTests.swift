@@ -87,6 +87,33 @@ func macOSRunnerControlReturnsTheListenerOutputAndStatus() throws {
     #expect(try fixture.recordedLines(filename: "runner-starts").count == 1)
 }
 
+@Test(arguments: [false, true])
+func macOSStopPublishesSignalExitAndFinalListenerOutput(handlesInterrupt: Bool) throws {
+    let disposition = handlesInterrupt ? #"sub { print "shutdown\n"; exit 0 }"# : "'DEFAULT'"
+    let fixture = try MacOSGuestRunnerFixture(runScript: """
+        #!/usr/bin/perl
+        $| = 1;
+        $SIG{INT} = \(disposition);
+        alarm 10;
+        print "listening\\n";
+        open(my $ready, '>', "$ENV{HOME}/listener-ready") or die $!;
+        close $ready;
+        sleep 10;
+        """)
+    defer { fixture.remove() }
+    try fixture.configure()
+    let executor = ProcessExecutor()
+    let start = fixture.controlRequest("start")
+    try executor.execute(start).requireSuccess(for: start)
+    try waitForFile(fixture.homeURL.appendingPathComponent("listener-ready"), diagnosticsDirectory: fixture.diagnosticsDirectory)
+    let stop = fixture.controlRequest("stop")
+    try executor.execute(stop).requireSuccess(for: stop)
+    let status = fixture.controlRequest("status")
+    let output = fixture.controlRequest("output")
+    #expect(try executor.execute(status).requireSuccess(for: status).stdoutText.contains("\"exitStatus\":\(handlesInterrupt ? 0 : 130)"))
+    #expect(try executor.execute(output).requireSuccess(for: output).stdoutText == (handlesInterrupt ? "listening\nshutdown\n" : "listening\n"))
+}
+
 @Test
 func macOSReservedRunnerPublishesJobStartAndImmutableCompletion() throws {
     let fixture = try MacOSGuestRunnerFixture(runScript: """

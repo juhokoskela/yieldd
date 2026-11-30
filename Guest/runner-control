@@ -26,8 +26,11 @@ worker() {
         unset YIELDD_LOCAL_CACHE
     fi
     rm "$state_directory/jit-config"
+    # Keep the supervisor alive to publish the listener's signal exit status.
+    # A caught trap resets to the default disposition in the executed listener.
+    trap ':' INT
     set +e
-    ./run.sh 2>&1 | tail -c 1048576 > "$state_directory/output.pending"
+    ./run.sh 2>&1 | (trap '' INT; exec tail -c 1048576 > "$state_directory/output.pending")
     statuses=("${PIPESTATUS[@]}")
     set -e
     local status="${statuses[0]}"
