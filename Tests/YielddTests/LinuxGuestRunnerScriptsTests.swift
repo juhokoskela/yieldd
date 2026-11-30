@@ -73,6 +73,34 @@ func linuxReservedRunnerUsesTheHookAndPreservesListenerResult() throws {
     #expect(try ProcessExecutor().execute(configure).terminationStatus == 2)
 }
 
+@Test(arguments: [true, false])
+func linuxWorkerPublishesGroupInterruptAndFinalOutput(handlesInterrupt: Bool) throws {
+    let fixture = try LinuxRunnerScriptFixture()
+    defer { fixture.remove() }
+    let listener = fixture.directory.appendingPathComponent("runner/run.sh")
+    let disposition = handlesInterrupt ? #"sub { print "shutdown\n"; exit 0 }"# : "'DEFAULT'"
+    try fixture.executable("""
+        #!/usr/bin/perl
+        $| = 1;
+        $SIG{INT} = \(disposition);
+        print "listening\\n";
+        kill 'INT', -getpgrp() or die $!;
+        exit 1;
+        """, at: listener)
+    let executor = ProcessExecutor()
+    let configure = fixture.request("configure", ["--jit"], input: "fixture\n")
+    try executor.execute(configure).requireSuccess(for: configure)
+    // Isolate the same process group that systemd would signal inside the guest.
+    let worker = ProcessRequest(executableURL: URL(fileURLWithPath: "/usr/bin/perl"),
+        arguments: ["-e", "setpgrp(0,0) or die $!; exec @ARGV", fixture.directory.appendingPathComponent("control").path, "_worker"],
+        timeout: 5)
+    #expect(try executor.execute(worker).terminationStatus == (handlesInterrupt ? 0 : 130))
+    let status = fixture.request("control", ["status"])
+    #expect(try executor.execute(status).requireSuccess(for: status).stdoutText.contains("\"exitStatus\":\(handlesInterrupt ? 0 : 130)"))
+    let output = fixture.request("control", ["output"])
+    #expect(try executor.execute(output).requireSuccess(for: output).stdoutText == (handlesInterrupt ? "listening\nshutdown\n" : "listening\n"))
+}
+
 // Exercise the shipped script protocol with systemd, ownership, and Linux paths substituted.
 private struct LinuxRunnerScriptFixture {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yieldd-linux-script-\(UUID().uuidString)")
@@ -118,7 +146,7 @@ private struct LinuxRunnerScriptFixture {
 
     func remove() { try? FileManager.default.removeItem(at: directory) }
 
-    private func executable(_ contents: String, at url: URL) throws {
+    func executable(_ contents: String, at url: URL) throws {
         try contents.write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
     }
