@@ -1340,3 +1340,44 @@ func TestDueFenceRefreshesDemandEvenWhenSiblingCoversListenerCount(t *testing.T)
 		}
 	})
 }
+
+func TestCompletionWakesOfferBlockedOnFence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 2)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		offer := c.device.pollNow(1)
+		if offer == nil {
+			t.Fatal("missing sibling offer")
+		}
+		c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
+		c.state.Leases[offer.Runner].Local.Expires = time.Now().Add(-time.Second)
+		w.assignedJobs = 1
+		c.bootstrap = unavailableRunnerLookup{w, c.state.Leases[first.Runner].RunnerID}
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if c.fenceBlockedOffer != offer.Runner {
+			t.Fatal("offer did not wait for fence")
+		}
+		if err := loop.invoke(t.Context(), func(ctx context.Context) error {
+			return c.HandleJobCompleted(ctx, &scaleset.JobCompleted{RunnerName: first.Runner, RunnerID: c.state.Leases[first.Runner].RunnerID})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !c.fenceRetryAt[first.Runner].IsZero() || w.dispatched != 1 {
+			t.Fatal("completion failed to unblock conversion", c.fenceRetryAt, w.dispatched)
+		}
+	})
+}

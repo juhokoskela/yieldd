@@ -266,8 +266,14 @@ func (a *assignment) replace(nextLease *lease) error {
 	if err := a.save(&next); err != nil {
 		return &journalWriteError{err}
 	}
-	if nextLease == nil {
+	if a.lease != nil && !a.fenceRetryAt[a.lease.Name].IsZero() && (nextLease == nil || !nextLease.needsFence()) {
 		delete(a.fenceRetryAt, a.lease.Name)
+		delete(a.localCleanupDelay, a.lease.Name)
+		a.refreshDemand = true
+		a.fenceBlockedOffer = ""
+		a.device.redrive(a.state.Owner)
+	}
+	if nextLease == nil {
 		delete(a.busyConfirmedAt, a.lease.Name)
 		delete(a.hostedCleanupRetry, a.lease.Name)
 		delete(a.localCleanupDelay, a.lease.Name)
