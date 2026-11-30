@@ -14,13 +14,19 @@ final class CompanionModel {
     private(set) var changing = false
     private(set) var checking = true
     private(set) var recordedFailure: AgentReportedError?
-    private var dismissedFailure: Date?
+    var receivesNotifications = false
+    var historyChanged: (() -> Void)?
+    private var dismissedFailure = UserDefaults.standard.object(forKey: "dismissedAgentFailureDate") as? Date
     var visibleFailure: AgentReportedError? {
         guard let recordedFailure, dismissedFailure != recordedFailure.occurredAt else { return nil }
         return recordedFailure
     }
 
-    func dismissFailure() { dismissedFailure = recordedFailure?.occurredAt }
+    func dismissFailure() {
+        dismissedFailure = recordedFailure?.occurredAt
+        UserDefaults.standard.set(dismissedFailure, forKey: "dismissedAgentFailureDate")
+        historyChanged?()
+    }
 
     private var revision = 0
     private var refreshing = false
@@ -72,24 +78,23 @@ final class CompanionModel {
             if current == revision {
                 if !refresh { rejectedChange = nil }
                 error = rejectedChange
-                if snapshot?.instanceID != value.instanceID {
-                    let diagnostics = await Task.detached(priority: .utility) { [loadDiagnostics] in loadDiagnostics() }.value
-                    if current == revision { recordedFailure = diagnostics?.lastFailure }
-                }
-                if current == revision {
-                    unavailableReport = nil
-                    if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
-                }
+                let changedInstance = snapshot == nil || snapshot?.instanceID != value.instanceID
+                unavailableReport = nil
+                if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
                 checking = false
+                if changedInstance {
+                    Task {
+                        let report = await diagnostics()
+                        guard snapshot?.instanceID == value.instanceID, recordedFailure != report?.lastFailure else { return }
+                        recordedFailure = report?.lastFailure
+                        historyChanged?()
+                    }
+                }
             }
         } catch {
             var report: AgentStatusReport?
             if refresh && current == revision {
-                report = await withCheckedContinuation { continuation in
-                    DispatchQueue.global(qos: .utility).async { [loadDiagnostics] in
-                        continuation.resume(returning: loadDiagnostics())
-                    }
-                }
+                report = await diagnostics()
             }
             if current == revision {
                 if refresh {
@@ -112,6 +117,14 @@ final class CompanionModel {
         return resultMessage
     }
 
+    private func diagnostics() async -> AgentStatusReport? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [loadDiagnostics] in
+                continuation.resume(returning: loadDiagnostics())
+            }
+        }
+    }
+
     func dismissRejection() {
         if error == rejectedChange { error = nil }
         rejectedChange = nil
@@ -120,7 +133,8 @@ final class CompanionModel {
     var runningCount: Int { snapshot?.workers.count(where: { $0.phase == .running }) ?? 0 }
 
     var idleRefreshInterval: Duration {
-        return .seconds(60)
+        guard !receivesNotifications, let snapshot else { return .seconds(60) }
+        return snapshot.activeAssignments > 0 ? .seconds(5) : .seconds(30)
     }
 
     var admission: String {
@@ -173,6 +187,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.delegate = self
         statusItem.menu = menu
         item = statusItem
+        model.historyChanged = { [weak self] in
+            if let self, let menu = openMenu { menuNeedsUpdate(menu) }
+        }
         updateIcon()
 
         let main = NSMenu()
@@ -196,6 +213,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 await self?.refreshPresentation()
             }
         }) == NOTIFY_STATUS_OK {
+            model.receivesNotifications = true
             stateChangeToken = token
         }
 
@@ -394,9 +412,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let inMeeting = snapshot.meetingMode == true
             let meetingItem = NSMenuItem(title: inMeeting ? "Meeting Mode (On)" : "Meeting Mode", action: nil, keyEquivalent: "")
             let cpus = snapshot.meetingModeCPUs ?? HostHardwareProfile.current.defaultMeetingModeCPUs
+            let finishing = snapshot.workers.filter { $0.finishingForMeeting == true || ($0.platform == .macOS && $0.runner != nil) }
             if inMeeting {
                 var details = ["1 Linux slot (target \(cpus) vCPUs), AC required"]
-                let finishing = snapshot.workers.filter { $0.finishingForMeeting == true || ($0.platform == .macOS && $0.runner != nil) }
                 if !finishing.isEmpty {
                     details.append("Finishing: " + finishing.map(\.id).joined(separator: ", "))
                 }
@@ -408,7 +426,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let meetingMenu = NSMenu()
             meetingMenu.autoenablesItems = false
             if inMeeting {
-                for worker in snapshot.workers where worker.finishingForMeeting == true && worker.canStop {
+                for worker in finishing where worker.canStop {
                     guard let runner = worker.runner else { continue }
                     let stop = command("Stop Runner on " + worker.id, #selector(abortWorkerJob(_:)))
                     stop.representedObject = AbortJobTarget(worker: worker.id, runner: runner)
@@ -459,7 +477,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @discardableResult
     private func refreshPresentation(_ command: String = "status") async -> String? {
         let previous = model.snapshot
-        let previousFailure = model.unavailableReport?.lastFailure
+        let previousFailure = model.visibleFailure
         let admission = model.admission
         let error = await model.update(command)
         updateIcon()
@@ -470,7 +488,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             case let (lhs?, rhs?): rhs.hasVisibleChanges(from: lhs)
             default: true
             }
-            if admission != model.admission || snapshotChanged || previousFailure != model.unavailableReport?.lastFailure {
+            if admission != model.admission || snapshotChanged || previousFailure != model.visibleFailure {
                 menuNeedsUpdate(menu)
             }
         }
