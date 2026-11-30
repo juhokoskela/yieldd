@@ -426,7 +426,7 @@ func companionControlsTheAgentOverXPCAndRecoversFromLostContact() async throws {
 func quarantineSummaryPreservesHealthySiblingAvailability() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
-    let mem = RunnerMemoryAdmission()
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
     let workers = connectedWorkers(backends: [.unavailable(.macOS, reason: "template missing"), .linux(containerURL: fixture.directory)],
         memory: mem, report: { _, _ in })
     let control = ConnectedAgentControl(directory: fixture.directory, usingBattery: { false })
