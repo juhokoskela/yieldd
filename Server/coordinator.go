@@ -350,6 +350,9 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if count == 0 {
+		c.device.forget(c.state.Owner)
+	}
 	if c.fallbackCount() != 0 && !c.device.canClaim(c.state.Owner) {
 		c.device.setVerifying(c.state.Owner, true)
 		defer c.device.setVerifying(c.state.Owner, false)
@@ -511,6 +514,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	if ctx.Err() != nil {
 		if ctx.Err() == context.DeadlineExceeded {
+			c.device.forget(c.state.Owner)
 			if !cleanupRetryScheduled && len(c.fenceRetryAt) == 0 && c.demandRetryAt.IsZero() && len(failures) == 0 {
 				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
 			}
@@ -613,6 +617,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	if err := ctx.Err(); err != nil {
 		if err == context.DeadlineExceeded {
+			c.device.forget(c.state.Owner)
 			c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
 			return nil
 		}
