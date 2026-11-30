@@ -141,3 +141,18 @@ func unenrolledMacReportsRegistrationWithoutContactingXPC() throws {
     #expect(report.configuration == nil && report.live == nil && report.unavailableReason == nil)
     #expect(renderAgentStatus(report) == "Agent is not enrolled.")
 }
+
+@Test
+func transientACDischargeResetsOnRecoveryOrMissingSamples() {
+    let discharge = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: true)
+    let recovered = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: false)
+    var observation = ACDischargeObservation()
+    #expect(!observation.observe(discharge, at: 0).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 10).drainingOnAC)
+    #expect(observation.observe(discharge, at: 20).drainingOnAC)
+    #expect(!observation.observe(recovered, at: 21).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 22).drainingOnAC)
+    #expect(!observation.observe(.unknown, at: 23).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 50).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 100).drainingOnAC)
+}

@@ -6,7 +6,7 @@ struct CompanionSettings: View {
     let setBatteryPolicy: @MainActor @Sendable (Bool) -> Void
     let setMeetingCPUs: @MainActor @Sendable (Int) -> Void
     @State private var showingError = false
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginItemError: String?
 
     var body: some View {
@@ -40,7 +40,7 @@ struct CompanionSettings: View {
                     .frame(width: 150)
                     .disabled(model.snapshot?.meetingModeCPUs == nil || model.changing)
                 }
-                Text("Meeting Mode admits one Linux runner on AC power. macOS jobs use configured hosted overflow or wait for local capacity.")
+                Text("Four vCPUs use the full Linux guest allocation. Both settings admit one Linux runner on AC power. macOS jobs use configured hosted overflow or wait for local capacity.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 if model.snapshot?.meetingMode == true,
@@ -54,16 +54,16 @@ struct CompanionSettings: View {
             }
             VStack(alignment: .leading, spacing: 5) {
                 Toggle("Open menu bar companion at login", isOn: Binding(
-                    get: { launchAtLogin },
+                    get: { loginStatus == .enabled || loginStatus == .requiresApproval },
                     set: { enabled in
                         do {
                             if enabled { try SMAppService.mainApp.register() }
                             else { try SMAppService.mainApp.unregister() }
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                            loginStatus = SMAppService.mainApp.status
                             loginItemError = nil
                         } catch {
                             loginItemError = describeError(error)
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                            loginStatus = SMAppService.mainApp.status
                         }
                     }
                 ))
@@ -72,6 +72,9 @@ struct CompanionSettings: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 22)
+                if loginStatus == .requiresApproval {
+                    Button("Approve the companion in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                }
                 if let loginItemError {
                     Text(loginItemError).font(.caption).foregroundStyle(.secondary).padding(.leading, 22)
                 }
@@ -109,13 +112,14 @@ struct CompanionSettings: View {
                     }
                 }
             }
-            if let last = model.snapshot?.lastError ?? model.unavailableReport?.lastFailure {
-                DisclosureGroup(model.snapshot == nil ? "Last startup failure" : "Last agent error", isExpanded: $showingError) {
+            if let last = model.snapshot?.lastError ?? model.visibleFailure {
+                DisclosureGroup(model.snapshot?.lastError == nil ? "Recorded agent failure" : "Last agent error", isExpanded: $showingError) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(last.occurredAt, format: .dateTime.hour().minute().day().month())
                             .foregroundStyle(.secondary)
                         ScrollView { Text(last.message).textSelection(.enabled) }
                             .frame(maxHeight: 88)
+                        if model.snapshot?.lastError == nil { Button("Dismiss this failure") { model.dismissFailure() } }
                     }
                 }
             }
@@ -133,6 +137,10 @@ struct CompanionSettings: View {
             } else if let snapshot = model.snapshot, snapshot.pauseOnBattery == nil {
                 Text("Update the installed agent to use the battery setting.").foregroundStyle(.secondary)
             }
+        }
+        .onAppear { loginStatus = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            loginStatus = SMAppService.mainApp.status
         }
         .padding(24)
         .frame(width: 400)

@@ -43,6 +43,19 @@ struct AgentReportedError: Codable, Equatable, Sendable {
     }
 }
 
+struct AgentRunnerInterruption: Codable, Equatable, Sendable {
+    enum Reason: String, Codable, Sendable { case reclaim, sleep }
+    let runner: String
+    let reason: Reason
+    let occurredAt: Date
+    let runURL: URL?
+
+    var summary: String {
+        let cause = reason == .sleep ? "system sleep" : "local reclaim"
+        return "Stopped \(runner) for \(cause) at \(occurredAt.formatted())."
+    }
+}
+
 struct AgentWorkerStatus: Codable, Equatable, Sendable {
     let id: String
     let platform: RunnerPlatform
@@ -57,6 +70,8 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
     var reclaiming: Bool?
     var slotFault: String?
     var quotaWarning: String?
+    var lastInterruption: AgentRunnerInterruption?
+    var finishingForMeeting: Bool?
 
     var canStop: Bool {
         runner != nil && reclaiming != true && [.provisioning, .waitingForJob, .running].contains(phase)
@@ -119,7 +134,8 @@ func connectedAgentStatus(registration: AgentRegistrationState, directory: URL,
         return AgentStatusReport(registration: registration, configuration: nil, live: nil, unavailableReason: nil, lastFailure: nil)
     }
     do {
-        return AgentStatusReport(registration: registration, configuration: configuration, live: try request(), unavailableReason: nil, lastFailure: nil)
+        return AgentStatusReport(registration: registration, configuration: configuration, live: try request(), unavailableReason: nil,
+            lastFailure: try? AgentFailureStore(directory: directory).load())
     } catch {
         return AgentStatusReport(registration: registration, configuration: configuration, live: nil, unavailableReason: describeError(error),
             lastFailure: try? AgentFailureStore(directory: directory).load())
@@ -168,6 +184,10 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         if let fault = worker.slotFault { line += ", \(fault)" }
         if let warning = worker.quotaWarning { line += ", \(warning)" }
         lines.append(line)
+        if let stop = worker.lastInterruption { lines.append(stop.summary + (stop.runURL.map { " " + $0.absoluteString } ?? "")) }
+    }
+    if let failure = report.lastFailure {
+        lines.append("Last recorded failure (\(failure.occurredAt.formatted(.iso8601))): \(failure.message)")
     }
     if let error = status.lastError { lines.append("Last error (\(error.occurredAt.formatted(.iso8601))): \(error.message)") }
     return lines.joined(separator: "\n")

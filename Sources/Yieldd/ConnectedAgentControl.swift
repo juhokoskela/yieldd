@@ -556,7 +556,16 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 workers[worker]?.jobStartedAt = currentDate()
             }
             notifyStateChanged()
-        case .listenerExited, .interrupted, .capacityReleased: update(worker: worker, phase: .cleaningUp)
+        case let .interrupted(id, reason):
+            lock.withLock {
+                guard workers[worker]?.runner == id.value else { return }
+                let url = workers[worker]?.githubRunURL
+                workers[worker]?.lastInterruption = AgentRunnerInterruption(runner: id.value,
+                    reason: reason == .sleepInterrupted ? .sleep : .reclaim, occurredAt: currentDate(), runURL: url)
+                workers[worker]?.phase = .cleaningUp
+            }
+            notifyStateChanged()
+        case .listenerExited, .capacityReleased: update(worker: worker, phase: .cleaningUp)
         case let .executionStopped(_, reason):
             lock.withLock {
                 lastError = AgentReportedError(message: reason, occurredAt: currentDate())
@@ -634,6 +643,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         lock.withLock {
             assignments.remove(worker)
             workers[worker]?.phase = .idle
+            workers[worker]?.finishingForMeeting = nil
             workers[worker]?.runner = nil
             workers[worker]?.quotaWarning = nil
             workers[worker]?.repository = nil
@@ -760,6 +770,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 )
                 // Persist before mutating in-memory state so a failed write never diverges.
                 try savePolicyUnlocked(nextPolicy)
+                if nextEnabled && !wasMeetingMode {
+                    for id in assignments { workers[id]?.finishingForMeeting = true }
+                }
                 meetingMode = nextEnabled
                 meetingModeUntil = nextUntil
                 meetingModeCPUs = nextCPUs

@@ -408,10 +408,10 @@ func companionControlsTheAgentOverXPCAndRecoversFromLostContact() async throws {
     available.withLock { $0 = true }
     await model.update()
     #expect(model.snapshot?.ready == true && model.error == nil)
-    #expect(model.idleRefreshInterval == .seconds(30))
+    #expect(model.idleRefreshInterval == .seconds(60))
     #expect(fixture.control.beginAssignment(worker: "linux-0"))
     await model.update()
-    #expect(model.idleRefreshInterval == .seconds(5))
+    #expect(model.idleRefreshInterval == .seconds(60))
     fixture.control.finishAssignment(worker: "linux-0")
     await model.update("pause")
     #expect(fixture.control.isPaused)

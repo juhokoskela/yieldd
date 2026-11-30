@@ -20,13 +20,18 @@ struct HostPowerStatus: Codable, Equatable, Sendable {
 final class AgentPowerSource: Sendable {
     static let statusDidChange = Notification.Name("dev.yieldd.agent.powerChanged")
 
-    static let system = AgentPowerSource(
+    static let system: AgentPowerSource = {
+        let discharge = OSAllocatedUnfairLock(initialState: ACDischargeObservation())
+        return AgentPowerSource(
         notifications: [kIOPSNotifyPowerSource, kIOPSNotifyTimeRemaining],
         refreshTTL: 10,
         observeLowPowerMode: true,
         onStatusChange: { NotificationCenter.default.post(name: statusDidChange, object: nil) },
-        readStatus: readSystemPowerStatus
-    )
+        readStatus: {
+            let status = readSystemPowerStatus()
+            return discharge.withLock { $0.observe(status, at: continuousMonotonicSeconds()) }
+        })
+    }()
 
     private struct CachedState {
         var status: HostPowerStatus
@@ -184,5 +189,24 @@ final class AgentPowerSource: Sendable {
         }
         // Require > 100 mA discharge to avoid flapping near 0 mA when full on AC.
         return Int64(bitPattern: raw.uint64Value) < -100
+    }
+}
+
+struct ACDischargeObservation {
+    private var began: TimeInterval?
+    private var lastSample: TimeInterval?
+    // Require two normal (ten-second) cache intervals of observed discharge.
+    mutating func observe(_ sample: HostPowerStatus, at now: TimeInterval) -> HostPowerStatus {
+        guard sample.source == .ac && sample.drainingOnAC else {
+            began = nil
+            lastSample = nil
+            return sample
+        }
+        if let lastSample, now - lastSample > 30 || now < lastSample { began = nil }
+        lastSample = now
+        let start = began ?? now
+        began = start
+        return HostPowerStatus(source: sample.source, batteryPercent: sample.batteryPercent,
+                               lowPowerMode: sample.lowPowerMode, drainingOnAC: now - start >= 20)
     }
 }
