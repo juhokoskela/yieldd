@@ -142,7 +142,8 @@ func executionAuthorizationInterruptsAHostOwnedProcessWhileGuestCommandIsStuck()
             try authorization.check()
         }).execute(request)
         Issue.record("A stuck guest command outlived its authorization")
-    } catch let ProcessExecutionError.cancelled(_, _, underlying) {
+    } catch let ProcessExecutionError.cancelled(_, result, underlying) {
+        #expect(result != nil)
         #expect(underlying as? ConnectedExecutionError == .expired)
     }
     #expect(renewals == 2)

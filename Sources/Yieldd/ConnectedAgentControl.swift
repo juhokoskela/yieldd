@@ -278,7 +278,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
         meetingModeCPUs = configuredCPUs == 4 ? 4 : 2
         for timer in [wallTimer, monotonicTimer] {
             timer.setEventHandler { [weak self] in self?.reconcilePolicies(forceTimerReschedule: true) }
-            timer.activate()
         }
         sleepCoordinator.setStateCallbacks(
             onWillSleep: { [weak self] in
@@ -298,6 +297,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
         lock.withLock {
             reschedulePolicyTimerUnlocked(force: true)
         }
+        wallTimer.activate()
+        monotonicTimer.activate()
     }
 
     deinit {
