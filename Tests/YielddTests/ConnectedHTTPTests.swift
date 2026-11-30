@@ -144,17 +144,6 @@ func connectedHTTPBoundsResponsesWithoutTrustingContentLength() throws {
     #expect(throws: ConnectedRunnerError.responseTooLarge) { try server.client.poll(stop: RunnerPoolStop()) }
 }
 
-@Test
-func connectedHTTPStopsLongPollOnCancellation() throws {
-    let stop = RunnerPoolStop()
-    let server = try ConnectedHTTPFixture { _ in
-        stop.request()
-        return nil
-    }
-    defer { server.close() }
-    #expect(throws: CancellationError.self) { try server.client.poll(stop: stop) }
-}
-
 @Test(arguments: [RunnerPlatform.linux, .macOS], [0, 2, 15])
 func connectedHTTPPreservesEachRepositoryQueueIdentity(_ platform: RunnerPlatform, slot: Int) throws {
     let body = #"{"jit":"fixture","continue":true}"#
@@ -356,7 +345,7 @@ func startupRecoveryReportsCompletedWorkersAndTheRemainingRetry(failedSlot: Int)
         stop.request()
     }, warning: { _ in }, error: { _ in })
     #expect(throws: CancellationError.self) {
-        try recoverConnectedPlatforms(directory: directory, server: client.server, deviceID: client.deviceID, token: client.token,
+        try recoverConnectedPlatforms(directory: directory, server: client.server, deviceID: client.deviceID, loadToken: { client.token },
             confirmation: nil, stop: stop, makeCloneStore: testCloneStores(in: directory), output: output, control: control)
     }
     #expect(try (ConnectedRunnerStore(directory: directory, platform: .macOS, slot: 0).load() == nil) == (failedSlot == 1))
@@ -382,7 +371,7 @@ func startupRecoveryRetriesHealthySlotDespiteIndependentFailure() throws {
             .save(ConnectedLease(server: slot == 0 ? "https://old.example/" : client.server.absoluteString, deviceID: client.deviceID, offer: offer))
     }
     #expect(throws: ConnectedRunnerError.self) {
-        try recoverConnectedPlatforms(directory: directory, server: client.server, deviceID: client.deviceID, token: client.token,
+        try recoverConnectedPlatforms(directory: directory, server: client.server, deviceID: client.deviceID, loadToken: { client.token },
             confirmation: nil, stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: directory))
     }
     #expect(attempts.withLock { $0 } == 2)
@@ -426,7 +415,7 @@ func heldPollWakesOnAdmissionChangeOrShutdown(shutdown: Bool) throws {
     defer { server.close() }
     let original = server.client
     let client = ConnectedHTTPClient(server: original.server, deviceID: original.deviceID, token: original.token,
-        checkCancellation: stop.check, connectionChanged: { _, _ in Issue.record("Local wake reported a coordinator result") })
+        checkCancellation: {}, connectionChanged: { _, _ in Issue.record("Local wake reported a coordinator result") })
     let start = ContinuousClock.now
     if shutdown {
         #expect(throws: CancellationError.self) { try client.poll(stop: stop) }

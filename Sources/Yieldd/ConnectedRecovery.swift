@@ -5,21 +5,6 @@ import Foundation
 /// then loads credentials and finishes remote `/v1/complete` acknowledgements for the staged leases.
 @discardableResult
 func recoverConnectedPlatforms(
-    directory: URL, server: URL, deviceID: String, token: String,
-    confirmation: String?, stop: RunnerPoolStop,
-    makeCloneStore: ((RunnerCloneKind) throws -> MacOSRunnerCloneStore)? = nil,
-    resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
-    output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil
-) throws -> String {
-    try recoverConnectedPlatforms(
-        directory: directory, server: server, deviceID: deviceID, loadToken: { token },
-        confirmation: confirmation, stop: stop, makeCloneStore: makeCloneStore,
-        resolveContainer: resolveContainer, output: output, control: control
-    )
-}
-
-@discardableResult
-func recoverConnectedPlatforms(
     directory: URL, server: URL, deviceID: String, loadToken: () throws -> String,
     confirmation: String?, stop: RunnerPoolStop,
     makeCloneStore: ((RunnerCloneKind) throws -> MacOSRunnerCloneStore)? = nil,

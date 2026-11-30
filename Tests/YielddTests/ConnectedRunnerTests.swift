@@ -994,21 +994,21 @@ func connectedMacOSRecoveryNeedsNoTemplateAndDoesNotClearLinuxJournal(badNetwork
     try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
     #expect(throws: ConnectedRunnerError.confirmationMismatch) {
         try recoverConnectedPlatforms(directory: fixture.directory, server: URL(string: "https://example.com/")!,
-            deviceID: mac.owner, token: "", confirmation: "wrong", stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
+            deviceID: mac.owner, loadToken: { "" }, confirmation: "wrong", stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
     }
     #expect(FileManager.default.fileExists(atPath: bundle.path))
     if badNetworkDirectory {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: socketDirectory.path)
         #expect(throws: RunnerSessionError.self) {
             try recoverConnectedPlatforms(directory: fixture.directory, server: URL(string: "https://example.com/")!,
-                deviceID: mac.owner, token: "", confirmation: mac.runner, stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
+                deviceID: mac.owner, loadToken: { "" }, confirmation: mac.runner, stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
         }
         #expect(!FileManager.default.fileExists(atPath: bundle.path))
         #expect(try macStore.load()?.offer == mac)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: socketDirectory.path)
     }
     try recoverConnectedPlatforms(directory: fixture.directory, server: URL(string: "https://example.com/")!,
-        deviceID: mac.owner, token: "", confirmation: mac.runner, stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
+        deviceID: mac.owner, loadToken: { "" }, confirmation: mac.runner, stop: RunnerPoolStop(), makeCloneStore: testCloneStores(in: fixture.directory))
     #expect(!FileManager.default.fileExists(atPath: bundle.path))
     #expect(!FileManager.default.fileExists(atPath: socketDirectory.path))
     #expect(try macStore.load() == nil)
