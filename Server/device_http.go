@@ -41,11 +41,12 @@ func (s *coordinatorLoop) run() error {
 	timer.Stop()
 	defer timer.Stop()
 	var retryAt time.Time
+	var observedStartupExpiry time.Time
 	for {
 		var expired <-chan time.Time
 
 		deadline := s.worker.demandRetryAt
-		var fenceDeadline time.Time
+		var startupDeadline, fenceDeadline time.Time
 		for _, when := range s.worker.fenceRetryAt {
 			if fenceDeadline.IsZero() || when.Before(fenceDeadline) {
 				fenceDeadline = when
@@ -67,7 +68,7 @@ func (s *coordinatorLoop) run() error {
 				continue
 			}
 			if l.CleanupIntent {
-				if when := s.worker.hostedCleanupRetry[l.Name]; when.IsZero() {
+				if when := s.worker.cleanupRetry[l.Name].until; when.IsZero() {
 					retryPending = true
 				} else if deadline.IsZero() || when.Before(deadline) {
 					deadline = when
@@ -76,6 +77,11 @@ func (s *coordinatorLoop) run() error {
 			}
 			if l.Local == nil {
 				continue
+			}
+			if local := l.Local; s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable && local.Phase == localIssued && !local.JobStarted && !local.Fenced && !local.JobCompleted && local.Expires.After(observedStartupExpiry) {
+				if startupDeadline.IsZero() || local.Expires.Before(startupDeadline) {
+					startupDeadline = local.Expires
+				}
 			}
 			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
@@ -89,6 +95,9 @@ func (s *coordinatorLoop) run() error {
 					deadline = when
 				}
 			}
+		}
+		if !startupDeadline.IsZero() && (deadline.IsZero() || startupDeadline.Before(deadline)) {
+			deadline = startupDeadline
 		}
 		if retryPending {
 			if retryAt.IsZero() {
@@ -115,6 +124,10 @@ func (s *coordinatorLoop) run() error {
 				}
 			}
 		case <-expired:
+			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
+				observedStartupExpiry = time.Now()
+				s.worker.refreshDemand = true
+			}
 			retryAt = time.Time{}
 			if err := s.redrive(); err != nil {
 				return err
@@ -167,7 +180,7 @@ func (s *coordinatorLoop) redrive() error {
 			if l.Local == nil || !(l.CleanupIntent || ((l.Local.Phase == localAccepted || l.Local.Phase == localDeclined) && l.Local.expired())) {
 				continue
 			}
-			if l.CleanupIntent && time.Now().Before(s.worker.hostedCleanupRetry[name]) {
+			if l.CleanupIntent && time.Now().Before(s.worker.cleanupRetry[name].until) {
 				continue
 			}
 			if _, err := a.reconcile(ctx, true); err != nil {

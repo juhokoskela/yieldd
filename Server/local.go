@@ -284,8 +284,8 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 		next.JobCompleted = true
 		next.JobSucceeded = event == jobSucceeded
 		// Job completion unblocks any pending local busy-cleanup backoff immediately.
-		delete(a.hostedCleanupRetry, l.Name)
-		delete(a.localCleanupDelay, l.Name)
+		delete(a.cleanupRetry, l.Name)
+		delete(a.fenceDelay, l.Name)
 	}
 	if event == jobStarted && !l.CleanupIntent {
 		if a.busyConfirmedAt == nil {
@@ -314,7 +314,7 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	if l.Local.Slot != request.Slot {
 		return &deviceError{status: http.StatusConflict, message: "assignment belongs to another worker slot"}
 	}
-	if l.CleanupIntent && time.Now().Before(a.hostedCleanupRetry[l.Name]) {
+	if l.CleanupIntent && time.Now().Before(a.cleanupRetry[l.Name].until) {
 		return nil
 	}
 	if err := a.beginCleanup(""); err != nil {
@@ -342,7 +342,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	if l.Local.Phase == localOffered && expired && !recoverOnly {
 		a.device.expireAllAvailability()
 	}
-	retire := recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.fallbackFull() || a.hostedBackoffActive()))
+	retire := recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.hostedBlocked()))
 	if retire {
 		if err := a.beginCleanup(""); err != nil {
 			return false, err

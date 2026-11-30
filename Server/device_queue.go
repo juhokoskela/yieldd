@@ -220,10 +220,8 @@ func (q *deviceQueue) publish(s *state) {
 		}
 		previousOffer, previousLease := slot.offer, slot.lease
 		slot.offer = nil
-		released := false
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
-			released = true
 			slot.releasedOwner = slot.owner
 			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
 			if slot.polling {
@@ -238,7 +236,7 @@ func (q *deviceQueue) publish(s *state) {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
-		if (released && slot.polling) || (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
+		if (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
 			select {
 			case slot.changed <- struct{}{}:
 			default:

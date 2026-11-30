@@ -585,7 +585,7 @@ func TestAsyncLocalCleanupSDK500RetriesWithoutPausingAndInconclusiveBusyRetainsS
 		w.busy = false
 		origRunners := c.runners
 		c.runners = failingRemoveRunnerAPI{origRunners, errors.New("unexpected status code: 500")}
-		c.hostedCleanupRetry[request.Runner] = time.Now().Add(-time.Second)
+		c.cleanupRetry[request.Runner] = leaseRetry{until: time.Now().Add(-time.Second)}
 		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 			t.Fatalf("async SDK 500 errored queue: %v", err)
 		}
@@ -594,7 +594,7 @@ func TestAsyncLocalCleanupSDK500RetriesWithoutPausingAndInconclusiveBusyRetainsS
 		}
 		// Recovery succeeds and serves the next job.
 		c.runners = origRunners
-		c.hostedCleanupRetry[request.Runner] = time.Now().Add(-time.Second)
+		c.cleanupRetry[request.Runner] = leaseRetry{until: time.Now().Add(-time.Second)}
 		if _, err := c.HandleDesiredRunnerCount(t.Context(), 0); err != nil {
 			t.Fatal(err)
 		}
@@ -825,7 +825,7 @@ func TestLocalCleanupRetrySpacingInEventLoopAndStartupProtection(t *testing.T) {
 			time.Sleep(cleanupRetryDelay)
 			synctest.Wait()
 			if err := loop.invoke(t.Context(), func(context.Context) error {
-				retryAt := c.hostedCleanupRetry[request.Runner]
+				retryAt := c.cleanupRetry[request.Runner].until
 				if !retryAt.After(time.Now().Add(cleanupRetryDelay)) {
 					t.Fatalf("expected startup redrive to advance busy backoff beyond %v, got %v", cleanupRetryDelay, time.Until(retryAt))
 				}
@@ -1000,11 +1000,11 @@ func TestLocalCleanupDeadlineRetriesWithoutPausing(t *testing.T) {
 		if _, err := c.HandleDesiredRunnerCount(ctx, 0); err != nil {
 			t.Fatal(err)
 		}
-		if c.paused != nil || !c.state.Leases[request.Runner].CleanupIntent || !c.hostedCleanupRetry[request.Runner].After(time.Now()) {
+		if c.paused != nil || !c.state.Leases[request.Runner].CleanupIntent || !c.cleanupRetry[request.Runner].until.After(time.Now()) {
 			t.Fatalf("cleanup failed to retain a retry on a live queue: %v", c.paused)
 		}
 		c.runners = runners
-		time.Sleep(time.Until(c.hostedCleanupRetry[request.Runner]))
+		time.Sleep(time.Until(c.cleanupRetry[request.Runner].until))
 		if n, err := c.HandleDesiredRunnerCount(t.Context(), 0); n != 0 || err != nil {
 			t.Fatal(n, err)
 		}
@@ -1253,7 +1253,7 @@ func TestIndependentOfferCanExpireBeforeSiblingFenceRetry(t *testing.T) {
 		c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
 		w.assignedJobs = 1
 		c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
-		c.localCleanupDelay = map[string]time.Duration{first.Runner: 30 * time.Second}
+		c.fenceDelay = map[string]time.Duration{first.Runner: 30 * time.Second}
 		ctx, cancel := context.WithCancel(t.Context())
 		loop := newCoordinatorLoop(ctx, c)
 		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
@@ -1305,6 +1305,12 @@ func TestFenceFailureLeavesIndependentSiblingRemovable(t *testing.T) {
 	}
 	c.bootstrap = unavailableRunnerLookup{w, c.state.Leases[names[0]].RunnerID}
 	w.assignedJobs = 2
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if c.state.Leases[names[1]].Local.Fenced {
+		t.Fatal("second fence ran on the same turn")
+	}
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
 		t.Fatal(err)
 	}
@@ -1380,4 +1386,23 @@ func TestCompletionWakesOfferBlockedOnFence(t *testing.T) {
 			t.Fatal("completion failed to unblock conversion", c.fenceRetryAt, w.dispatched)
 		}
 	})
+}
+
+func TestTerminalHostedFailureKeepsHybridQueueAvailable(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 0)
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	w.run.Status, w.run.Conclusion = "completed", "startup_failure"
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if !c.hostedDisabled || len(c.state.Leases) != 0 {
+		t.Fatal("expected cleaned and disabled hosted fallback")
+	}
+	c.device.pollNow(0)
+	issueLocal(t, c, 0, 1)
+	if w.dispatched != 1 {
+		t.Fatal("retried disabled hosted provisioning")
+	}
 }

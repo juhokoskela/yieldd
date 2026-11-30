@@ -101,7 +101,7 @@ func TestZeroDemandRevokesIdleStartupButRetainsIssuedCapacity(t *testing.T) {
 	if err := c.completeDevice(t.Context(), request); err != nil || c.device.slots[0].owner == "" {
 		t.Fatal("replayed acknowledgement bypassed pending cleanup retry", err)
 	}
-	c.hostedCleanupRetry[request.Runner] = time.Now()
+	c.cleanupRetry[request.Runner] = leaseRetry{until: time.Now()}
 	if err := c.completeDevice(t.Context(), request); err != nil || c.device.slots[0].owner != "" {
 		t.Fatal("confirmed destruction did not release capacity", err)
 	}
