@@ -24,7 +24,7 @@ func monitoredProcessPropagatesRelayFailureInsteadOfCancellation() throws {
     })
     #expect(!isCancellation(error))
     let processGroup = try #require(processIdentifierRecorded(at: processGroupURL))
-    #expect(!processGroupExists(processGroup))
+    #expect(processGroupWasCleanedUp(processGroup))
 }
 
 @Test
@@ -322,17 +322,19 @@ func childFailureOutranksBrokenPipeError() throws {
 
 @Test
 func cancellationTerminatesProcessAndPreservesOutput() {
-    var checks = 0
+    let ready = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: ready) }
+    var cancellationTime: ContinuousClock.Instant?
     let request = ProcessRequest(
         executableURL: URL(fileURLWithPath: "/bin/sh"),
-        arguments: ["-c", "echo 'started' >&2; while :; do :; done"]
+        arguments: ["-c", "echo started >&2; echo ready > \"$1\"; exec /bin/sleep 30", "cancel", ready.path],
+        timeout: 3
     )
     let executor = ProcessExecutor(
-        terminationGracePeriod: 0.05,
         cancellationPollInterval: 0.01,
         checkCancellation: {
-            checks += 1
-            if checks == 3 {
+            if FileManager.default.fileExists(atPath: ready.path) {
+                cancellationTime = .now
                 throw TestFailure.cancelled
             }
         }
@@ -346,10 +348,35 @@ func cancellationTerminatesProcessAndPreservesOutput() {
         #expect(result.terminationReason == .uncaughtSignal)
         #expect(result.terminationStatus == SIGTERM)
         #expect(result.stderrText.contains("started"))
+        #expect(cancellationTime.map { $0.duration(to: .now) < .seconds(1.5) } == true)
         #expect(underlying as? TestFailure == .cancelled)
     } catch {
         Issue.record("Unexpected error: \(error)")
     }
+}
+
+@Test
+func stoppedChildWithClosedPipesStillTimesOutAndIsReaped() throws {
+    let pidURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+        terminateProcessGroupRecorded(at: pidURL)
+        try? FileManager.default.removeItem(at: pidURL)
+    }
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "trap '' TERM; exec 1>&- 2>&-; echo $$ > \"$1\"; kill -STOP $$; exit 99", "stop", pidURL.path],
+        timeout: 0.3)
+    do {
+        _ = try ProcessExecutor(terminationGracePeriod: 0.05).execute(request)
+        Issue.record("Stopped child reported as exited")
+    } catch let ProcessExecutionError.timedOut(_, result) {
+        #expect(result.terminationReason == .uncaughtSignal)
+        #expect(result.terminationStatus == SIGKILL)
+    }
+    let pid = try #require(processIdentifierRecorded(at: pidURL))
+    var status: Int32 = 0
+    let waited = waitpid(pid, &status, WNOHANG)
+    let error = errno
+    #expect(waited == -1 && error == ECHILD)
 }
 
 @Test
@@ -395,7 +422,7 @@ func cancellationTerminatesTheOwnedProcessGroup() throws {
     }
 
     let processGroup = try #require(processIdentifierRecorded(at: processGroupURL))
-    #expect(!processGroupExists(processGroup))
+    #expect(processGroupWasCleanedUp(processGroup))
 }
 
 @Test
@@ -515,6 +542,30 @@ func timeoutClosesDescriptorsHeldByDescendantAfterTerminatingParent() throws {
 }
 
 @Test
+func exitedLeaderRemainsWaitableWhileDescendantHoldsOutput() throws {
+    let pidURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: pidURL) }
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "/bin/sleep 5 & echo $$ > \"$1\"; exit 7", "leader", pidURL.path], timeout: 2)
+    let executor = ProcessExecutor(cancellationPollInterval: 0.01, checkCancellation: {
+        guard let pid = processIdentifierRecorded(at: pidURL) else { return }
+        var info = siginfo_t()
+        if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0,
+           info.si_pid == pid, info.si_code == CLD_EXITED {
+            throw TestFailure.cancelled
+        }
+    })
+    do {
+        _ = try executor.execute(request)
+        Issue.record("Expected cancellation during pipe drain")
+    } catch let ProcessExecutionError.cancelled(_, result, _) {
+        #expect(result.terminationStatus == 7)
+    }
+    let pid = try #require(processIdentifierRecorded(at: pidURL))
+    #expect(processGroupWasCleanedUp(pid))
+}
+
+@Test
 func timeoutRemainsActiveWhileDrainingPipesAfterParentExits() throws {
     let execution = try executeWithDescendantHoldingOutput(parentAction: .exit)
 
@@ -578,8 +629,8 @@ private func executeWithDescendantHoldingOutput(
     return RetainedDescriptorExecution(
         request: request,
         completedWithoutClosingDescendant: completedWithoutClosingDescendant,
-        processGroupSurvived: processIdentifierRecorded(at: processGroupURL)
-            .map(processGroupExists) ?? false,
+        processGroupCleanedUp: processIdentifierRecorded(at: processGroupURL)
+            .map(processGroupWasCleanedUp) ?? false,
         result: result
     )
 }
@@ -590,7 +641,7 @@ private func expectTimeout(
     terminationStatus: Int32
 ) throws {
     #expect(execution.completedWithoutClosingDescendant == .success)
-    #expect(!execution.processGroupSurvived)
+    #expect(execution.processGroupCleanedUp)
     do {
         _ = try execution.result.get()
         Issue.record("Expected the process to time out")
@@ -607,7 +658,7 @@ private func expectTimeout(
 private struct RetainedDescriptorExecution {
     let request: ProcessRequest
     let completedWithoutClosingDescendant: DispatchTimeoutResult
-    let processGroupSurvived: Bool
+    let processGroupCleanedUp: Bool
     let result: Result<ProcessResult, any Error>
 }
 
@@ -634,11 +685,18 @@ private func processIdentifierRecorded(at url: URL) -> Int32? {
     return Int32(contents.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
-private func processGroupExists(_ processGroup: Int32) -> Bool {
-    if Darwin.kill(-processGroup, 0) == 0 {
-        return true
+private func processGroupWasCleanedUp(_ pid: pid_t) -> Bool {
+    var info = siginfo_t()
+    guard waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1, errno == ECHILD else {
+        return false
     }
-    return errno == EPERM
+    // The executor reaps the leader itself. launchd reaps orphaned descendants asynchronously.
+    let deadline = ContinuousClock.now + .seconds(1)
+    repeat {
+        if Darwin.kill(-pid, 0) == -1 && errno == ESRCH { return true }
+        Thread.sleep(forTimeInterval: 0.005)
+    } while ContinuousClock.now < deadline
+    return false
 }
 
 private final class ProcessExecutionOutcome: @unchecked Sendable {

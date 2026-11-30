@@ -247,6 +247,8 @@ struct ProcessExecutor: ProcessExecuting {
             throw ProcessExecutionError.launchFailed(request: request, underlying: error)
         }
 
+        defer { process.reap() }
+
         let timeoutDeadline = request.timeout.map(deadline(after:))
         let continuousTimeoutDeadline = request.timeout.map { continuousMonotonicSeconds() + $0 }
         let stdoutReader = PipeReader(
@@ -545,16 +547,16 @@ struct ProcessExecutor: ProcessExecuting {
         let graceDeadline = deadline(after: terminationGracePeriod)
         let pause = DispatchSemaphore(value: 0)
 
-        while processGroupExists(process.processIdentifier),
+        while hasLiveMembers(process),
               DispatchTime.now().uptimeNanoseconds < graceDeadline.uptimeNanoseconds {
             let waitDeadline = nextPollDeadline(timeoutDeadline: graceDeadline)
             if process.wait(timeout: waitDeadline) == .success,
-               processGroupExists(process.processIdentifier) {
+               hasLiveMembers(process) {
                 _ = pause.wait(timeout: waitDeadline)
             }
         }
 
-        if processGroupExists(process.processIdentifier) {
+        if hasLiveMembers(process) {
             signalProcessGroup(process.processIdentifier, signal: SIGKILL)
         }
         process.waitUntilExit()
@@ -564,11 +566,9 @@ struct ProcessExecutor: ProcessExecuting {
         _ = Darwin.kill(-processGroup, signal)
     }
 
-    private func processGroupExists(_ processGroup: pid_t) -> Bool {
-        if Darwin.kill(-processGroup, 0) == 0 {
-            return true
-        }
-        return errno == EPERM
+    private func hasLiveMembers(_ process: SpawnedProcess) -> Bool {
+        // Darwin reports EPERM for a group containing only its zombie leader.
+        process.wait(timeout: .now()) != .success || Darwin.kill(-process.processIdentifier, 0) == 0
     }
 
     private func nextPollDeadline(timeoutDeadline: DispatchTime?) -> DispatchTime {
@@ -644,6 +644,7 @@ private final class SpawnedProcess: @unchecked Sendable {
 
     private let completion = DispatchGroup()
     private let lock = NSLock()
+    private var reaped = false
     private var storedResult: Result<SpawnedProcessExit, any Error>?
 
     init(processIdentifier: pid_t) {
@@ -675,29 +676,34 @@ private final class SpawnedProcess: @unchecked Sendable {
         }
     }
 
-    private static func wait(for processIdentifier: pid_t) throws -> SpawnedProcessExit {
-        var waitStatus: Int32 = 0
-        while true {
-            let result = waitpid(processIdentifier, &waitStatus, 0)
-            if result == processIdentifier {
-                break
-            }
-            if result == -1, errno == EINTR {
-                continue
-            }
-            let errorCode = POSIXErrorCode(rawValue: errno) ?? .EIO
-            throw POSIXError(errorCode)
+    func reap() {
+        completion.wait()
+        lock.withLock {
+            guard !reaped else { return }
+            var status: Int32 = 0
+            while waitpid(processIdentifier, &status, 0) == -1 && errno == EINTR {}
+            reaped = true
         }
+    }
 
-        // Darwin's WIFEXITED and related macros are not imported into Swift.
-        let status = waitStatus & 0o177
-        if status == 0 {
-            return SpawnedProcessExit(
-                reason: .exit,
-                status: (waitStatus >> 8) & 0xff
-            )
+    private static func wait(for processIdentifier: pid_t) throws -> SpawnedProcessExit {
+        // Leave the leader in the process table until group signalling and pipe cleanup finish.
+        while true {
+            var info = siginfo_t()
+            if waitid(P_PID, id_t(processIdentifier), &info, WEXITED | WNOWAIT) == -1 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if info.si_pid == processIdentifier {
+                switch info.si_code {
+                case CLD_EXITED: return SpawnedProcessExit(reason: .exit, status: info.si_status)
+                case CLD_KILLED, CLD_DUMPED: return SpawnedProcessExit(reason: .uncaughtSignal, status: info.si_status)
+                default: break
+                }
+            }
+            // Darwin may report a stopped child even with only WEXITED requested.
+            Thread.sleep(forTimeInterval: 0.005)
         }
-        return SpawnedProcessExit(reason: .uncaughtSignal, status: status)
     }
 }
 
