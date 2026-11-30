@@ -63,12 +63,13 @@ func (s *controlledMessages) AcquireJobs(ctx context.Context, ids []int64) ([]in
 func testPlatform(t *testing.T, ctx context.Context, c *coordinator, stream *controlledMessages) *platformCoordinator {
 	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
-	messages, err := listener.New(shutdownAwareListenerClient{Client: stream, lifetime: ctx}, listener.Config{ScaleSetID: c.state.ScaleSetID, MaxRunners: maximumAssignments})
+	loop := newCoordinatorLoop(ctx, c)
+	messages, err := listener.New(&shutdownAwareListenerClient{Client: stream, lifetime: ctx, loop: loop}, listener.Config{ScaleSetID: c.state.ScaleSetID, MaxRunners: maximumAssignments})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	return &platformCoordinator{cancel: cancel, loop: newCoordinatorLoop(ctx, c), messages: messages, session: stream, scaleSetID: c.state.ScaleSetID,
+	return &platformCoordinator{cancel: cancel, loop: loop, messages: messages, session: stream, scaleSetID: c.state.ScaleSetID,
 		newSession: func(context.Context) (listenerSession, error) { return stream, nil }}
 }
 
@@ -269,4 +270,63 @@ func TestUncertainFirstScaleSetIDStopsQueueBeforeOpeningSession(t *testing.T) {
 	if err != nil || saved.ScaleSetID != 42 || c.state.ScaleSetID != 0 {
 		t.Fatal(saved, err)
 	}
+}
+
+func TestListenerJournalFailurePreventsCompletionDelete(t *testing.T) {
+	c, w, _, req := localFixture(t)
+	if _, err := c.acceptDevice(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	c.save = func(*state) error { return errors.New("disk full") }
+	deleted := false
+	stream := &controlledMessages{initial: 1, messages: make(chan *scaleset.RunnerScaleSetMessage, 1), delete: func(context.Context) error { deleted = true; return nil }}
+	stream.messages <- &scaleset.RunnerScaleSetMessage{MessageID: 42, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: req.Runner, RunnerID: w.runner.ID, Result: "success"}}}
+	p := testPlatform(t, t.Context(), c, stream)
+	if err := p.run(t.Context(), false); !isJournalWrite(err) || deleted {
+		t.Fatal("completion acknowledged without durable result", err, deleted)
+	}
+}
+
+func TestRedeliveredStartDoesNotExtendAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, store, req := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+		loop, stop := startOfferLoop(t, c)
+		defer stop()
+		job := &scaleset.JobStarted{RunnerName: req.Runner, RunnerID: w.runner.ID}
+		message := &scaleset.RunnerScaleSetMessage{MessageID: 42, JobStartedMessages: []*scaleset.JobStarted{job}}
+		lost := errors.New("lost response")
+		stream := &controlledMessages{get: func(context.Context) (*scaleset.RunnerScaleSetMessage, error) { return message, nil }, delete: func(context.Context) error { return lost }}
+		client := &shutdownAwareListenerClient{Client: stream, lifetime: loop.ctx, loop: loop}
+		deliver := func() error {
+			msg, err := client.GetMessage(t.Context(), 0, 1)
+			if err != nil {
+				return err
+			}
+			return client.DeleteMessage(t.Context(), msg.MessageID)
+		}
+		if err := deliver(); !errors.Is(err, lost) {
+			t.Fatal(err)
+		}
+		saved, err := store.read()
+		if err != nil || !saved.Leases[req.Runner].Local.JobStarted {
+			t.Fatal("start not durable at acknowledgement", err)
+		}
+		confirmed := c.busyConfirmedAt[req.Runner]
+		probe := c.localProbeAfter[req.Runner]
+		time.Sleep(time.Minute)
+		c.save = func(*state) error { return errors.New("duplicate write") }
+		stream.delete = nil
+		if err := deliver(); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.HandleJobStarted(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if c.busyConfirmedAt[req.Runner] != confirmed || c.localProbeAfter[req.Runner] != probe {
+			t.Fatal("duplicate start extended authorization")
+		}
+	})
 }

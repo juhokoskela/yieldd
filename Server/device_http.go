@@ -90,7 +90,11 @@ func (s *coordinatorLoop) run() error {
 				continue
 			}
 			if local := l.Local; observeStartup && local.awaitingStart() && s.worker.fenceRetryAt[l.Name].IsZero() && !local.Expires.Equal(observedStartupExpiry[l.Name]) {
-				startupDeadline = earliestDeadline(startupDeadline, local.Expires)
+				when := local.Expires
+				if local.expired() {
+					when = time.Now()
+				}
+				startupDeadline = earliestDeadline(startupDeadline, when)
 			}
 			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
@@ -130,7 +134,7 @@ func (s *coordinatorLoop) run() error {
 			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
 				now := time.Now()
 				for name, l := range s.worker.state.Leases {
-					if l.Local.awaitingStart() && !l.Local.Expires.After(now) {
+					if l.Local.awaitingStart() && (l.Local.expired() || !l.Local.Expires.After(now)) {
 						observedStartupExpiry[name] = l.Local.Expires
 					}
 				}
@@ -189,7 +193,7 @@ func (s *coordinatorLoop) runCall(call coordinatorCall) error {
 }
 
 func (s *coordinatorLoop) protectColdDevices() bool {
-	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasIssuedLocal()
+	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasActiveLocal()
 }
 
 func (s *coordinatorLoop) yieldToLeaseEvents() error {

@@ -73,6 +73,7 @@ type coordinator struct {
 	fenceAttempted         bool
 	fenceContinuation      bool
 	priorRuns              map[string]*bootstrapRunResult
+	localProbeAfter        map[string]time.Time
 	busyConfirmedAt        map[string]time.Time
 }
 
@@ -119,9 +120,9 @@ func (c *coordinator) hasPendingOffer() bool {
 	return false
 }
 
-func (c *coordinator) hasIssuedLocal() bool {
+func (c *coordinator) hasActiveLocal() bool {
 	for _, l := range c.state.Leases {
-		if l.Local != nil && l.Local.Phase == localIssued {
+		if l.Local != nil && (l.Local.Phase == localIssued || l.Local.Phase == localAccepted) {
 			return true
 		}
 	}
@@ -321,10 +322,12 @@ func (a *assignment) replace(nextLease *lease) error {
 		a.device.redrive(a.state.Owner)
 	}
 	if nextLease == nil {
+		delete(a.localProbeAfter, a.lease.Name)
 		delete(a.busyConfirmedAt, a.lease.Name)
 		delete(a.cleanupRetry, a.lease.Name)
 		delete(a.fenceDelay, a.lease.Name)
 	}
+
 	*a.state = next
 	a.lease = nextLease
 	a.device.update(a.state)
@@ -339,12 +342,16 @@ func (c *coordinator) HandleJobStarted(_ context.Context, job *scaleset.JobStart
 	return nil
 }
 
-func (c *coordinator) HandleJobCompleted(_ context.Context, job *scaleset.JobCompleted) error {
+func (c *coordinator) recordCompletion(job *scaleset.JobCompleted) error {
 	event := jobUnsuccessful
 	if strings.EqualFold(job.Result, "succeeded") || strings.EqualFold(job.Result, "success") {
 		event = jobSucceeded
 	}
-	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, event); err != nil {
+	return c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, event)
+}
+
+func (c *coordinator) HandleJobCompleted(_ context.Context, job *scaleset.JobCompleted) error {
+	if err := c.recordCompletion(job); err != nil {
 		return err
 	}
 	c.logger.Info("Job completed", "runner", job.RunnerName, "workflow_run", job.WorkflowRunID, "result", job.Result)
@@ -386,7 +393,7 @@ func (c *coordinator) HandleDesiredRunnerCount(ctx context.Context, count int) (
 			c.logger.Warn("Bootstrap status unverified; provisioning paused for automatic retry", "runners", c.unverifiedRunners, "retry_delay", c.verificationRetryDelay, "error", err)
 		}
 		c.paused = err
-	case err != nil && !isJournalWrite(err) && !onlyCancellation(err) && c.hasIssuedLocal():
+	case err != nil && !isJournalWrite(err) && !onlyCancellation(err) && c.hasActiveLocal():
 		// Stop provisioning, not renewal or completion of already issued siblings.
 		if retryable {
 			c.logger.Error("Queue provisioning paused; issued local runners can finish. Resolve the error and restart to resume", "error", err)
@@ -536,9 +543,9 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if local != nil && l.CleanupIntent && time.Now().Before(c.cleanupRetry[name].until) {
 			continue
 		}
-		if surplus[name] && local != nil && local.Phase == localIssued {
+		if surplus[name] && local != nil && local.Phase == localIssued && !local.Expires.Equal(expiredSentinel) {
 			next := *local
-			next.Expires = time.Now().UTC()
+			next.Expires = expiredSentinel
 			if err := a.saveLocal(&next); err != nil {
 				return err
 			}
@@ -614,7 +621,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		c.logger.Info("Bootstrap status verified; provisioning resumed")
 	}
 	if c.paused != nil {
-		if c.hasIssuedLocal() {
+		if c.hasActiveLocal() {
 			return nil
 		}
 		return c.paused
@@ -644,6 +651,16 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	countsAgree := count == listenerCount
 	count = min(count, maximumAssignments)
+	if count > 0 {
+		fenced, err := c.probeStaleLocal(ctx)
+		if err != nil {
+			return err
+		}
+		if fenced {
+			c.refreshDemand = true
+			demandRefreshed = false
+		}
+	}
 	if count <= c.supplyCount() {
 		c.refreshOnPlacement = !countsAgree
 		// The listener can repeat a stale positive count on every empty poll.
@@ -663,7 +680,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if !localAvailable && c.waitForPlacement(countsAgree) {
 		return nil
 	}
-	if !demandRefreshed && (c.refreshOnPlacement || c.supplyCount() < len(c.state.Leases)) {
+	if !demandRefreshed && (c.refreshDemand || c.refreshOnPlacement || c.supplyCount() < len(c.state.Leases)) {
 		// Confirm real GitHub demand before provisioning replacement capacity
 		// alongside an unacknowledged completed or expired local lease.
 		refreshed, err := c.readPlacementDemand(ctx)
@@ -1148,7 +1165,7 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 			a.logger.Warn("Hosted cleanup retained for retry", "runner", l.Name, "error", err)
 			return false, nil
 		}
-		if l.Local == nil && a.hasIssuedLocal() && !isJournalWrite(err) {
+		if l.Local == nil && a.hasActiveLocal() && !isJournalWrite(err) {
 			a.setCleanupRetry(l.Name, cleanupRetryDelay)
 		}
 		return false, err
@@ -1227,7 +1244,7 @@ func (a *assignment) cleanup(ctx context.Context) error {
 		return err
 	}
 	delete(a.reportedLocalHold, l.Name)
-	if l.Local == nil || runner != nil || l.Local.Phase == localIssued {
+	if l.Local == nil || runner != nil || l.Local.Phase == localIssued || l.Local.Phase == localAccepted {
 		a.refreshDemand = true
 	}
 	return nil

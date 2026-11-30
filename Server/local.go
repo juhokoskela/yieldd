@@ -13,7 +13,10 @@ const (
 	registrationLifetime = 30 * time.Second
 	localStartupLifetime = 10 * time.Minute
 	busyCheckInterval    = 2 * time.Minute
+	localContactGrace    = 6 * time.Minute // Includes one minute beyond the Mac's offline authorization grace.
 )
+
+var expiredSentinel = time.Unix(1, 0).UTC()
 
 type localPhase string
 
@@ -221,6 +224,7 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if checkedAt, ok := a.busyConfirmedAt[l.Name]; ok && !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && time.Since(checkedAt) < busyCheckInterval {
+		a.noteLocalContact(l.Name)
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	busy, err := a.bootstrap.runnerBusy(ctx, a.state.Config.Repository, l.RunnerID)
@@ -238,9 +242,20 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 			}
 			a.busyConfirmedAt[l.Name] = time.Now()
 		}
+		a.noteLocalContact(l.Name)
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	delete(a.busyConfirmedAt, l.Name)
+	if !l.Local.JobStarted && l.Local.expired() {
+		if !l.Local.Expires.Equal(expiredSentinel) {
+			next := *l.Local
+			next.Expires = expiredSentinel
+			if err := a.saveLocal(&next); err != nil {
+				return nil, err
+			}
+		}
+		return &deviceAuthorization{WorkflowRunID: runID}, nil
+	}
 	if l.Local.FenceIntent {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
@@ -249,7 +264,8 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 		// time, but let the Mac's offline grace absorb temporary inconsistency.
 		return nil, &deviceError{status: http.StatusServiceUnavailable, message: "GitHub has not confirmed an active runner; execution authorization was not renewed"}
 	}
-	return &deviceAuthorization{Continue: !l.Local.expired(), WorkflowRunID: runID}, nil
+	a.noteLocalContact(l.Name)
+	return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 }
 
 type localJobEvent uint8
@@ -287,7 +303,7 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 		delete(a.cleanupRetry, l.Name)
 		delete(a.fenceDelay, l.Name)
 	}
-	if event == jobStarted && !l.CleanupIntent {
+	if event == jobStarted && !l.CleanupIntent && !l.Local.JobStarted {
 		if a.busyConfirmedAt == nil {
 			a.busyConfirmedAt = make(map[string]time.Time)
 		}
@@ -408,9 +424,16 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 }
 
 func (a *assignment) saveLocal(local *localLease) error {
+	started := local != nil && local.JobStarted && !a.lease.Local.JobStarted
 	nextLease := *a.lease
 	nextLease.Local = local
-	return a.replace(&nextLease)
+	if err := a.replace(&nextLease); err != nil {
+		return err
+	}
+	if started {
+		a.noteLocalContact(nextLease.Name)
+	}
+	return nil
 }
 
 func (a *assignment) reportLocalHold(message string) {
@@ -423,4 +446,56 @@ func (a *assignment) reportLocalHold(message string) {
 	}
 	a.reportedLocalHold[l.Name] = l.Local.Phase
 	a.logger.Warn(message, "runner", l.Name, "phase", l.Local.Phase)
+}
+
+func (c *coordinator) noteLocalContact(name string) {
+	if c.localProbeAfter == nil {
+		c.localProbeAfter = make(map[string]time.Time)
+	}
+	c.localProbeAfter[name] = time.Now().Add(localContactGrace)
+}
+
+// Probe at most one runner per placement turn. A failed lookup retains supply and
+// delays this runner's next probe so other stale leases can be checked.
+func (c *coordinator) probeStaleLocal(ctx context.Context) (bool, error) {
+	var candidate *lease
+	now := time.Now()
+	for name, l := range c.state.Leases {
+		local := l.Local
+		if local == nil || local.Phase != localIssued || !local.JobStarted || local.JobCompleted || local.Fenced || l.CleanupIntent {
+			continue
+		}
+		after, known := c.localProbeAfter[name]
+		if !known {
+			c.noteLocalContact(name)
+			continue
+		}
+		if now.Before(after) {
+			continue
+		}
+		if candidate == nil || after.Before(c.localProbeAfter[candidate.Name]) || (after.Equal(c.localProbeAfter[candidate.Name]) && name < candidate.Name) {
+			candidate = l
+		}
+	}
+	if candidate == nil {
+		return false, nil
+	}
+	name := candidate.Name
+	runner, err := c.runners.GetRunnerByName(ctx, name)
+	if err != nil {
+		c.localProbeAfter[name] = time.Now().Add(cleanupRetryDelay)
+		c.logger.Warn("Could not verify stale local runner", "runner", name, "error", &sdkError{"look up local runner", err})
+		return false, nil
+	}
+	if runner != nil {
+		c.noteLocalContact(name)
+		return false, nil
+	}
+	next := *candidate.Local
+	next.FenceIntent, next.Fenced = false, true
+	if err := c.assigned(name).saveLocal(&next); err != nil {
+		return false, err
+	}
+	c.logger.Warn("Fenced absent local runner after contact expired", "runner", name)
+	return true, nil
 }

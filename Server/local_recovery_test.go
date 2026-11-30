@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/actions/scaleset"
 )
 
 type cleanupTimeout struct{ bootstrapAPI }
@@ -203,5 +206,173 @@ func TestTransientCleanupClassificationPreservesOtherFailures(t *testing.T) {
 		if transientFailure(test.err) != test.retry {
 			t.Fatal(test.err)
 		}
+	}
+}
+
+func TestAcceptedExpiryRechecksDemandWithoutAnotherCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		live               int
+		readErr            error
+		blocked, localOnly bool
+		wantDispatch       int
+	}{
+		{name: "no work"},
+		{name: "work remains", live: 1, wantDispatch: 1},
+		{name: "read unavailable", readErr: context.DeadlineExceeded},
+		{name: "hosted blocked", live: 1, blocked: true},
+		{name: "local only with idle slot", localOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, _, req := localFixture(t)
+				w.generateErr = context.DeadlineExceeded
+				if _, err := c.acceptDevice(t.Context(), req); err == nil {
+					t.Fatal("expected interrupted acceptance")
+				}
+				w.generateErr = nil
+				c.hostedDisabled = tc.blocked
+				if tc.localOnly {
+					c.state.Config.LocalOnly = true
+					c.state.Config.Fallback = ""
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				loop := newCoordinatorLoop(ctx, c)
+				router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+				if err != nil {
+					cancel()
+					t.Fatal(err)
+				}
+				startLoops(t, cancel, []*coordinatorLoop{loop})
+				if tc.localOnly {
+					router.queue.setPolling(0, true)
+				}
+				w.assignedJobs, w.demandErr = tc.live, tc.readErr
+				if _, err := loop.HandleDesiredRunnerCount(ctx, 1); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(registrationLifetime)
+				synctest.Wait()
+				if c.state.Leases[req.Runner] != nil || w.dispatched != tc.wantDispatch || w.demandCalls == 0 {
+					t.Fatalf("leases=%v dispatches=%d reads=%d", c.state.Leases, w.dispatched, w.demandCalls)
+				}
+				if tc.localOnly && len(c.state.Leases) != 0 {
+					t.Fatal("local offer placed on stale demand")
+				}
+				if tc.blocked && !slices.Contains(router.queue.waiting, c.state.Owner) {
+					t.Fatal("owner missing from capacity queue")
+				}
+				if tc.readErr != nil && c.demandRetryAt.IsZero() {
+					t.Fatal("retry was not armed")
+				}
+			})
+		})
+	}
+}
+
+func TestStrandedStartedLeaseRequiresConfirmedAbsence(t *testing.T) {
+	for _, result := range []string{"absent", "present", "lookup failure"} {
+		t.Run(result, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store := concurrentFixture(t, 1)
+				req := issueLocal(t, c, 0, 1)
+				id := c.state.Leases[req.Runner].RunnerID
+				if err := c.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerName: req.Runner, RunnerID: id}); err != nil {
+					t.Fatal(err)
+				}
+				// A cache-hit renewal extends the grace window.
+				time.Sleep(time.Minute)
+				if auth, err := c.renewDevice(t.Context(), req); err != nil || !auth.Continue {
+					t.Fatal(auth, err)
+				}
+				if result != "present" {
+					delete(w.runners, req.Runner)
+				}
+				if result == "lookup failure" {
+					w.lookupErr = errors.New("offline")
+				}
+				time.Sleep(localContactGrace - time.Minute)
+				requireDemand(t, c, 1)
+				if c.state.Leases[req.Runner].Local.Fenced {
+					t.Fatal("renewal did not extend grace")
+				}
+				time.Sleep(time.Minute + time.Second)
+				requireDemand(t, c, 1)
+				saved, err := store.read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := result == "absent"
+				if saved.Leases[req.Runner].Local.Fenced != want || (w.dispatched == 1) != want || c.device.slots[0].runner != req.Runner {
+					t.Fatal("unexpected stale reconciliation", saved.Leases[req.Runner], w.dispatched)
+				}
+				if !want {
+					return
+				}
+				if w.demandCalls == 0 {
+					t.Fatal("placed overflow without a live read")
+				}
+				if auth, err := c.renewDevice(t.Context(), req); err != nil || auth.Continue {
+					t.Fatal("fenced renewal", auth, err)
+				}
+				if err := c.HandleJobCompleted(t.Context(), &scaleset.JobCompleted{RunnerName: req.Runner, RunnerID: id, Result: "succeeded"}); err != nil {
+					t.Fatal(err)
+				}
+				saved, err = store.read()
+				if err != nil || !saved.Leases[req.Runner].Local.JobSucceeded || !saved.Leases[req.Runner].Local.JobCompleted {
+					t.Fatal("late result lost", err)
+				}
+				if err := c.completeDevice(t.Context(), req); err != nil || c.device.slots[0].owner != "" {
+					t.Fatal("completion retained fenced slot", err)
+				}
+			})
+		})
+	}
+}
+
+func TestExpiredStartupRemainsRetractedOnReload(t *testing.T) {
+	for _, cause := range []string{"surplus", "renew"} {
+		t.Run(cause, func(t *testing.T) {
+			c, w, store, req := localFixture(t)
+			if _, err := c.acceptDevice(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			// A backward clock step puts the original absolute expiry beyond its lifetime.
+			if cause == "renew" {
+				c.state.Leases[req.Runner].Local.Expires = time.Now().Add(2 * localStartupLifetime)
+			}
+			writes := 0
+			c.save = func(s *state) error { writes++; return store.save(s) }
+			for range 2 {
+				if cause == "surplus" {
+					requireDemand(t, c, 0)
+				} else if auth, err := c.renewDevice(t.Context(), req); err != nil || auth.Continue {
+					t.Fatal(auth, err)
+				}
+			}
+			saved, err := store.read()
+			if err != nil || !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) || writes != 1 {
+				t.Fatal("expiry was not durably retracted exactly once", writes, err)
+			}
+			c.state = saved
+			w.busy = true
+			if auth, err := c.renewDevice(t.Context(), req); err != nil || !auth.Continue || !c.state.Leases[req.Runner].Local.JobStarted {
+				t.Fatal("busy promotion", auth, err)
+			}
+		})
+	}
+}
+
+func TestAcceptedLocalKeepsQueueServingAfterCleanupFailure(t *testing.T) {
+	c, w, _, req := localFixture(t)
+	w.generateErr = context.DeadlineExceeded
+	if _, err := c.acceptDevice(t.Context(), req); err == nil {
+		t.Fatal("expected interrupted registration")
+	}
+	c.state.Leases[req.Runner].Local.Expires = expiredSentinel
+	w.lookupErr = errors.New("registration lookup denied")
+	requireDemand(t, c, 1)
+	if c.paused == nil || c.state.Leases[req.Runner].Local.Phase != localAccepted || c.device.slots[0].runner != req.Runner {
+		t.Fatal("accepted reservation did not survive permanent cleanup failure")
 	}
 }

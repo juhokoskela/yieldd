@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -945,6 +946,27 @@ func TestFirstFenceObservesAlreadyQueuedJobStart(t *testing.T) {
 		}
 		if c.state.Leases[first.Runner].Local.Fenced || w.dispatched != 0 {
 			t.Fatal("started runner was replaced")
+		}
+	})
+}
+
+func TestFutureSkewedStartupExpiryWakesOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 1)
+		req := issueLocal(t, c, 0, 1)
+		c.hostedDisabled = true
+		loop, stop := startOfferLoop(t, c)
+		defer stop()
+		if err := loop.invoke(t.Context(), func(context.Context) error {
+			next := *c.state.Leases[req.Runner].Local
+			next.Expires = time.Now().Add(2 * localStartupLifetime)
+			return c.assigned(req.Runner).saveLocal(&next)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if w.demandCalls != 1 || !slices.Contains(c.device.waiting, c.state.Owner) {
+			t.Fatal("expiry wake did not settle", w.demandCalls)
 		}
 	})
 }
