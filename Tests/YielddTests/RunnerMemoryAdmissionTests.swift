@@ -1,199 +1,86 @@
 import Dispatch
 import Foundation
+import Synchronization
 import Testing
 @testable import Yieldd
 
-private let gibibyte: UInt64 = 1_024 * 1_024 * 1_024
-
-@Test
-func normalPressureUsesFullMemory() throws {
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: { .normal }
-    )
-
-    let reservation = try admission.acquire(reserving: 12 * gibibyte)
-
-    #expect(reservation.allocation == .full)
-}
-
-@Test(arguments: [HostMemoryPressure.warning, HostMemoryPressure.unknown])
-func uncertainPressureUsesConstrainedMemory(_ pressure: HostMemoryPressure) throws {
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: { pressure }
-    )
-
-    let reservation = try admission.acquire(reserving: 12 * gibibyte)
-
-    #expect(reservation.allocation == .constrained)
+@Test(arguments: [(HostMemoryPressure.normal, RunnerMemoryAllocation.full), (.warning, .constrained), (.unknown, .constrained)])
+func pressureMapsToExpectedMemoryAllocation(pressure: HostMemoryPressure, expected: RunnerMemoryAllocation) throws {
+    let admission = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { pressure })
+    #expect(try admission.acquire(reserving: 12 * .gib).allocation == expected)
 }
 
 @Test
-func concurrentAdmissionWaitsForRelease() throws {
-    let blocked = DispatchSemaphore(value: 0)
-    let finished = DispatchSemaphore(value: 0)
-    let result = MemoryReservationResult()
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: { .normal }
-    )
-    let first = try admission.acquire(reserving: 12 * gibibyte)
-
+func concurrentAdmissionAndCriticalPressureWaitAndCancel() throws {
+    let blocked = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+    let result = Mutex<Result<RunnerMemoryReservation, any Error>?>(nil)
+    let a1 = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { .normal })
+    let first = try a1.acquire(reserving: 12 * .gib)
     DispatchQueue.global().async {
-        result.store(Result {
-            try admission.acquire(reserving: 12 * gibibyte, onBlocked: { blocked.signal() })
-        })
+        let acquired = Result { try a1.acquire(reserving: 12 * .gib, onBlocked: { blocked.signal() }) }
+        result.withLock { $0 = acquired }
         finished.signal()
     }
+    try #require(blocked.wait(timeout: .now() + 1) == .success)
+    a1.release(first)
+    try #require(finished.wait(timeout: .now() + 1) == .success)
+    a1.release(try #require(result.withLock { $0 }).get())
 
-    #expect(blocked.wait(timeout: .now() + 1) == .success)
-    admission.release(first)
-    #expect(finished.wait(timeout: .now() + 1) == .success)
-    admission.release(try result.value.get())
-}
-
-@Test
-func criticalPressureRetriesUntilItReturnsToNormal() throws {
-    let pressure = LockedMemoryPressure(.critical)
-    let blocked = DispatchSemaphore(value: 0)
-    let finished = DispatchSemaphore(value: 0)
-    let result = MemoryReservationResult()
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: pressure.read
-    )
-
+    let pressure = Mutex(HostMemoryPressure.critical), b2 = DispatchSemaphore(value: 0), f2 = DispatchSemaphore(value: 0)
+    let r2 = Mutex<Result<RunnerMemoryReservation, any Error>?>(nil)
+    let a2 = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { pressure.withLock { $0 } })
     DispatchQueue.global().async {
-        result.store(Result {
-            try admission.acquire(reserving: 12 * gibibyte, onBlocked: { blocked.signal() })
-        })
-        finished.signal()
+        let acquired = Result { try a2.acquire(reserving: 12 * .gib, onBlocked: { b2.signal() }) }
+        r2.withLock { $0 = acquired }
+        f2.signal()
     }
+    try #require(b2.wait(timeout: .now() + 1) == .success)
+    pressure.withLock { $0 = .normal }
+    try #require(f2.wait(timeout: .now() + 1) == .success)
+    let res2 = try #require(r2.withLock { $0 }).get()
+    #expect(res2.allocation == .full)
+    a2.release(res2)
 
-    #expect(blocked.wait(timeout: .now() + 1) == .success)
-    pressure.set(.normal)
-    #expect(finished.wait(timeout: .now() + 1) == .success)
-    let reservation = try result.value.get()
-    #expect(reservation.allocation == .full)
-}
-
-@Test
-func blockedNotificationIsEmittedOnlyOnce() throws {
-    let pressure = LockedMemoryPressure(.critical)
-    var notifications = 0
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: pressure.read
-    )
-
-    _ = try admission.acquire(reserving: 12 * gibibyte, onBlocked: {
-        notifications += 1
-        pressure.set(.normal)
-    })
-
+    pressure.withLock { $0 = .critical }; var notifications = 0
+    _ = try a2.acquire(reserving: 12 * .gib, onBlocked: { notifications += 1; pressure.withLock { $0 = .normal } })
     #expect(notifications == 1)
-}
 
-@Test
-func criticalPressureWaitCanBeCancelled() {
-    let cancelled = LockedBoolean()
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 16 * gibibyte,
-        readMemoryPressure: { .critical }
-    )
-
+    let cancelled = Mutex(false)
+    let a3 = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { .critical })
     #expect(throws: CancellationError.self) {
-        try admission.acquire(reserving: 12 * gibibyte, checkCancellation: {
-            if cancelled.value {
-                throw CancellationError()
-            }
-        }, onBlocked: cancelled.set)
+        try a3.acquire(reserving: 12 * .gib, checkCancellation: { if cancelled.withLock({ $0 }) { throw CancellationError() } },
+                       onBlocked: { cancelled.withLock { $0 = true } })
     }
 }
 
 @Test
-func impossibleReservationFailsImmediately() {
-    let admission = RunnerMemoryAdmission(
-        physicalMemoryBytes: 12 * gibibyte,
-        readMemoryPressure: { .normal }
-    )
-    let expected = RunnerMemoryAdmissionError.insufficientHostMemory(
-        requiredBytes: 10 * gibibyte,
-        budgetBytes: 9 * gibibyte
-    )
+func impossibleReservationAndMixedReservationsShareBudget() throws {
+    let small = RunnerMemoryAdmission(physicalMemoryBytes: 12 * .gib, readMemoryPressure: { .normal })
+    let expected = RunnerMemoryAdmissionError.insufficientHostMemory(requiredBytes: 10 * .gib, budgetBytes: 9 * .gib)
+    #expect(throws: expected) { try small.validateCapacity(reserving: 10 * .gib) }
+    #expect(throws: expected) { try small.acquire(reserving: 10 * .gib) }
 
-    #expect(throws: expected) {
-        try admission.validateCapacity(reserving: 10 * gibibyte)
-    }
-    #expect(throws: expected) {
-        try admission.acquire(reserving: 10 * gibibyte)
-    }
-}
-
-@Test
-func mixedReservationsShareOneBudgetAndReleaseTheirExactSizes() throws {
-    let admission = RunnerMemoryAdmission(physicalMemoryBytes: 32 * gibibyte, readMemoryPressure: { .normal })
-    let linux = try admission.acquireWithoutWaiting(reserving: 12 * gibibyte)
-    let mac = try admission.acquireWithoutWaiting(reserving: 8 * gibibyte)
-    #expect(linux.bytes == 12 * gibibyte)
-    #expect(mac.bytes == 8 * gibibyte)
+    let admission = RunnerMemoryAdmission(physicalMemoryBytes: 32 * .gib, readMemoryPressure: { .normal })
+    let linux = try admission.acquireWithoutWaiting(reserving: 12 * .gib)
+    let mac = try admission.acquireWithoutWaiting(reserving: 8 * .gib)
+    #expect(linux.bytes == 12 * .gib && mac.bytes == 8 * .gib)
     admission.release(mac)
-    let replacement = try admission.acquireWithoutWaiting(reserving: 8 * gibibyte)
+    let replacement = try admission.acquireWithoutWaiting(reserving: 8 * .gib)
     var blocked = false
     #expect(throws: CancellationError.self) {
-        try admission.acquire(reserving: 8 * gibibyte, checkCancellation: {
-            if blocked { throw CancellationError() }
-        }, onBlocked: { blocked = true })
+        try admission.acquire(reserving: 8 * .gib, checkCancellation: { if blocked { throw CancellationError() } }, onBlocked: { blocked = true })
     }
     #expect(blocked)
     admission.release(linux)
-    let secondMac = try admission.acquireWithoutWaiting(reserving: 8 * gibibyte)
-    admission.release(replacement)
-    admission.release(secondMac)
-    let entireBudget = try admission.acquireWithoutWaiting(reserving: 24 * gibibyte)
-    admission.release(entireBudget)
+    let secondMac = try admission.acquireWithoutWaiting(reserving: 8 * .gib)
+    admission.release(replacement); admission.release(secondMac)
+    admission.release(try admission.acquireWithoutWaiting(reserving: 24 * .gib))
 }
 
-private final class MemoryReservationResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Result<RunnerMemoryReservation, any Error>?
-
-    var value: Result<RunnerMemoryReservation, any Error> {
-        lock.withLock { stored! }
-    }
-
-    func store(_ result: Result<RunnerMemoryReservation, any Error>) {
-        lock.withLock { stored = result }
-    }
-}
-
-private final class LockedMemoryPressure: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pressure: HostMemoryPressure
-
-    init(_ pressure: HostMemoryPressure) {
-        self.pressure = pressure
-    }
-
-    func read() -> HostMemoryPressure {
-        lock.withLock { pressure }
-    }
-
-    func set(_ pressure: HostMemoryPressure) {
-        lock.withLock { self.pressure = pressure }
-    }
-}
-
-private final class LockedBoolean: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored = false
-
-    var value: Bool {
-        lock.withLock { stored }
-    }
-
-    func set() {
-        lock.withLock { stored = true }
-    }
+@Test
+func decodesDispatchMemoryPressureValues() {
+    #expect(HostMemoryPressure(dispatchSourceRawValue: UInt32(DispatchSource.MemoryPressureEvent.normal.rawValue)) == .normal)
+    #expect(HostMemoryPressure(dispatchSourceRawValue: UInt32(DispatchSource.MemoryPressureEvent.warning.rawValue)) == .warning)
+    #expect(HostMemoryPressure(dispatchSourceRawValue: UInt32(DispatchSource.MemoryPressureEvent.critical.rawValue)) == .critical)
+    #expect(HostMemoryPressure(dispatchSourceRawValue: 0) == .unknown)
 }

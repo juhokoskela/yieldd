@@ -1,372 +1,109 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/actions/scaleset"
 )
 
-const testDevice = "01234567-89ab-4def-8123-456789abcdef"
-
-func localFixture(t *testing.T) (*coordinator, *fakeWorld, *stateStore, deviceRequest) {
-	t.Helper()
-	c, w, store := newFixture(t)
-	c.state.Config.DeviceID = testDevice
-	c.device.pollNow(0)
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 {
-		t.Fatalf("offer: %d %v", n, err)
-	}
-	return c, w, store, deviceRequest{DeviceID: testDevice, Owner: c.state.Owner, Runner: singleLease(c.state).Name}
-}
-
-func TestLocalOfferDoesNotRegisterUntilAccepted(t *testing.T) {
-	c, w, store, request := localFixture(t)
-	if len(w.events) != 0 || singleLease(c.state).Local.Phase != localOffered {
-		t.Fatal("offer caused external provisioning")
-	}
-	checkJournalOmitsCredential(t, c, store)
-	w.beforeGenerate = func() {
-		saved, err := store.load(c.state.Config)
-		if err != nil || singleLease(saved).Local.Phase != localAccepted {
-			t.Fatalf("acceptance not durable: %v", err)
+func TestLocalLifecycleAndFailureRecovery(t *testing.T) {
+	t.Run("offer_issued_expired_retracted_and_busy_cleanup", func(t *testing.T) {
+		c, w, store, req := localFixture(t)
+		must(t, len(w.events) == 0 && singleLease(c.state).Local.Phase == localOffered, "offer provisioned externally")
+		checkJournalOmitsCredential(t, c, store)
+		w.beforeGenerate = func() {
+			must(t, singleLease(mustLoad(t, store, c.state.Config)).Local.Phase == localAccepted, "acceptance not durable")
 		}
-	}
-	credential, err := c.acceptDevice(t.Context(), request)
-	if err != nil || credential.JIT != "private-jit" {
-		t.Fatalf("accept: %v %v", credential, err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || singleLease(saved).Local.Phase != localIssued {
-		t.Fatalf("delivery not durable: %v", err)
-	}
-	if _, err := c.acceptDevice(t.Context(), request); err == nil {
-		t.Fatal("credentials issued twice")
-	}
-	if w.dispatched != 0 || w.secret != "" {
-		t.Fatal("local assignment touched infrastructure")
-	}
-}
+		must(t, mustAccept(t, c, req).JIT == "private-jit" && singleLease(mustLoad(t, store, c.state.Config)).Local.Phase == localIssued, "delivery not durable")
+		_, err := c.acceptDevice(t.Context(), req)
+		must(t, err != nil && w.dispatched == 0 && w.secret == "", "replayed credentials")
 
-func TestIssuedLocalLeaseSurvivesRestartAndDisconnection(t *testing.T) {
-	c, w, store, request := localFixture(t)
-	if _, err := c.acceptDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.state = saved
-	c.device.slots[0].availableUntil = time.Time{}
-	w.assignedJobs = 0
-	singleLease(c.state).Local.Expires = time.Now().Add(-time.Hour)
-	for _, demand := range []int{0, 1} {
-		if n, err := c.HandleDesiredRunnerCount(t.Context(), demand); err != nil || n != 1 {
-			t.Fatalf("lost local capacity: %d %v", n, err)
+		c2, w2, store2, req2 := localFixture(t)
+		mustAccept(t, c2, req2)
+		c2.state = mustLoad(t, store2, c2.state.Config)
+		c2.device.slots[0].availableUntil, w2.assignedJobs = time.Time{}, 0
+		expireLocal(c2, req2.Runner, time.Hour)
+		for _, demand := range []int{0, 1} {
+			must(t, mustDemand(t, c2, demand) == 1, "lost local capacity")
 		}
-	}
-	if _, err := c.reconcile(t.Context(), true); err == nil {
-		t.Fatal("recovery abandoned an issued credential")
-	}
-	if w.dispatched != 0 || w.runner == nil {
-		t.Fatal("disconnection replaced local execution")
-	}
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	if singleLease(c.state) != nil || w.runner != nil {
-		t.Fatal("local completion did not clean up")
-	}
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal("lost acknowledgement was not retryable", err)
-	}
-}
+		_, err = c2.reconcile(t.Context(), true)
+		must(t, err != nil && w2.dispatched == 0 && w2.runner != nil, "replaced local execution")
+		mustComplete(t, c2, req2)
+		must(t, singleLease(c2.state) == nil && w2.runner == nil, "local completion did not clean up")
+		mustComplete(t, c2, req2)
 
-func TestExpiredOfferFallsBackWithoutIssuingLocalCredentials(t *testing.T) {
-	c, w, _, request := localFixture(t)
-	singleLease(c.state).Local.Expires = time.Now().Add(-time.Second)
-	if _, err := c.acceptDevice(t.Context(), request); err == nil {
-		t.Fatal("expired offer accepted")
-	}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if w.dispatched != 1 || singleLease(c.state).Local != nil {
-		t.Fatal("no hosted fallback")
-	}
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	if singleLease(c.state) == nil || w.runner == nil {
-		t.Fatal("late local acknowledgement deleted hosted execution")
-	}
-}
+		c3, w3, _, req3 := localFixture(t)
+		expireLocal(c3, req3.Runner, time.Second)
+		_, err = c3.acceptDevice(t.Context(), req3)
+		must(t, err != nil, "expired offer accepted")
+		mustDemand(t, c3, 1)
+		must(t, w3.dispatched == 1 && singleLease(c3.state).Local == nil, "no hosted fallback")
+		mustComplete(t, c3, req3)
+		must(t, singleLease(c3.state) != nil && w3.runner != nil, "late local ack deleted hosted execution")
 
-func TestLocalCapacityExpiresAndZeroDemandRetractsUnacceptedOffer(t *testing.T) {
-	c, w, _, _ := localFixture(t)
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 0); err != nil || n != 0 {
-		t.Fatalf("retract: %d %v", n, err)
-	}
-	c.device.slots[0].availableUntil = time.Now().Add(-time.Second)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if w.dispatched != 1 {
-		t.Fatal("offline Mac prevented fallback")
-	}
-}
+		c4, w4, _, _ := localFixture(t)
+		must(t, mustDemand(t, c4, 0) == 0, "did not retract")
+		c4.device.slots[0].availableUntil = time.Now().Add(-time.Second)
+		mustDemand(t, c4, 1)
+		must(t, w4.dispatched == 1, "offline Mac prevented fallback")
 
-func TestLocalCleanupMustConfirmRegistrationIsIdle(t *testing.T) {
-	c, w, store, request := localFixture(t)
-	if _, err := c.acceptDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	w.busy = true
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatalf("busy completion blocked Mac acknowledgement: %v", err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || !singleLease(saved).CleanupIntent || w.runner == nil {
-		t.Fatalf("cleanup intent lost or busy registration removed: %v", err)
-	}
-	c.state = saved
-	c.cleanupRetry = nil // A restarted coordinator has no in-memory retry timer.
-	w.busy = false
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	if singleLease(c.state) != nil || w.runner != nil {
-		t.Fatal("idle registration was not cleaned up")
-	}
-}
+		c5, w5, store5, req5 := localFixture(t)
+		mustAccept(t, c5, req5)
+		w5.busy = true
+		mustComplete(t, c5, req5)
+		saved := mustLoad(t, store5, c5.state.Config)
+		must(t, singleLease(saved).CleanupIntent && w5.runner != nil, "cleanup intent lost or busy runner removed")
+		c5.state, c5.cleanupRetry, w5.busy = saved, nil, false
+		mustComplete(t, c5, req5)
+		must(t, singleLease(c5.state) == nil && w5.runner == nil, "idle registration not cleaned up")
+	})
 
-func TestLocalFailureBeforeCredentialDeliveryIsRecoverable(t *testing.T) {
 	for _, phase := range []localPhase{localAccepted, localIssued} {
-		t.Run(string(phase), func(t *testing.T) {
-			c, w, store, request := localFixture(t)
+		t.Run("failure_before_delivery/"+string(phase), func(t *testing.T) {
+			c, w, store, req := localFixture(t)
 			c.save = func(s *state) error {
 				if singleLease(s) != nil && singleLease(s).Local.Phase == phase {
 					return errors.New("disk failure")
 				}
 				return store.save(s)
 			}
-			if value, err := c.acceptDevice(t.Context(), request); err == nil || value != nil {
-				t.Fatal("returned credentials after failed save")
-			}
-			c.save = store.save
-			saved, err := store.load(c.state.Config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.state = saved
-			if err := c.completeDevice(t.Context(), request); err != nil {
-				t.Fatal(err)
-			}
-			if w.runner != nil || singleLease(c.state) != nil {
-				t.Fatal("failed acceptance was not cleaned up")
-			}
+			v, err := c.acceptDevice(t.Context(), req)
+			must(t, err != nil && v == nil, "returned credentials after failed save")
+			c.save, c.state = store.save, mustLoad(t, store, c.state.Config)
+			mustComplete(t, c, req)
+			must(t, w.runner == nil && singleLease(c.state) == nil, "failed acceptance not cleaned up")
 		})
 	}
-}
 
-func TestLocalIdentityIsBoundToDeviceAndCoordinator(t *testing.T) {
 	for _, field := range []string{"device", "owner", "runner"} {
-		t.Run(field, func(t *testing.T) {
-			c, w, _, request := localFixture(t)
+		t.Run("identity_bound/"+field, func(t *testing.T) {
+			c, w, _, req := localFixture(t)
 			switch field {
 			case "device":
-				request.DeviceID = "other"
+				req.DeviceID = "other"
 			case "owner":
-				request.Owner = "other"
+				req.Owner = "other"
 			case "runner":
-				request.Runner = "../other"
+				req.Runner = "../other"
 			}
-			if _, err := c.acceptDevice(t.Context(), request); err == nil {
-				t.Fatal("invalid identity accepted")
-			}
-			if err := c.completeDevice(t.Context(), request); err == nil {
-				t.Fatal("invalid identity cleaned up")
-			}
-			if len(w.events) != 0 {
-				t.Fatal("invalid identity caused external calls")
-			}
+			_, err := c.acceptDevice(t.Context(), req)
+			must(t, err != nil && c.completeDevice(t.Context(), req) != nil && len(w.events) == 0, "invalid identity acted")
 		})
 	}
-}
 
-func TestDeviceHTTPAuthenticatesAndDoesNotReplayCredentials(t *testing.T) {
-	c, _, _, request := localFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	loop := newCoordinatorLoop(ctx, c)
-	done := make(chan struct{})
-	go func() { defer close(done); loop.run() }()
-	t.Cleanup(func() { cancel(); <-done })
-	token := strings.Repeat("x", 32)
-	server := httptest.NewServer(deviceHandlerFor(t, loop, token))
-	t.Cleanup(server.Close)
-	body, _ := json.Marshal(request)
-	for _, test := range []struct {
-		path, token string
-		status      int
-	}{
-		{"accept", "wrong", 401}, {"renew", "wrong", 401}, {"poll", token, 200}, {"accept", token, 200}, {"renew", token, 200}, {"accept", token, 410}, {"complete", token, 200}, {"complete", token, 200},
-	} {
-		r, _ := http.NewRequestWithContext(t.Context(), "POST", server.URL+"/v1/"+test.path, strings.NewReader(string(body)))
-		r.Header.Set("Authorization", "Bearer "+test.token)
-		response, err := http.DefaultClient.Do(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(response.Body)
-		response.Body.Close()
-		if err != nil || response.StatusCode != test.status {
-			t.Fatalf("%s: %d %s %v", test.path, response.StatusCode, data, err)
-		}
-		if test.status != 200 && strings.Contains(string(data), "private-jit") {
-			t.Fatal("credential leaked")
-		}
-	}
-}
-
-func TestDeviceListenerRejectsWildcardBindingByDefault(t *testing.T) {
-	for _, address := range []string{"0.0.0.0:0", "[::]:0"} {
-		listener, err := listenForDevice(address, strings.Repeat("x", 32), false)
-		if err == nil {
-			listener.Close()
-			t.Errorf("wildcard binding %s accepted without explicit opt-in", address)
-		} else if !strings.Contains(err.Error(), "--allow-non-loopback-client-listen") {
-			t.Errorf("missing opt-in guidance: %v", err)
-		}
-	}
-}
-
-func TestDeviceListenerRequiresExplicitLoopbackOrContainerBindingAndStrongTokens(t *testing.T) {
-	for _, address := range []string{":0", "localhost:0", "192.168.1.2:0"} {
-		for _, allow := range []bool{false, true} {
-			if listener, err := listenForDevice(address, strings.Repeat("x", 32), allow); err == nil {
-				listener.Close()
-				t.Fatalf("unsupported address %s accepted with opt-in %v", address, allow)
-			}
-		}
-	}
-	for _, test := range []struct {
-		address string
-		allow   bool
-	}{
-		{"127.0.0.1:0", false}, {"[::1]:0", false}, {"127.0.0.1:0", true},
-		{"0.0.0.0:0", true}, {"[::]:0", true},
-	} {
-		listener, err := listenForDevice(test.address, strings.Repeat("x", 32), test.allow)
-		if err != nil {
-			t.Fatal(err)
-		}
-		listener.Close()
-		if listener, err := listenForDevice(test.address, "short", test.allow); err == nil {
-			listener.Close()
-			t.Fatal("weak token accepted")
-		}
-	}
-}
-
-func TestCoordinatorLoopBoundsDetachedCallsAndCancelsInFlightWork(t *testing.T) {
-	for _, source := range []string{"request", "shutdown"} {
-		t.Run(source, func(t *testing.T) {
-			c, _, _ := newFixture(t)
-			lifetime, stop := context.WithCancel(t.Context())
-			request, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			loop := newCoordinatorLoop(lifetime, c)
-			done := make(chan struct{})
-			go func() { defer close(done); loop.run() }()
-			defer func() { stop(); <-done }()
-			if source == "shutdown" {
-				request = context.WithoutCancel(lifetime)
-				cancel = stop
-			}
-			err := loop.invoke(request, func(ctx context.Context) error {
-				deadline, ok := ctx.Deadline()
-				if !ok || time.Until(deadline) > 60*time.Second {
-					return errors.New("callback has no bounded deadline")
-				}
-				cancel()
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(5 * time.Second):
-					return errors.New("callback did not receive cancellation")
-				}
-			})
-			if !errors.Is(err, context.Canceled) {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestConcurrentAcceptsRegisterOnlyOneRunner(t *testing.T) {
-	c, w, _, request := localFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	loop := newCoordinatorLoop(ctx, c)
-	done := make(chan struct{})
-	go func() { defer close(done); loop.run() }()
-	defer func() { cancel(); <-done }()
-	results := make(chan error, 2)
-	for range 2 {
-		go func() {
-			results <- loop.invoke(t.Context(), func(ctx context.Context) error {
-				_, err := c.acceptDevice(ctx, request)
-				return err
-			})
-		}()
-	}
-	accepted := 0
-	for range 2 {
-		if err := <-results; err == nil {
-			accepted++
-		} else {
-			var rejected *deviceError
-			if !errors.As(err, &rejected) || rejected.status != http.StatusGone {
-				t.Fatal(err)
-			}
-		}
-	}
-	if accepted != 1 || len(w.events) != 1 || w.events[0] != "register" {
-		t.Fatalf("accepted %d, events %v", accepted, w.events)
-	}
-}
-
-func TestDeviceRequestRejectsOversizedAndUnknownFields(t *testing.T) {
-	c, w, _, _ := localFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	loop := newCoordinatorLoop(ctx, c)
-	done := make(chan struct{})
-	go func() { defer close(done); loop.run() }()
-	defer func() { cancel(); <-done }()
-	token := strings.Repeat("x", 32)
-	handler := deviceHandlerFor(t, loop, token)
-	for _, body := range []string{`{"device_id":"` + strings.Repeat("x", 4096) + `"}`, `{"device_id":"x","command":"execute"}`, `{} {}`} {
-		request := httptest.NewRequestWithContext(ctx, "POST", "/v1/accept", strings.NewReader(body))
-		request.Header.Set("Authorization", "Bearer "+token)
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
-		if response.Code != http.StatusBadRequest {
-			t.Fatalf("bad input accepted: %d", response.Code)
-		}
-	}
-	if len(w.events) != 0 {
-		t.Fatal("invalid requests performed provisioning")
-	}
-}
-
-func TestLocalStateRejectsMixedHostedAndLocalIdentities(t *testing.T) {
 	for _, invalid := range []string{"device", "phase", "run", "issued", "accepted-id"} {
-		t.Run(invalid, func(t *testing.T) {
+		t.Run("reject_mixed_state/"+invalid, func(t *testing.T) {
 			c, _, store, _ := localFixture(t)
 			l := singleLease(c.state)
 			switch invalid {
@@ -375,21 +112,378 @@ func TestLocalStateRejectsMixedHostedAndLocalIdentities(t *testing.T) {
 			case "phase":
 				l.Local.Phase = "unknown"
 			case "run":
-				l.RunnerID = 7
-				l.DispatchIntent = true
-				l.RunID = 99
+				l.RunnerID, l.DispatchIntent, l.RunID = 7, true, 99
 			case "issued":
 				l.Local.Phase = localIssued
 			case "accepted-id":
-				l.Local.Phase = localAccepted
-				l.RunnerID = 7
+				l.Local.Phase, l.RunnerID = localAccepted, 7
 			}
-			if err := store.save(c.state); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := store.load(c.state.Config); err == nil {
-				t.Fatal("invalid local state accepted")
-			}
+			noErr(t, store.save(c.state))
+			_, err := store.load(c.state.Config)
+			must(t, err != nil, "invalid local state accepted")
 		})
 	}
+}
+
+func TestDeviceHTTPListenerAndLoopSafety(t *testing.T) {
+	t.Run("auth_replay_binding_and_input_validation", func(t *testing.T) {
+		c, _, _, req := localFixture(t)
+		loop, _ := startLoop(t, c)
+		server := httptest.NewServer(deviceHandlerFor(t, loop, testToken))
+		t.Cleanup(server.Close)
+		body, _ := json.Marshal(req)
+		for _, tc := range []struct {
+			path, token string
+			status      int
+		}{
+			{"accept", "wrong", 401}, {"renew", "wrong", 401}, {"poll", testToken, 200}, {"accept", testToken, 200},
+			{"renew", testToken, 200}, {"accept", testToken, 410}, {"complete", testToken, 200}, {"complete", testToken, 200},
+		} {
+			r, _ := http.NewRequestWithContext(t.Context(), "POST", server.URL+"/v1/"+tc.path, strings.NewReader(string(body)))
+			r.Header.Set("Authorization", "Bearer "+tc.token)
+			resp, err := http.DefaultClient.Do(r)
+			noErr(t, err)
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			mustf(t, resp.StatusCode == tc.status && (tc.status == 200 || !strings.Contains(string(data), "private-jit")), "%s: %d %s", tc.path, resp.StatusCode, data)
+		}
+
+		for _, addr := range []string{"0.0.0.0:0", "[::]:0"} {
+			l, err := listenForDevice(addr, testToken, false)
+			if err == nil {
+				l.Close()
+			}
+			must(t, err != nil && strings.Contains(err.Error(), "--allow-non-loopback-client-listen"), addr, err)
+		}
+		for _, addr := range []string{":0", "localhost:0", "192.168.1.2:0"} {
+			for _, allow := range []bool{false, true} {
+				l, err := listenForDevice(addr, testToken, allow)
+				if err == nil {
+					l.Close()
+				}
+				must(t, err != nil, addr, allow)
+			}
+		}
+		for _, tc := range []struct {
+			addr  string
+			allow bool
+		}{{"127.0.0.1:0", false}, {"[::1]:0", false}, {"127.0.0.1:0", true}, {"0.0.0.0:0", true}, {"[::]:0", true}} {
+			l, err := listenForDevice(tc.addr, testToken, tc.allow)
+			noErr(t, err)
+			l.Close()
+			l2, err := listenForDevice(tc.addr, "short", tc.allow)
+			if err == nil {
+				l2.Close()
+			}
+			must(t, err != nil, "weak token accepted")
+		}
+
+		c2, w2, _, _ := localFixture(t)
+		loop2, _ := startLoop(t, c2)
+		handler := deviceHandlerFor(t, loop2, testToken)
+		for _, bad := range []string{`{"device_id":"` + strings.Repeat("x", 4096) + `"}`, `{"device_id":"x","command":"execute"}`, `{} {}`} {
+			r := httptest.NewRequest("POST", "/v1/accept", strings.NewReader(bad))
+			r.Header.Set("Authorization", "Bearer "+testToken)
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, r)
+			must(t, resp.Code == http.StatusBadRequest, resp.Code)
+		}
+		must(t, len(w2.events) == 0, "invalid requests provisioned")
+	})
+
+	for _, source := range []string{"request", "shutdown"} {
+		t.Run("bounds_detached_calls/"+source, func(t *testing.T) {
+			c, _, _ := newFixture(t)
+			lifetime, stop := context.WithCancel(t.Context())
+			reqCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			loop := newCoordinatorLoop(lifetime, c)
+			startLoops(t, stop, []*coordinatorLoop{loop})
+			if source == "shutdown" {
+				reqCtx, cancel = context.WithoutCancel(lifetime), stop
+			}
+			err := loop.invoke(reqCtx, func(ctx context.Context) error {
+				deadline, ok := ctx.Deadline()
+				must(t, ok && time.Until(deadline) <= 60*time.Second, "no bounded deadline")
+				cancel()
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+					return errors.New("missed cancellation")
+				}
+			})
+			must(t, errors.Is(err, context.Canceled), err)
+		})
+	}
+
+	t.Run("concurrent_accepts_register_once", func(t *testing.T) {
+		c, w, _, req := localFixture(t)
+		loop, _ := startLoop(t, c)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				results <- loop.invoke(t.Context(), func(ctx context.Context) error { _, err := c.acceptDevice(ctx, req); return err })
+			}()
+		}
+		accepted := 0
+		for range 2 {
+			if err := <-results; err == nil {
+				accepted++
+			} else {
+				assertDevErr(t, err, http.StatusGone)
+			}
+		}
+		must(t, accepted == 1 && len(w.events) == 1 && w.events[0] == "register", accepted, w.events)
+	})
+}
+
+func TestLocalOfferTimers(t *testing.T) {
+	t.Run("phase_lifetimes_fallback_and_acceptance_budget", func(t *testing.T) {
+		for _, p := range []struct {
+			name     localPhase
+			lifetime time.Duration
+		}{{localOffered, offerLifetime}, {localAccepted, registrationLifetime}, {localIssued, localStartupLifetime}} {
+			synctest.Test(t, func(t *testing.T) {
+				for _, tc := range []struct {
+					rem time.Duration
+					exp bool
+				}{{-time.Nanosecond, true}, {0, true}, {p.lifetime / 2, false}, {p.lifetime, false}, {p.lifetime + time.Nanosecond, true}} {
+					must(t, (&localLease{Phase: p.name, Expires: time.Now().Add(tc.rem)}).expired() == tc.exp, p.name, tc.rem)
+				}
+			})
+		}
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, req := localFixture(t)
+			var logs bytes.Buffer
+			c.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			loop, stop := startOfferLoop(t, c)
+			defer stop()
+			synctest.Wait()
+			time.Sleep(4 * time.Second)
+			synctest.Wait()
+			must(t, len(w.events) == 0, "offer expired early")
+			mustInvoke(t, loop, func(context.Context) error { c.device.pollNow(0); return nil })
+			time.Sleep(time.Second)
+			synctest.Wait()
+			must(t, w.dispatched == 1 && singleLease(c.state).Local == nil && singleLease(c.state).RunID == 99, "timer did not dispatch fallback")
+			assertDevErr(t, loop.invoke(t.Context(), func(ctx context.Context) error { _, err := c.acceptDevice(ctx, req); return err }), http.StatusGone)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			must(t, w.dispatched == 1 && strings.Contains(logs.String(), "Local offer expired; using hosted fallback") && strings.Contains(logs.String(), "offer_age=5s"), logs.String())
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, req := localFixture(t)
+			var logs bytes.Buffer
+			c.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			loop, stop := startOfferLoop(t, c)
+			defer stop()
+			synctest.Wait()
+			time.Sleep(4 * time.Second)
+			var regWin time.Duration
+			w.beforeGenerate = func() { regWin = time.Until(singleLease(c.state).Local.Expires); time.Sleep(10 * time.Second) }
+			mustInvoke(t, loop, func(ctx context.Context) error {
+				cred, err := c.acceptDevice(ctx, req)
+				must(t, err == nil && cred.JIT == "private-jit", err)
+				return nil
+			})
+			must(t, regWin == 30*time.Second, regWin)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			must(t, w.dispatched == 0 && singleLease(c.state).Local.Phase == localIssued && len(w.events) == 1 && strings.Contains(logs.String(), "accept_latency=4s"), logs.String())
+		})
+	})
+
+	for _, retract := range []bool{false, true} {
+		t.Run(map[bool]string{false: "stopped", true: "retracted"}[retract], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, _, _ := localFixture(t)
+				loop, stop := startOfferLoop(t, c)
+				synctest.Wait()
+				time.Sleep(4 * time.Second)
+				if retract {
+					defer stop()
+					must(t, mustLoopDemand(t, loop, 0) == 0, "expected 0")
+				} else {
+					stop()
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				must(t, len(w.events) == 0, "inactive offer provisioned")
+			})
+		})
+	}
+
+	for _, elapsed := range []time.Duration{3 * time.Second, 10 * time.Second} {
+		t.Run("restored_deadline/"+elapsed.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store, _ := localFixture(t)
+				time.Sleep(elapsed)
+				c.state = mustLoad(t, store, c.state.Config)
+				loop, stop := startOfferLoop(t, c)
+				defer stop()
+				synctest.Wait()
+				if elapsed < 5*time.Second {
+					mustInvoke(t, loop, func(context.Context) error { must(t, w.dispatched == 0, "expired early"); return nil })
+					time.Sleep(5*time.Second - elapsed)
+					synctest.Wait()
+				}
+				must(t, w.dispatched == 1, "restored offer did not expire")
+			})
+		})
+	}
+
+	for _, phase := range []string{"save", "register", "dispatch"} {
+		t.Run("timer_failure/"+phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store, _ := localFixture(t)
+				switch phase {
+				case "save":
+					c.save = func(*state) error { return io.ErrUnexpectedEOF }
+				case "register":
+					w.generateErr = io.ErrUnexpectedEOF
+				case "dispatch":
+					w.dispatchErr = io.ErrUnexpectedEOF
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				loop := newCoordinatorLoop(ctx, c)
+				done := make(chan error, 1)
+				go func() { done <- loop.run() }()
+				mustLoopDemand(t, loop, 1)
+				must(t, errors.Is(<-done, io.ErrUnexpectedEOF), "expected EOF")
+				saved := mustLoad(t, store, c.state.Config)
+				must(t, singleLease(saved) != nil && (phase != "save" || (singleLease(saved).Local != nil && singleLease(c.state).Local != nil && len(w.events) == 0)) && (phase != "dispatch" || singleLease(saved).DispatchIntent), "lost recovery state")
+			})
+		})
+	}
+
+	for _, phase := range []string{"accepted", "cleanup"} {
+		t.Run("restored_cleanup_no_demand/"+phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store, req := localFixture(t)
+				delay := cleanupRetryDelay
+				if phase == "accepted" {
+					w.generateErr, delay = context.DeadlineExceeded, registrationLifetime
+					_, err := c.acceptDevice(t.Context(), req)
+					must(t, err != nil, "registration did not fail")
+				} else {
+					mustAccept(t, c, req)
+					w.onRunnerBusy = busyErr(context.DeadlineExceeded)
+					must(t, c.completeDevice(t.Context(), req) != nil, "cleanup did not fail")
+				}
+				c.state, w.generateErr, w.onRunnerBusy = mustLoad(t, store, c.state.Config), nil, nil
+				ctx, cancel := context.WithCancel(t.Context())
+				loop := newCoordinatorLoop(ctx, c)
+				startLoops(t, cancel, []*coordinatorLoop{loop})
+				synctest.Wait()
+				time.Sleep(delay)
+				synctest.Wait()
+				must(t, singleLease(c.state) == nil && c.device.slots[0].owner == "" && w.runner == nil && w.dispatched == 0, "restored cleanup failed")
+			})
+		})
+	}
+
+	t.Run("restored_wait_replacement_deadline_and_availability", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, _ := localFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			loop := newCoordinatorLoop(ctx, c)
+			startLoops(t, cancel, []*coordinatorLoop{loop})
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			must(t, len(w.events) == 0 && mustLoopDemand(t, loop, 0) == 0, "provisioned without demand")
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			must(t, singleLease(c.state) == nil && len(w.events) == 0, "retracted offer provisioned")
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _, _ := localFixture(t)
+			loop, stop := startOfferLoop(t, c)
+			defer stop()
+			time.Sleep(4 * time.Second)
+			mustLoopDemand(t, loop, 0)
+			mustInvoke(t, loop, func(context.Context) error { c.device.pollNow(0); return nil })
+			mustLoopDemand(t, loop, 1)
+			time.Sleep(time.Second)
+			mustInvoke(t, loop, func(context.Context) error {
+				must(t, len(w.events) == 0, "previous timer expired new offer")
+				return nil
+			})
+			time.Sleep(4 * time.Second)
+			synctest.Wait()
+			must(t, w.dispatched == 1, "replacement offer did not expire")
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := newFixture(t)
+			c.state.Config.DeviceID = testDevice
+			c.device.pollNow(0)
+			time.Sleep(21 * time.Second)
+			mustDemand(t, c, 1)
+			must(t, singleLease(c.state).Local != nil && len(w.events) == 0 && time.Until(singleLease(c.state).Local.Expires) == 5*time.Second, "availability expired early")
+		})
+	})
+}
+
+func TestLocalAuthorization(t *testing.T) {
+	t.Run("identity_revocation_and_progress_durability", func(t *testing.T) {
+		c, w, _, req := localFixture(t)
+		must(t, !mustRenew(t, c, req).Continue, "unaccepted renewed")
+		mustAccept(t, c, req)
+		must(t, mustRenew(t, c, req).Continue, "issued not renewed")
+		wrong := req
+		wrong.Owner = "other"
+		_, err := c.renewDevice(t.Context(), wrong)
+		must(t, err != nil, "wrong identity renewed")
+		expireLocal(c, req.Runner, time.Second)
+		must(t, !mustRenew(t, c, req).Continue, "expired renewed")
+		w.busy = true
+		must(t, mustRenew(t, c, req).Continue, "busy not renewed")
+		w.busy = false
+		_, err = c.renewDevice(t.Context(), req)
+		assertDevErr(t, err, http.StatusServiceUnavailable)
+		must(t, mustDemand(t, c, 1) == 1 && w.dispatched == 0, "duplicate execution")
+
+		c2, w2, store2, req2 := localFixture(t)
+		mustAccept(t, c2, req2)
+		id := singleLease(c2.state).RunnerID
+		mustJobCompleted(t, c2, req2.Runner, id, 0, "")
+		c2.state, w2.busy = mustLoad(t, store2, c2.state.Config), true
+		mustJobStarted(t, c2, req2.Runner, id, 0)
+		must(t, !mustRenew(t, c2, req2).Continue, "completed job renewed")
+		w2.assignedJobs = 0
+		must(t, mustDemand(t, c2, 1) == 1 && w2.dispatched == 0, "bypassed guest ack")
+
+		c3, w3, store3, req3 := localFixture(t)
+		mustAccept(t, c3, req3)
+		id3 := singleLease(c3.state).RunnerID
+		for _, job := range []*scaleset.JobCompleted{{RunnerName: "another", RunnerID: id3}, {RunnerName: req3.Runner, RunnerID: id3 + 1}} {
+			noErr(t, c3.HandleJobCompleted(t.Context(), job))
+		}
+		must(t, !singleLease(c3.state).Local.JobStarted && !singleLease(c3.state).Local.JobCompleted, "unrelated job changed auth")
+		w3.busy, c3.save = true, func(*state) error { return errors.New("disk failure") }
+		_, err = c3.renewDevice(t.Context(), req3)
+		must(t, err != nil && !singleLease(c3.state).Local.JobStarted, "granted auth after failed save")
+		c3.save = store3.save
+		noErr(t, c3.assigned(singleLease(c3.state).Name).beginCleanup(""))
+		must(t, !mustRenew(t, c3, req3).Continue, "cleanup renewed")
+	})
+
+	t.Run("completion_revokes_renewal_and_wrong_slot_denied", func(t *testing.T) {
+		c, _, store, req := localFixture(t)
+		mustAccept(t, c, req)
+		id := singleLease(c.state).RunnerID
+		mustJobCompleted(t, c, req.Runner, id, 0, "Succeeded")
+		// Legacy journals carrying retired job_succeeded must still load during interrupted upgrades.
+		raw, err := store.root.ReadFile("state.json")
+		noErr(t, err)
+		patched := strings.Replace(string(raw), `"job_completed":true`, `"job_completed":true,"job_succeeded":true`, 1)
+		must(t, patched != string(raw), "missing job_completed field")
+		noErr(t, store.root.WriteFile("state.json", []byte(patched), 0o600))
+		c.state = mustLoad(t, store, c.state.Config)
+		must(t, !mustRenew(t, c, req).Continue, "completed job renewed")
+		wrong := req
+		wrong.Slot++
+		must(t, !mustRenew(t, c, wrong).Continue, "wrong slot renewed")
+	})
 }

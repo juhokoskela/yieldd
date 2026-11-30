@@ -17,19 +17,11 @@ protocol RunnerNetworking {
 }
 
 struct RunnerNetwork: RunnerNetworking {
-    private let executableURL: URL
-    private let directories: RunnerNetworkDirectories
-    private let cacheSocket: URL?
-    private let platform: RunnerPlatform
-
-    static var bundledRelayURL: URL {
-        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/yieldd-network-relay")
-    }
+    private let executableURL: URL, directories: RunnerNetworkDirectories, cacheSocket: URL?, platform: RunnerPlatform
+    static var bundledRelayURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/yieldd-network-relay") }
 
     init(stateDirectory: URL, platform: RunnerPlatform, executableURL: URL = bundledRelayURL, cacheSocket: URL? = nil) throws {
-        self.cacheSocket = cacheSocket
-        self.executableURL = executableURL
-        self.platform = platform
+        self.cacheSocket = cacheSocket; self.executableURL = executableURL; self.platform = platform
         directories = try RunnerNetworkDirectories(stateDirectory: stateDirectory)
     }
 
@@ -46,11 +38,8 @@ struct RunnerNetwork: RunnerNetworking {
             throw POSIXError(.ENOTEMPTY)
         }
         do {
-            return try RunnerNetworkRelay.start(
-                executableURL: executableURL, directory: directory,
-                identity: (runner: id.value, platform: platform.rawValue),
-                cacheSocket: cacheSocket, checkCancellation: checkCancellation
-            )
+            return try RunnerNetworkRelay.start(executableURL: executableURL, directory: directory,
+                identity: (runner: id.value, platform: platform.rawValue), cacheSocket: cacheSocket, checkCancellation: checkCancellation)
         } catch {
             if let relayError = error as? RunnerNetworkRelayError, case .startAndCleanupFailed = relayError { throw error }
             do { try directories.remove(id) }
@@ -60,9 +49,6 @@ struct RunnerNetwork: RunnerNetworking {
     }
 }
 
-// Short paths are required by sockaddr_un. The state-directory identity separates
-// owners; runner identities make socket cleanup possible after the owner dies.
-// Callers hold runner ownership before creating or removing these directories.
 struct RunnerNetworkDirectories {
     let rootURL: URL
     private static let keyBytes = 12
@@ -73,16 +59,15 @@ struct RunnerNetworkDirectories {
     }
 
     func create(for id: RunnerID) throws -> URL {
-        let directory = try directory(for: id)
-        try Self.createPrivateDirectory(rootURL)
-        try Self.createPrivateDirectory(directory)
-        return directory
+        let dir = try directory(for: id)
+        try Self.createPrivateDirectory(rootURL); try Self.createPrivateDirectory(dir)
+        return dir
     }
 
     func remove(_ id: RunnerID) throws {
-        let directory = try directory(for: id)
-        guard try Self.exists(rootURL), try Self.exists(directory) else { return }
-        try FileManager.default.removeItem(at: directory)
+        let dir = try directory(for: id)
+        guard try Self.exists(rootURL), try Self.exists(dir) else { return }
+        try FileManager.default.removeItem(at: dir)
     }
 
     func removeUnleased() throws {
@@ -91,12 +76,8 @@ struct RunnerNetworkDirectories {
         for entry in try FileManager.default.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil) {
             let name = entry.lastPathComponent
             guard name.count == Self.keyBytes * 2, name.allSatisfy({ "0123456789abcdef".contains($0) }) else { continue }
-            // Reject replaced paths rather than following a symlink during recovery.
-            do {
-                if try Self.exists(entry) { try FileManager.default.removeItem(at: entry) }
-            } catch {
-                failures.append(.init(step: .network, error: error))
-            }
+            do { if try Self.exists(entry) { try FileManager.default.removeItem(at: entry) } }
+            catch { failures.append(.init(step: .network, error: error)) }
         }
         if !failures.isEmpty { throw RunnerSessionError.cleanupFailed(failures) }
     }
@@ -111,31 +92,20 @@ struct RunnerNetworkDirectories {
     }
 
     static func createPrivateDirectory(_ url: URL) throws {
-        if mkdir(url.path, 0o700) == 0 {
-            guard chmod(url.path, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        } else if errno != EEXIST {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        if mkdir(url.path, 0o700) == 0 { guard chmod(url.path, 0o700) == 0 else { throw lastPOSIXError() } }
+        else if errno != EEXIST { throw lastPOSIXError() }
         guard try exists(url) else { throw POSIXError(.ENOENT) }
     }
 
     private static func exists(_ url: URL) throws -> Bool {
-        do {
-            try RunnerNetworkRelay.requirePrivateDirectory(url)
-            return true
-        } catch let error as POSIXError where error.code == .ENOENT {
-            return false
-        }
+        do { try RunnerNetworkRelay.requirePrivateDirectory(url); return true }
+        catch let error as POSIXError where error.code == .ENOENT { return false }
     }
 }
 
 enum RunnerNetworkError: Error, LocalizedError {
     case missingRelay(String)
-
     var errorDescription: String? {
-        switch self {
-        case let .missingRelay(path):
-            "The runner network relay is missing at \(path). Build and use yieldd.app with Scripts/build-local-app.sh."
-        }
+        switch self { case let .missingRelay(p): "The runner network relay is missing at \(p). Build and use yieldd.app with Scripts/build-local-app.sh." }
     }
 }

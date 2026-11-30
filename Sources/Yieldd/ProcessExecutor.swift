@@ -1,6 +1,7 @@
 import Dispatch
 import Darwin
 import Foundation
+import Synchronization
 
 enum ProcessOutputCapture: Equatable, Sendable {
     case all
@@ -18,20 +19,12 @@ struct ProcessRequest: Equatable, Sendable {
     let ownershipDescriptor: Int32?
 
     init(
-        executableURL: URL,
-        arguments: [String],
-        standardInput: Data? = nil,
-        timeout: TimeInterval? = nil,
-        outputCapture: ProcessOutputCapture = .all,
-        cancellable: Bool = true,
-        ownershipDescriptor: Int32? = nil
+        executableURL: URL, arguments: [String], standardInput: Data? = nil,
+        timeout: TimeInterval? = nil, outputCapture: ProcessOutputCapture = .all,
+        cancellable: Bool = true, ownershipDescriptor: Int32? = nil
     ) {
-        if let timeout {
-            precondition(timeout.isFinite && timeout > 0)
-        }
-        if case let .tail(maxBytes) = outputCapture {
-            precondition(maxBytes > 0)
-        }
+        if let timeout { precondition(timeout.isFinite && timeout > 0) }
+        if case let .tail(maxBytes) = outputCapture { precondition(maxBytes > 0) }
         self.executableURL = executableURL
         self.arguments = arguments
         self.standardInput = standardInput
@@ -48,35 +41,22 @@ struct ProcessResult: Equatable, Sendable {
     let terminationReason: Process.TerminationReason
     let terminationStatus: Int32
 
-    var stdoutText: String {
-        String(decoding: stdout, as: UTF8.self)
-    }
-
-    var stderrText: String {
-        String(decoding: stderr, as: UTF8.self)
-    }
+    var stdoutText: String { String(decoding: stdout, as: UTF8.self) }
+    var stderrText: String { String(decoding: stderr, as: UTF8.self) }
 
     @discardableResult
     func requireSuccess(for request: ProcessRequest) throws -> ProcessResult {
         switch terminationReason {
-        case .exit where terminationStatus == 0:
-            return self
-        case .exit:
-            throw ProcessExecutionError.nonZeroExit(request: request, result: self)
-        case .uncaughtSignal:
-            throw ProcessExecutionError.terminatedBySignal(request: request, result: self)
-        @unknown default:
-            throw ProcessExecutionError.terminatedBySignal(request: request, result: self)
+        case .exit where terminationStatus == 0: return self
+        case .exit: throw ProcessExecutionError.nonZeroExit(request: request, result: self)
+        default: throw ProcessExecutionError.terminatedBySignal(request: request, result: self)
         }
     }
 }
 
-enum CapturedStream: String, Hashable, Sendable {
-    case stdout
-    case stderr
-}
+enum CapturedStream: String, Hashable, Sendable { case stdout, stderr }
 
-enum ProcessExecutionError: Error {
+enum ProcessExecutionError: Error, LocalizedError {
     case launchFailed(request: ProcessRequest, underlying: any Error)
     case inputWriteFailed(request: ProcessRequest, underlying: any Error)
     case outputReadFailed(request: ProcessRequest, stream: CapturedStream, underlying: any Error)
@@ -86,75 +66,35 @@ enum ProcessExecutionError: Error {
     case timedOut(request: ProcessRequest, result: ProcessResult)
     case nonZeroExit(request: ProcessRequest, result: ProcessResult)
     case terminatedBySignal(request: ProcessRequest, result: ProcessResult)
-}
 
-extension ProcessExecutionError: LocalizedError {
     var errorDescription: String? {
         switch self {
-        case let .launchFailed(request, underlying):
-            "Failed to launch \(request.executableURL.path): \(underlying.localizedDescription)"
-        case let .inputWriteFailed(request, underlying):
-            "Failed to write stdin to \(request.executableURL.path): \(underlying.localizedDescription)"
-        case let .outputReadFailed(request, stream, underlying):
-            "Failed to read \(stream.rawValue) from \(request.executableURL.path): \(underlying.localizedDescription)"
-        case let .waitFailed(request, underlying):
-            "Failed to wait for \(request.executableURL.path): \(underlying.localizedDescription)"
-        case let .cancelled(request, result, underlying):
-            processFailureDescription(
-                executableURL: request.executableURL,
-                reason: "was cancelled: \(underlying.localizedDescription)",
-                stderr: result.stderrText
-            )
-        case let .executionDeadlineExceeded(request, result):
-            if let result {
-                processFailureDescription(
-                    executableURL: request.executableURL,
-                    reason: "exceeded its execution deadline",
-                    stderr: result.stderrText
-                )
-            } else {
-                "Process \(request.executableURL.path) was not launched because its execution deadline had expired."
-            }
-        case let .timedOut(request, result):
-            processFailureDescription(
-                executableURL: request.executableURL,
-                reason: "timed out after \(request.timeout ?? 0) seconds\(timeoutSubcommand(request))",
-                stderr: result.stderrText
-            )
-        case let .nonZeroExit(request, result):
-            processFailureDescription(
-                executableURL: request.executableURL,
-                reason: "exited with status \(result.terminationStatus)",
-                stderr: result.stderrText
-            )
-        case let .terminatedBySignal(request, result):
-            processFailureDescription(
-                executableURL: request.executableURL,
-                reason: "was terminated by signal \(result.terminationStatus)",
-                stderr: result.stderrText
-            )
+        case let .launchFailed(r, e): "Failed to launch \(r.executableURL.path): \(e.localizedDescription)"
+        case let .inputWriteFailed(r, e): "Failed to write stdin to \(r.executableURL.path): \(e.localizedDescription)"
+        case let .outputReadFailed(r, s, e): "Failed to read \(s.rawValue) from \(r.executableURL.path): \(e.localizedDescription)"
+        case let .waitFailed(r, e): "Failed to wait for \(r.executableURL.path): \(e.localizedDescription)"
+        case let .cancelled(r, res, e): failure(r.executableURL, "was cancelled: \(e.localizedDescription)", res.stderrText)
+        case let .executionDeadlineExceeded(r, res):
+            res.map { failure(r.executableURL, "exceeded its execution deadline", $0.stderrText) }
+                ?? "Process \(r.executableURL.path) was not launched because its execution deadline had expired."
+        case let .timedOut(r, res): failure(r.executableURL, "timed out after \(r.timeout ?? 0) seconds\(timeoutSubcommand(r))", res.stderrText)
+        case let .nonZeroExit(r, res): failure(r.executableURL, "exited with status \(res.terminationStatus)", res.stderrText)
+        case let .terminatedBySignal(r, res): failure(r.executableURL, "was terminated by signal \(res.terminationStatus)", res.stderrText)
         }
     }
 
     private func timeoutSubcommand(_ request: ProcessRequest) -> String {
         guard request.executableURL.lastPathComponent == "container" else { return "" }
         // Only fixed subcommands are safe to report; later arguments can contain credentials.
-        let subcommand = request.arguments.prefix(2).joined(separator: " ")
-        switch subcommand {
-        case "machine create", "machine inspect", "machine boot", "machine run", "machine list", "machine delete",
-             "system start", "system status":
-            return " (\(subcommand))"
-        default:
-            return ""
-        }
+        let sub = request.arguments.prefix(2).joined(separator: " ")
+        let safe = ["machine create", "machine inspect", "machine boot", "machine run",
+                    "machine list", "machine delete", "system start", "system status"]
+        return safe.contains(sub) ? " (\(sub))" : ""
     }
 
-    private func processFailureDescription(executableURL: URL, reason: String, stderr: String) -> String {
+    private func failure(_ url: URL, _ reason: String, _ stderr: String) -> String {
         let detail = terminalSafeOutput(stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !detail.isEmpty else {
-            return "Process \(executableURL.path) \(reason)."
-        }
-        return "Process \(executableURL.path) \(reason): \(detail)"
+        return detail.isEmpty ? "Process \(url.path) \(reason)." : "Process \(url.path) \(reason): \(detail)"
     }
 }
 
@@ -168,6 +108,20 @@ extension ProcessExecuting {
         try checking()
         return try execute(request)
     }
+
+    @discardableResult
+    func run(
+        _ executableURL: URL, _ arguments: [String], standardInput: Data? = nil,
+        timeout: TimeInterval? = nil, outputCapture: ProcessOutputCapture = .all,
+        cancellable: Bool = true, ownershipDescriptor: Int32? = nil
+    ) throws -> ProcessResult {
+        let request = ProcessRequest(
+            executableURL: executableURL, arguments: arguments, standardInput: standardInput,
+            timeout: timeout, outputCapture: outputCapture, cancellable: cancellable,
+            ownershipDescriptor: ownershipDescriptor
+        )
+        return try execute(request).requireSuccess(for: request)
+    }
 }
 
 struct ProcessExecutor: ProcessExecuting {
@@ -177,8 +131,7 @@ struct ProcessExecutor: ProcessExecuting {
     private let maximumExecutionDeadline: (@Sendable () -> DispatchTime?)?
 
     init(
-        terminationGracePeriod: TimeInterval = 2,
-        cancellationPollInterval: TimeInterval = 0.1,
+        terminationGracePeriod: TimeInterval = 2, cancellationPollInterval: TimeInterval = 0.1,
         checkCancellation: (() throws -> Void)? = nil,
         maximumExecutionDeadline: (@Sendable () -> DispatchTime?)? = nil
     ) {
@@ -195,633 +148,279 @@ struct ProcessExecutor: ProcessExecuting {
         var monitored = self
         monitored.checkCancellation = {
             try self.checkCancellation?()
-            do { try checking() }
-            catch { throw ProcessMonitorFailure(cause: error) }
+            do { try checking() } catch { throw ProcessMonitorFailure(cause: error) }
         }
         do { return try monitored.execute(request) }
-        catch {
-            if case let ProcessExecutionError.cancelled(_, _, underlying) = error,
-               let failure = underlying as? ProcessMonitorFailure { throw failure.cause }
-            throw error
+        catch let ProcessExecutionError.cancelled(_, _, failure as ProcessMonitorFailure) {
+            throw failure.cause
         }
     }
 
     func execute(_ request: ProcessRequest) throws -> ProcessResult {
-        if executionDeadlineHasPassed() {
-            throw ProcessExecutionError.executionDeadlineExceeded(
-                request: request,
-                result: nil
-            )
+        if let limit = maximumExecutionDeadline?(), DispatchTime.now() >= limit {
+            throw ProcessExecutionError.executionDeadlineExceeded(request: request, result: nil)
         }
-
         let stdinPipe = request.standardInput.map { _ in Pipe() }
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-
+        let stdoutPipe = Pipe(), stderrPipe = Pipe()
         let process: SpawnedProcess
         do {
-            if let stdinPipe {
-                let descriptor = stdinPipe.fileHandleForWriting.fileDescriptor
-                guard fcntl(descriptor, F_SETNOSIGPIPE, 1) != -1 else {
-                    throw ProcessExecutionError.inputWriteFailed(
-                        request: request,
-                        underlying: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    )
-                }
+            if let stdinPipe, fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
+                throw ProcessExecutionError.inputWriteFailed(request: request, underlying: lastPOSIXError())
             }
-
-            process = try spawn(
-                request,
-                stdin: stdinPipe,
-                stdout: stdoutPipe,
-                stderr: stderrPipe
-            )
+            process = try spawn(request, stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
             try? stdinPipe?.fileHandleForReading.close()
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForWriting.close()
         } catch {
-            closePipes(stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
-            if let executionError = error as? ProcessExecutionError {
-                throw executionError
+            for pipe in [stdinPipe, stdoutPipe, stderrPipe].compactMap({ $0 }) {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
             }
-            throw ProcessExecutionError.launchFailed(request: request, underlying: error)
+            throw (error as? ProcessExecutionError) ?? ProcessExecutionError.launchFailed(request: request, underlying: error)
         }
 
         let timeoutDeadline = request.timeout.map(deadline(after:))
-        let continuousTimeoutDeadline = request.timeout.map { continuousMonotonicSeconds() + $0 }
-        let stdoutReader = PipeReader(
-            fileHandle: stdoutPipe.fileHandleForReading,
-            capture: request.outputCapture
-        )
-        let stderrReader = PipeReader(
-            fileHandle: stderrPipe.fileHandleForReading,
-            capture: request.outputCapture
-        )
-        let readers = [(CapturedStream.stdout, stdoutReader), (.stderr, stderrReader)]
-        let inputWriter = request.standardInput.flatMap { standardInput in
-            stdinPipe.map { pipe in
-                PipeWriter(
-                    fileHandle: pipe.fileHandleForWriting,
-                    data: standardInput
-                )
-            }
-        }
+        let continuousDeadline = request.timeout.map { continuousMonotonicSeconds() + $0 }
+        let readers = [
+            (CapturedStream.stdout, PipeReader(handle: stdoutPipe.fileHandleForReading, capture: request.outputCapture)),
+            (.stderr, PipeReader(handle: stderrPipe.fileHandleForReading, capture: request.outputCapture)),
+        ]
+        let inputHandle = stdinPipe?.fileHandleForWriting
+        let inputResult = Mutex<Result<Void, any Error>?>(nil)
         let group = DispatchGroup()
 
         for (_, reader) in readers {
             group.enter()
-            Thread.detachNewThread {
-                reader.readToEnd()
-                group.leave()
-            }
+            Thread.detachNewThread { reader.readToEnd(); group.leave() }
         }
-
-        if let inputWriter {
+        if let standardInput = request.standardInput, let inputHandle {
             group.enter()
             Thread.detachNewThread {
-                inputWriter.write()
+                let result = Result<Void, any Error> {
+                    try inputHandle.write(contentsOf: standardInput)
+                    try inputHandle.close()
+                }
+                if case .failure = result { try? inputHandle.close() }
+                inputResult.withLock { $0 = result }
                 group.leave()
             }
         }
 
-        var waitOutcome = waitForCompletion(
-            deadline: timeoutDeadline,
-            continuousDeadline: continuousTimeoutDeadline,
-            cancellable: request.cancellable,
-            wait: { process.wait(timeout: $0) },
-            waitIndefinitely: process.waitUntilExit
+        var outcome = waitForCompletion(
+            deadline: timeoutDeadline, continuousDeadline: continuousDeadline,
+            cancellable: request.cancellable, wait: process.wait, waitIndefinitely: process.waitUntilExit
         )
-        if case .exited = waitOutcome {
-            waitOutcome = waitForCompletion(
-                deadline: timeoutDeadline,
-                continuousDeadline: continuousTimeoutDeadline,
-                cancellable: request.cancellable,
-                wait: { group.wait(timeout: $0) },
-                waitIndefinitely: group.wait
+        if case .exited = outcome {
+            outcome = waitForCompletion(
+                deadline: timeoutDeadline, continuousDeadline: continuousDeadline,
+                cancellable: request.cancellable, wait: { group.wait(timeout: $0) }, waitIndefinitely: group.wait
             )
         }
-        switch waitOutcome {
-        case .timedOut, .cancelled, .executionDeadlineExceeded:
+        if case .exited = outcome {} else {
             terminate(process)
-            for (_, reader) in readers {
-                reader.cancel()
-            }
-            inputWriter?.cancel()
+            for (_, reader) in readers { reader.cancel() }
+            try? inputHandle?.close()
             group.wait()
-        case .exited:
-            break
         }
 
         let exit: SpawnedProcessExit
-        do {
-            exit = try process.result().get()
-        } catch {
-            throw ProcessExecutionError.waitFailed(request: request, underlying: error)
-        }
+        do { exit = try process.result().get() }
+        catch { throw ProcessExecutionError.waitFailed(request: request, underlying: error) }
 
         var output: [CapturedStream: Data] = [:]
         for (stream, reader) in readers {
-            do {
-                output[stream] = try reader.result().get()
-            } catch {
-                throw ProcessExecutionError.outputReadFailed(
-                    request: request,
-                    stream: stream,
-                    underlying: error
-                )
-            }
+            do { output[stream] = try reader.result().get() }
+            catch { throw ProcessExecutionError.outputReadFailed(request: request, stream: stream, underlying: error) }
         }
-
         let result = ProcessResult(
-            stdout: output[.stdout] ?? Data(),
-            stderr: output[.stderr] ?? Data(),
-            terminationReason: exit.reason,
-            terminationStatus: exit.status
+            stdout: output[.stdout] ?? Data(), stderr: output[.stderr] ?? Data(),
+            terminationReason: exit.reason, terminationStatus: exit.status
         )
-
-        switch waitOutcome {
-        case .executionDeadlineExceeded:
-            throw ProcessExecutionError.executionDeadlineExceeded(
-                request: request,
-                result: result
-            )
-        case .timedOut:
-            throw ProcessExecutionError.timedOut(request: request, result: result)
-        case let .cancelled(error):
-            throw ProcessExecutionError.cancelled(
-                request: request,
-                result: result,
-                underlying: error
-            )
-        case .exited:
-            break
+        switch outcome {
+        case .executionDeadlineExceeded: throw ProcessExecutionError.executionDeadlineExceeded(request: request, result: result)
+        case .timedOut: throw ProcessExecutionError.timedOut(request: request, result: result)
+        case let .cancelled(error): throw ProcessExecutionError.cancelled(request: request, result: result, underlying: error)
+        case .exited: break
         }
-
-        if let inputWriter, case let .failure(error) = inputWriter.result(),
-           result.terminationReason == .exit, result.terminationStatus == 0,
-           !isBrokenPipe(error) {
-            throw ProcessExecutionError.inputWriteFailed(
-                request: request,
-                underlying: error
-            )
+        if case let .failure(error)? = inputResult.withLock({ $0 }),
+           result.terminationReason == .exit, result.terminationStatus == 0, !isBrokenPipe(error) {
+            throw ProcessExecutionError.inputWriteFailed(request: request, underlying: error)
         }
-
         return result
     }
 
-    private func spawn(
-        _ request: ProcessRequest,
-        stdin: Pipe?,
-        stdout: Pipe,
-        stderr: Pipe
-    ) throws -> SpawnedProcess {
-        var fileActions: posix_spawn_file_actions_t?
-        try requirePOSIXSuccess(posix_spawn_file_actions_init(&fileActions))
-        defer { posix_spawn_file_actions_destroy(&fileActions) }
+    private func spawn(_ request: ProcessRequest, stdin: Pipe?, stdout: Pipe, stderr: Pipe) throws -> SpawnedProcess {
+        var actions: posix_spawn_file_actions_t?
+        try requirePOSIX(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
 
         if let stdin {
-            try requirePOSIXSuccess(posix_spawn_file_actions_adddup2(
-                &fileActions,
-                stdin.fileHandleForReading.fileDescriptor,
-                STDIN_FILENO
-            ))
+            try requirePOSIX(posix_spawn_file_actions_adddup2(&actions, stdin.fileHandleForReading.fileDescriptor, STDIN_FILENO))
         } else {
-            let status = "/dev/null".withCString { path in
-                posix_spawn_file_actions_addopen(
-                    &fileActions,
-                    STDIN_FILENO,
-                    path,
-                    O_RDONLY,
-                    0
-                )
-            }
-            try requirePOSIXSuccess(status)
+            try requirePOSIX("/dev/null".withCString { posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, $0, O_RDONLY, 0) })
         }
-        try requirePOSIXSuccess(posix_spawn_file_actions_adddup2(
-            &fileActions,
-            stdout.fileHandleForWriting.fileDescriptor,
-            STDOUT_FILENO
-        ))
-        try requirePOSIXSuccess(posix_spawn_file_actions_adddup2(
-            &fileActions,
-            stderr.fileHandleForWriting.fileDescriptor,
-            STDERR_FILENO
-        ))
-
-        if let descriptor = request.ownershipDescriptor {
+        try requirePOSIX(posix_spawn_file_actions_adddup2(&actions, stdout.fileHandleForWriting.fileDescriptor, STDOUT_FILENO))
+        try requirePOSIX(posix_spawn_file_actions_adddup2(&actions, stderr.fileHandleForWriting.fileDescriptor, STDERR_FILENO))
+        if let fd = request.ownershipDescriptor {
             // Keep recovery excluded while an orphaned create can still publish its guest.
-            try requirePOSIXSuccess(posix_spawn_file_actions_addinherit_np(&fileActions, descriptor))
+            try requirePOSIX(posix_spawn_file_actions_addinherit_np(&actions, fd))
         }
 
-        var attributes: posix_spawnattr_t?
-        try requirePOSIXSuccess(posix_spawnattr_init(&attributes))
-        defer { posix_spawnattr_destroy(&attributes) }
+        var attrs: posix_spawnattr_t?
+        try requirePOSIX(posix_spawnattr_init(&attrs))
+        defer { posix_spawnattr_destroy(&attrs) }
+        var defaultSignals = sigset_t(), signalMask = sigset_t()
+        sigemptyset(&defaultSignals); sigemptyset(&signalMask)
+        for sig in [SIGINT, SIGTERM, SIGHUP] { sigaddset(&defaultSignals, sig) }
+        try requirePOSIX(posix_spawnattr_setsigdefault(&attrs, &defaultSignals))
+        try requirePOSIX(posix_spawnattr_setsigmask(&attrs, &signalMask))
+        // Place the child in its own process group before exec so terminate() can signal the whole tree.
+        try requirePOSIX(posix_spawnattr_setpgroup(&attrs, 0))
+        try requirePOSIX(posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)))
 
-        // Signal handling in the parent must not leak into commands, and the process group must
-        // exist before the executable starts so cancellation cannot race with setpgid.
-        var defaultSignals = sigset_t()
-        sigemptyset(&defaultSignals)
-        sigaddset(&defaultSignals, SIGINT)
-        sigaddset(&defaultSignals, SIGTERM)
-        sigaddset(&defaultSignals, SIGHUP)
-        try requirePOSIXSuccess(posix_spawnattr_setsigdefault(&attributes, &defaultSignals))
-        var signalMask = sigset_t()
-        sigemptyset(&signalMask)
-        try requirePOSIXSuccess(posix_spawnattr_setsigmask(&attributes, &signalMask))
-        try requirePOSIXSuccess(posix_spawnattr_setpgroup(&attributes, 0))
-        let flags = Int16(
-            POSIX_SPAWN_CLOEXEC_DEFAULT
-                | POSIX_SPAWN_SETPGROUP
-                | POSIX_SPAWN_SETSIGDEF
-                | POSIX_SPAWN_SETSIGMASK
-        )
-        try requirePOSIXSuccess(posix_spawnattr_setflags(&attributes, flags))
+        var argv: [UnsafeMutablePointer<CChar>?] = []
+        defer { for case let arg? in argv { free(arg) } }
+        for arg in [request.executableURL.path] + request.arguments {
+            guard let copy = arg.withCString({ strdup($0) }) else { throw POSIXError(.ENOMEM) }
+            argv.append(copy)
+        }
+        argv.append(nil)
 
-        var arguments: [UnsafeMutablePointer<CChar>?] = []
-        defer {
-            for case let argument? in arguments {
-                free(argument)
-            }
+        var pid: pid_t = 0
+        let status = request.executableURL.path.withCString { path in
+            argv.withUnsafeMutableBufferPointer { posix_spawn(&pid, path, &actions, &attrs, $0.baseAddress, environ) }
         }
-        for argument in [request.executableURL.path] + request.arguments {
-            guard let copy = argument.withCString({ strdup($0) }) else {
-                throw POSIXError(.ENOMEM)
-            }
-            arguments.append(copy)
-        }
-        arguments.append(nil)
-
-        var processIdentifier: pid_t = 0
-        let status = request.executableURL.path.withCString { executablePath in
-            arguments.withUnsafeMutableBufferPointer { arguments in
-                posix_spawn(
-                    &processIdentifier,
-                    executablePath,
-                    &fileActions,
-                    &attributes,
-                    arguments.baseAddress,
-                    environ
-                )
-            }
-        }
-        try requirePOSIXSuccess(status)
-        return SpawnedProcess(processIdentifier: processIdentifier)
+        try requirePOSIX(status)
+        return SpawnedProcess(pid: pid)
     }
 
     private func waitForCompletion(
-        deadline: DispatchTime?,
-        continuousDeadline: TimeInterval?,
-        cancellable: Bool,
-        wait: (DispatchTime) -> DispatchTimeoutResult,
-        waitIndefinitely: () -> Void
+        deadline: DispatchTime?, continuousDeadline: TimeInterval?, cancellable: Bool,
+        wait: (DispatchTime) -> DispatchTimeoutResult, waitIndefinitely: () -> Void
     ) -> ProcessWaitOutcome {
-        let pollsForCancellation = cancellable && checkCancellation != nil
-        guard pollsForCancellation || maximumExecutionDeadline != nil || continuousDeadline != nil else {
+        let polls = cancellable && checkCancellation != nil
+        guard polls || maximumExecutionDeadline != nil || continuousDeadline != nil else {
             waitIndefinitely()
             return .exited
         }
-
         while true {
-            if wait(.now()) == .success {
-                return .exited
+            if wait(.now()) == .success { return .exited }
+            if polls {
+                do { try checkCancellation?() } catch { return .cancelled(error) }
             }
-
-            if pollsForCancellation {
-                do {
-                    try checkCancellation?()
-                } catch {
-                    return .cancelled(error)
-                }
-            }
-
             let executionDeadline = maximumExecutionDeadline?()
-            let waitDeadline = nextPollDeadline(
-                timeoutDeadline: earlier(deadline, executionDeadline)
-            )
-            if wait(waitDeadline) == .success {
-                return .exited
-            }
+            var pollLimit = self.deadline(after: cancellationPollInterval)
+            if let deadline { pollLimit = min(pollLimit, deadline) }
+            if let executionDeadline { pollLimit = min(pollLimit, executionDeadline) }
+            if wait(pollLimit) == .success { return .exited }
 
-            let now = DispatchTime.now().uptimeNanoseconds
-            if let executionDeadline,
-               now >= executionDeadline.uptimeNanoseconds {
-                return .executionDeadlineExceeded
-            }
-            if let continuousDeadline, continuousMonotonicSeconds() >= continuousDeadline {
-                return .timedOut
-            }
-            if let deadline, now >= deadline.uptimeNanoseconds {
-                return .timedOut
-            }
+            let now = DispatchTime.now()
+            if let executionDeadline, now >= executionDeadline { return .executionDeadlineExceeded }
+            if let continuousDeadline, continuousMonotonicSeconds() >= continuousDeadline { return .timedOut }
+            if let deadline, now >= deadline { return .timedOut }
         }
-    }
-
-    private func earlier(
-        _ first: DispatchTime?,
-        _ second: DispatchTime?
-    ) -> DispatchTime? {
-        switch (first, second) {
-        case let (first?, second?):
-            first.uptimeNanoseconds <= second.uptimeNanoseconds ? first : second
-        case let (first?, nil):
-            first
-        case let (nil, second?):
-            second
-        case (nil, nil):
-            nil
-        }
-    }
-
-    private func executionDeadlineHasPassed() -> Bool {
-        guard let deadline = maximumExecutionDeadline?() else {
-            return false
-        }
-        return DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds
     }
 
     private func terminate(_ process: SpawnedProcess) {
         // Descendants inherit this group unless they deliberately move themselves elsewhere.
-        signalProcessGroup(process.processIdentifier, signal: SIGTERM)
-        let graceDeadline = deadline(after: terminationGracePeriod)
+        let pid = process.pid
+        _ = Darwin.kill(-pid, SIGTERM)
+        let grace = deadline(after: terminationGracePeriod)
         let pause = DispatchSemaphore(value: 0)
-
-        while processGroupExists(process.processIdentifier),
-              DispatchTime.now().uptimeNanoseconds < graceDeadline.uptimeNanoseconds {
-            let waitDeadline = nextPollDeadline(timeoutDeadline: graceDeadline)
-            if process.wait(timeout: waitDeadline) == .success,
-               processGroupExists(process.processIdentifier) {
-                _ = pause.wait(timeout: waitDeadline)
-            }
+        while processGroupExists(pid), DispatchTime.now() < grace {
+            let step = min(grace, deadline(after: cancellationPollInterval))
+            if process.wait(timeout: step) == .success, processGroupExists(pid) { _ = pause.wait(timeout: step) }
         }
-
-        if processGroupExists(process.processIdentifier) {
-            signalProcessGroup(process.processIdentifier, signal: SIGKILL)
-        }
+        if processGroupExists(pid) { _ = Darwin.kill(-pid, SIGKILL) }
         process.waitUntilExit()
     }
 
-    private func signalProcessGroup(_ processGroup: pid_t, signal: Int32) {
-        _ = Darwin.kill(-processGroup, signal)
-    }
-
-    private func processGroupExists(_ processGroup: pid_t) -> Bool {
-        if Darwin.kill(-processGroup, 0) == 0 {
-            return true
-        }
-        return errno == EPERM
-    }
-
-    private func nextPollDeadline(timeoutDeadline: DispatchTime?) -> DispatchTime {
-        let pollDeadline = deadline(after: cancellationPollInterval)
-        guard let timeoutDeadline,
-              timeoutDeadline.uptimeNanoseconds < pollDeadline.uptimeNanoseconds else {
-            return pollDeadline
-        }
-        return timeoutDeadline
+    private func processGroupExists(_ pgid: pid_t) -> Bool {
+        Darwin.kill(-pgid, 0) == 0 || errno == EPERM
     }
 
     private func deadline(after interval: TimeInterval) -> DispatchTime {
-        let nanoseconds = (interval * 1_000_000_000).rounded(.up)
-        guard nanoseconds.isFinite,
-              nanoseconds >= 0,
-              nanoseconds < Double(UInt64.max) else {
-            return .distantFuture
-        }
-
-        let now = DispatchTime.now().uptimeNanoseconds
-        let delta = UInt64(nanoseconds)
-        guard delta <= UInt64.max - now else {
-            return .distantFuture
-        }
-        return DispatchTime(uptimeNanoseconds: now + delta)
-    }
-
-    private func requirePOSIXSuccess(_ status: Int32) throws {
-        guard status == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: status) ?? .EIO)
-        }
-    }
-
-    private func closePipes(stdin: Pipe?, stdout: Pipe, stderr: Pipe) {
-        try? stdin?.fileHandleForReading.close()
-        try? stdin?.fileHandleForWriting.close()
-        try? stdout.fileHandleForReading.close()
-        try? stdout.fileHandleForWriting.close()
-        try? stderr.fileHandleForReading.close()
-        try? stderr.fileHandleForWriting.close()
+        let ns = (interval * 1_000_000_000).rounded(.up)
+        guard ns.isFinite, ns >= 0, ns < Double(UInt64.max) else { return .distantFuture }
+        let now = DispatchTime.now().uptimeNanoseconds, delta = UInt64(ns)
+        return delta <= UInt64.max - now ? DispatchTime(uptimeNanoseconds: now + delta) : .distantFuture
     }
 
     private func isBrokenPipe(_ error: any Error) -> Bool {
         var current: NSError? = error as NSError
-        while let error = current {
-            if error.domain == NSPOSIXErrorDomain, error.code == Int(EPIPE) {
-                return true
-            }
-            current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        while let err = current {
+            if err.domain == NSPOSIXErrorDomain, err.code == Int(EPIPE) { return true }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         return false
     }
 }
 
-private struct ProcessMonitorFailure: Error {
-    let cause: any Error
-}
-
-private enum ProcessWaitOutcome {
-    case exited
-    case timedOut
-    case executionDeadlineExceeded
-    case cancelled(any Error)
-}
-
-private struct SpawnedProcessExit: Sendable {
-    let reason: Process.TerminationReason
-    let status: Int32
-}
+private struct ProcessMonitorFailure: Error { let cause: any Error }
+private enum ProcessWaitOutcome { case exited, timedOut, executionDeadlineExceeded, cancelled(any Error) }
+private struct SpawnedProcessExit: Sendable { let reason: Process.TerminationReason; let status: Int32 }
 
 private final class SpawnedProcess: @unchecked Sendable {
-    let processIdentifier: pid_t
-
+    let pid: pid_t
     private let completion = DispatchGroup()
-    private let lock = NSLock()
-    private var storedResult: Result<SpawnedProcessExit, any Error>?
+    private let stored = Mutex<Result<SpawnedProcessExit, any Error>?>(nil)
 
-    init(processIdentifier: pid_t) {
-        self.processIdentifier = processIdentifier
+    init(pid: pid_t) {
+        self.pid = pid
         completion.enter()
         Thread.detachNewThread { [self] in
-            let result = Result { try Self.wait(for: processIdentifier) }
-            lock.withLock {
-                storedResult = result
-            }
+            let res = Result { try Self.waitForExit(pid) }
+            stored.withLock { $0 = res }
             completion.leave()
         }
     }
 
-    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        completion.wait(timeout: timeout)
-    }
+    func wait(timeout: DispatchTime) -> DispatchTimeoutResult { completion.wait(timeout: timeout) }
+    func waitUntilExit() { completion.wait() }
+    func result() -> Result<SpawnedProcessExit, any Error> { stored.withLock { $0! } }
 
-    func waitUntilExit() {
-        completion.wait()
-    }
-
-    func result() -> Result<SpawnedProcessExit, any Error> {
-        lock.withLock {
-            guard let storedResult else {
-                preconditionFailure("Process result read before the process exited")
-            }
-            return storedResult
-        }
-    }
-
-    private static func wait(for processIdentifier: pid_t) throws -> SpawnedProcessExit {
-        var waitStatus: Int32 = 0
+    private static func waitForExit(_ pid: pid_t) throws -> SpawnedProcessExit {
+        var status: Int32 = 0
         while true {
-            let result = waitpid(processIdentifier, &waitStatus, 0)
-            if result == processIdentifier {
-                break
-            }
-            if result == -1, errno == EINTR {
-                continue
-            }
-            let errorCode = POSIXErrorCode(rawValue: errno) ?? .EIO
-            throw POSIXError(errorCode)
+            let r = waitpid(pid, &status, 0)
+            if r == pid { break }
+            if r == -1, errno == EINTR { continue }
+            throw lastPOSIXError()
         }
-
-        // Darwin's WIFEXITED and related macros are not imported into Swift.
-        let status = waitStatus & 0o177
-        if status == 0 {
-            return SpawnedProcessExit(
-                reason: .exit,
-                status: (waitStatus >> 8) & 0xff
-            )
-        }
-        return SpawnedProcessExit(reason: .uncaughtSignal, status: status)
+        let sig = status & 0o177
+        return sig == 0 ? SpawnedProcessExit(reason: .exit, status: (status >> 8) & 0xff)
+                        : SpawnedProcessExit(reason: .uncaughtSignal, status: sig)
     }
 }
 
-// Access to the result and cancellation state is serialized. One task owns the file handle reads.
 private final class PipeReader: @unchecked Sendable {
-    private static let chunkSize = 64 * 1_024
+    private let handle: FileHandle
+    private let maximumBytes: Int?
+    private let state = Mutex<(cancelled: Bool, result: Result<Data, any Error>?)>((false, nil))
 
-    private let fileHandle: FileHandle
-    private let capture: ProcessOutputCapture
-    private let lock = NSLock()
-    private var storedResult: Result<Data, any Error>?
-    private var isCancelled = false
-
-    init(fileHandle: FileHandle, capture: ProcessOutputCapture) {
-        self.fileHandle = fileHandle
-        self.capture = capture
+    init(handle: FileHandle, capture: ProcessOutputCapture) {
+        self.handle = handle
+        self.maximumBytes = if case let .tail(maxBytes) = capture { maxBytes } else { nil }
     }
 
     func readToEnd() {
-        var output = CapturedOutput(capture: capture)
+        var storage = Data()
         let result: Result<Data, any Error>
         do {
-            while let chunk = try autoreleasepool(invoking: {
-                try fileHandle.read(upToCount: Self.chunkSize)
-            }), !chunk.isEmpty {
-                output.append(chunk)
+            while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: 64 * 1_024) }), !chunk.isEmpty {
+                storage.append(chunk)
+                if let max = maximumBytes, storage.count > max, storage.count - max >= max { storage = Data(storage.suffix(max)) }
             }
-            result = .success(output.data)
+            if let max = maximumBytes, storage.count > max { storage = Data(storage.suffix(max)) }
+            result = .success(storage)
         } catch {
-            result = lock.withLock {
-                isCancelled ? .success(output.data) : .failure(error)
-            }
+            if let max = maximumBytes, storage.count > max { storage = Data(storage.suffix(max)) }
+            result = state.withLock { $0.cancelled ? .success(storage) : .failure(error) }
         }
-        try? fileHandle.close()
-
-        lock.withLock {
-            storedResult = result
-        }
+        try? handle.close()
+        state.withLock { $0.result = result }
     }
 
-    func result() -> Result<Data, any Error> {
-        lock.withLock {
-            guard let storedResult else {
-                preconditionFailure("Pipe result read before the reader completed")
-            }
-            return storedResult
-        }
-    }
-
-    func cancel() {
-        lock.withLock {
-            isCancelled = true
-        }
-        try? fileHandle.close()
-    }
-}
-
-private struct CapturedOutput {
-    private let maximumBytes: Int?
-    private var storage = Data()
-
-    init(capture: ProcessOutputCapture) {
-        maximumBytes = switch capture {
-        case .all:
-            nil
-        case let .tail(maxBytes):
-            maxBytes
-        }
-    }
-
-    mutating func append(_ data: Data) {
-        storage.append(data)
-        guard let maximumBytes,
-              storage.count > maximumBytes,
-              storage.count - maximumBytes >= maximumBytes else {
-            return
-        }
-        storage = Data(storage.suffix(maximumBytes))
-    }
-
-    var data: Data {
-        guard let maximumBytes, storage.count > maximumBytes else {
-            return storage
-        }
-        return Data(storage.suffix(maximumBytes))
-    }
-}
-
-// Access to the result is serialized, and one task owns the file handle writes.
-private final class PipeWriter: @unchecked Sendable {
-    private let fileHandle: FileHandle
-    private let data: Data
-    private let lock = NSLock()
-    private var storedResult: Result<Void, any Error>?
-
-    init(fileHandle: FileHandle, data: Data) {
-        self.fileHandle = fileHandle
-        self.data = data
-    }
-
-    func write() {
-        let result = Result<Void, any Error> {
-            try fileHandle.write(contentsOf: data)
-            try fileHandle.close()
-        }
-        if case .failure = result {
-            try? fileHandle.close()
-        }
-
-        lock.withLock {
-            storedResult = result
-        }
-    }
-
-    func result() -> Result<Void, any Error> {
-        lock.withLock {
-            guard let storedResult else {
-                preconditionFailure("Pipe result read before the writer completed")
-            }
-            return storedResult
-        }
-    }
-
-    func cancel() {
-        try? fileHandle.close()
-    }
+    func result() -> Result<Data, any Error> { state.withLock { $0.result! } }
+    func cancel() { state.withLock { $0.cancelled = true }; try? handle.close() }
 }

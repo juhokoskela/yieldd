@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 
@@ -132,9 +133,7 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 		return err
 	}
 	dialCtx := outboundDialContext(counts)
-	dial := func(network, address string) (net.Conn, error) {
-		return dialCtx(ctx, network, address)
-	}
+	dial := func(network, address string) (net.Conn, error) { return dialCtx(ctx, network, address) }
 	resolver := newRelayDNS(ctx, dialCtx, counts)
 	network, err := newRelayNetwork(dial, resolver)
 	if err != nil {
@@ -185,4 +184,43 @@ func newRelayNetwork(dial func(string, string) (net.Conn, error), dnsHandler dns
 		GatewayMacAddress: gatewayMAC, DHCPStaticLeases: map[string]string{guestIP: guestMAC},
 		Dial: dial, DNSHandler: dnsHandler,
 	})
+}
+
+// Only this fixed host-to-guest route is exposed, on a private Unix socket.
+func forwardSSH(ctx context.Context, network *virtualnetwork.VirtualNetwork, listener net.Listener) {
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	slots := make(chan struct{}, 4)
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			client.Close()
+			continue
+		}
+		workers.Add(1)
+		go func() {
+			defer func() { client.Close(); <-slots; workers.Done() }()
+			stop := context.AfterFunc(ctx, func() { client.Close() })
+			defer stop()
+			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			guest, err := network.DialContextTCP(dialCtx, guestIP+":22")
+			cancel()
+			if err != nil {
+				return
+			}
+			defer guest.Close()
+			stopGuest := context.AfterFunc(ctx, func() { guest.Close() })
+			defer stopGuest()
+			done := make(chan struct{})
+			go func() { defer close(done); io.Copy(client, guest); client.Close() }()
+			io.Copy(guest, client)
+			guest.Close()
+			<-done
+		}()
+	}
 }

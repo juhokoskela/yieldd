@@ -12,39 +12,48 @@ import (
 	"time"
 )
 
-func TestServeRefusesSharedDirectory(t *testing.T) {
+func TestServeRefusesSharedDirectoryAndPreservesExistingEndpoints(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0755); err != nil {
-		t.Fatal(err)
+	noErr(t, os.Chmod(dir, 0755))
+	req(t, serve(t.Context(), filepath.Join(dir, "relay.sock"), io.Discard, new(denialCounters), "") != nil, "accepted shared dir")
+
+	d1 := socketTestDirectory(t)
+	p1 := filepath.Join(d1, "relay.sock")
+	ln1, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: p1, Net: "unixgram"})
+	noErr(t, err)
+	defer ln1.Close()
+	req(t, serve(t.Context(), p1, io.Discard, new(denialCounters), "") != nil, "replaced existing socket")
+	_, err = os.Lstat(p1)
+	noErr(t, err)
+
+	if runInRelayProcess(t) {
+		return
 	}
-	if err := serve(t.Context(), filepath.Join(dir, "relay.sock"), io.Discard, new(denialCounters), ""); err == nil {
-		t.Fatal("accepted shared socket directory")
-	}
+	d2 := socketTestDirectory(t)
+	p2 := filepath.Join(d2, "relay.sock")
+	ln2, err := net.ListenUnix("unix", &net.UnixAddr{Name: p2 + ".ssh", Net: "unix"})
+	noErr(t, err)
+	defer ln2.Close()
+	req(t, serve(t.Context(), p2, io.Discard, new(denialCounters), "") != nil, "replaced existing SSH endpoint")
+	_, err = os.Lstat(p2 + ".ssh")
+	noErr(t, err)
 }
 
-func TestServeCancellationBeforeGuestArrives(t *testing.T) {
-	testServeCancellation(t, false)
-}
-
-func TestServeCancellationWithGuestAndSSHClient(t *testing.T) {
-	testServeCancellation(t, true)
-}
+func TestServeCancellationBeforeGuestArrives(t *testing.T)    { testServeCancellation(t, false) }
+func TestServeCancellationWithGuestAndSSHClient(t *testing.T) { testServeCancellation(t, true) }
 
 func testServeCancellation(t *testing.T, connectGuest bool) {
 	t.Helper()
 	if runInRelayProcess(t) {
 		return
 	}
-	dir := socketTestDirectory(t)
+	path := filepath.Join(socketTestDirectory(t), "relay.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	path := filepath.Join(dir, "relay.sock")
 	reader, writer := net.Pipe()
 	defer reader.Close()
 	defer writer.Close()
-	if err := reader.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, reader.SetReadDeadline(time.Now().Add(3*time.Second)))
 	done := make(chan struct{})
 	go func() { defer close(done); _ = serve(ctx, path, writer, new(denialCounters), "") }()
 	t.Cleanup(func() {
@@ -60,34 +69,21 @@ func testServeCancellation(t *testing.T, connectGuest bool) {
 		Version int
 		SSH     string
 	}
-	if err := json.NewDecoder(reader).Decode(&ready); err != nil {
-		t.Fatal("relay did not report readiness", err)
-	}
-	if ready.Version != 2 || ready.SSH != path+".ssh" {
-		t.Fatalf("unexpected private SSH endpoint: %+v", ready)
-	}
+	noErr(t, json.NewDecoder(reader).Decode(&ready))
+	req(t, ready.Version == 2 && ready.SSH == path+".ssh", ready)
 	info, err := os.Lstat(ready.SSH)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
-		t.Fatalf("SSH endpoint is not a private Unix socket: %v, %v", info, err)
-	}
+	req(t, err == nil && info.Mode()&os.ModeSocket != 0 && info.Mode().Perm() == 0600, info, err)
 	var ssh net.Conn
 	if connectGuest {
 		guest, err := net.DialUnix("unixgram", &net.UnixAddr{Name: path + ".vm", Net: "unixgram"}, &net.UnixAddr{Name: path, Net: "unixgram"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, err)
 		defer guest.Close()
-		if _, err := guest.Write(sampleFrame()); err != nil {
-			t.Fatal(err)
-		}
+		_, err = guest.Write(sampleFrame())
+		noErr(t, err)
 		ssh, err = net.DialTimeout("unix", ready.SSH, time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, err)
 		defer ssh.Close()
-		if err := ssh.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, ssh.SetReadDeadline(time.Now().Add(3*time.Second)))
 	}
 	cancel()
 	select {
@@ -96,51 +92,12 @@ func testServeCancellation(t *testing.T, connectGuest bool) {
 		t.Fatal("relay did not stop")
 	}
 	if ssh != nil {
-		if _, err := ssh.Read(make([]byte, 1)); err == nil {
-			t.Fatal("SSH client remained connected")
-		} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-			t.Fatal("SSH client was not closed on cancellation")
-		}
+		_, err := ssh.Read(make([]byte, 1))
+		netErr, isNet := err.(net.Error)
+		req(t, err != nil && (!isNet || !netErr.Timeout()), "SSH client not closed:", err)
 	}
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("socket retained", err)
-	}
-	if _, err := os.Lstat(ready.SSH); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("SSH socket retained", err)
-	}
-}
-
-func TestServeDoesNotRemoveExistingSSHEndpoint(t *testing.T) {
-	if runInRelayProcess(t) {
-		return
-	}
-	dir := socketTestDirectory(t)
-	path := filepath.Join(dir, "relay.sock")
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path + ".ssh", Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	if err := serve(t.Context(), path, io.Discard, new(denialCounters), ""); err == nil {
-		t.Fatal("replaced existing SSH endpoint")
-	}
-	if _, err := os.Lstat(path + ".ssh"); err != nil {
-		t.Fatal("removed SSH endpoint owned by another helper", err)
-	}
-}
-
-func TestServeDoesNotRemoveExistingSocket(t *testing.T) {
-	dir := socketTestDirectory(t)
-	path := filepath.Join(dir, "relay.sock")
-	listener, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	if err := serve(t.Context(), path, io.Discard, new(denialCounters), ""); err == nil {
-		t.Fatal("replaced existing endpoint")
-	}
-	if _, err := os.Lstat(path); err != nil {
-		t.Fatal("removed endpoint owned by another helper", err)
+	for _, p := range []string{path, ready.SSH} {
+		_, err := os.Lstat(p)
+		req(t, errors.Is(err, os.ErrNotExist), "socket retained:", p, err)
 	}
 }

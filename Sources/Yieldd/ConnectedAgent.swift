@@ -1,8 +1,8 @@
 import ArgumentParser
 import Darwin
 import Foundation
-import Security
 import LocalAuthentication
+import Security
 
 struct ConnectedAgentConfiguration: Codable, Equatable, Sendable {
     let server: URL
@@ -13,10 +13,8 @@ struct ConnectedAgentConfiguration: Codable, Equatable, Sendable {
 
     func validate() throws {
         _ = try ConnectedHTTPClient.serverURL(server.absoluteString)
-        guard UUID(uuidString: deviceID)?.uuidString.lowercased() == deviceID,
-              !platforms.isEmpty, Set(platforms).count == platforms.count,
-              platforms.contains(.macOS) == (template != nil),
-              !platforms.contains(.linux) || container != nil else {
+        guard isLowercaseUUID(deviceID), !platforms.isEmpty, Set(platforms).count == platforms.count,
+              platforms.contains(.macOS) == (template != nil), !platforms.contains(.linux) || container != nil else {
             throw ConnectedAgentError.invalidConfiguration
         }
         for case let url? in [template, container] {
@@ -47,15 +45,14 @@ struct ConnectedAgentStore {
     var file: URL { directory.appendingPathComponent("connected-agent.json") }
 
     func load() throws -> ConnectedAgentConfiguration? {
-        guard let data = try readPrivateRunnerFile(file, maximumBytes: 16 * 1_024) else { return nil }
-        let configuration = try JSONDecoder().decode(ConnectedAgentConfiguration.self, from: data)
-        try configuration.validate()
-        return configuration
+        guard let config = try readPrivateJSON(ConnectedAgentConfiguration.self, from: file, maximumBytes: 16 * 1_024) else { return nil }
+        try config.validate()
+        return config
     }
 
     func save(_ configuration: ConnectedAgentConfiguration) throws {
         try configuration.validate()
-        try writePrivateRunnerFile(JSONEncoder().encode(configuration), to: file)
+        try writePrivateJSON(configuration, to: file)
     }
 
     func remove() throws {
@@ -71,48 +68,35 @@ struct ConnectedAgentCredentials: Sendable {
     let remove: @Sendable (String) throws -> Void
 
     static let keychain = ConnectedAgentCredentials(load: { account in
-        try readConnectedAgentToken(account)
+        var query = keychainQuery(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let ctx = LAContext(); ctx.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = ctx
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { throw ConnectedAgentError.keychain(status) }
+        guard let data = result as? Data, let token = String(data: data, encoding: .utf8) else { throw ConnectedRunnerError.invalidToken }
+        try ConnectedHTTPClient.validateToken(token)
+        return token
     }, save: { account, token in
         try ConnectedHTTPClient.validateToken(token)
-        let query = keychainQuery(account)
-        let attributes = [kSecValueData as String: Data(token.utf8)]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let query = keychainQuery(account), data = Data(token.utf8)
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData as String] = Data(token.utf8)
-            let added = SecItemAdd(item as CFDictionary, nil)
-            guard added == errSecSuccess else { throw ConnectedAgentError.keychain(added) }
-        } else if status != errSecSuccess {
-            throw ConnectedAgentError.keychain(status)
+            var item = query; item[kSecValueData as String] = data
+            status = SecItemAdd(item as CFDictionary, nil)
         }
+        guard status == errSecSuccess else { throw ConnectedAgentError.keychain(status) }
     }, remove: { account in
         let status = SecItemDelete(keychainQuery(account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw ConnectedAgentError.keychain(status) }
     })
 }
 
-private func readConnectedAgentToken(_ account: String) throws -> String {
-    var query = keychainQuery(account)
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    let context = LAContext()
-    context.interactionNotAllowed = true
-    query[kSecUseAuthenticationContext as String] = context
-    var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status == errSecSuccess else { throw ConnectedAgentError.keychain(status) }
-    guard let data = result as? Data, let token = String(data: data, encoding: .utf8) else {
-        throw ConnectedRunnerError.invalidToken
-    }
-    try ConnectedHTTPClient.validateToken(token)
-    return token
-}
-
 private func keychainQuery(_ account: String) -> [String: Any] {
-    [kSecClass as String: kSecClassGenericPassword,
-     kSecAttrService as String: "dev.yieldd.connected-agent",
-     kSecAttrAccount as String: account,
-     kSecAttrSynchronizable as String: false]
+    [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "dev.yieldd.connected-agent",
+     kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false]
 }
 
 func installConnectedAgent(configuration: ConnectedAgentConfiguration, token: String,
@@ -121,9 +105,7 @@ func installConnectedAgent(configuration: ConnectedAgentConfiguration, token: St
     try configuration.validate()
     try ConnectedHTTPClient.validateToken(token)
     if let previous = try store.load() {
-        guard previous == configuration, try credentials.load(previous.credentialAccount) == token else {
-            throw AgentError.configurationChanged
-        }
+        guard previous == configuration, try credentials.load(previous.credentialAccount) == token else { throw AgentError.configurationChanged }
         try service.refreshBundleRegistration()
     } else {
         try withRunnerOwnership(in: store.directory, connected: true) { leases in
@@ -145,23 +127,19 @@ private func validateEnrollment(_ configuration: ConnectedAgentConfiguration, le
     for journal in ConnectedRunnerStore.all(in: leases.directory) {
         if let lease = try journal.load() {
             try configuration.requireIdentity(server: ConnectedHTTPClient.serverURL(lease.server), deviceID: lease.deviceID)
-            if lease.offer.runnerPlatform == .linux, configuration.container == nil {
-                throw ConnectedAgentError.recoveryContainerRequired
-            }
+            if lease.offer.runnerPlatform == .linux, configuration.container == nil { throw ConnectedAgentError.recoveryContainerRequired }
         }
     }
 }
 
-func uninstallConnectedAgent(store: ConnectedAgentStore, credentials: ConnectedAgentCredentials,
-                             service: LocalAgentService,
+func uninstallConnectedAgent(store: ConnectedAgentStore, credentials: ConnectedAgentCredentials, service: LocalAgentService,
                              recover: (ConnectedAgentConfiguration, String) throws -> Void) async throws {
     try await disableAgent(service: service)
     guard let configuration = try store.load() else {
         if ConnectedRunnerStore.hasRecovery(in: store.directory) { throw ConnectedAgentError.invalidConfiguration }
         return
     }
-    let token = try ConnectedRunnerStore.hasRecovery(in: store.directory)
-        ? credentials.load(configuration.credentialAccount) : ""
+    let token = try ConnectedRunnerStore.hasRecovery(in: store.directory) ? credentials.load(configuration.credentialAccount) : ""
     try recover(configuration, token)
     try credentials.remove(configuration.credentialAccount)
     try store.remove()
@@ -172,32 +150,29 @@ func recoverConnectedAgent(configuration: ConnectedAgentConfiguration, token: St
     try withRunnerOwnership(in: directory, connected: true) { store in
         try recoverConnectedPlatforms(directory: directory, server: configuration.server, deviceID: configuration.deviceID,
             loadToken: { token }, confirmation: nil, stop: stop, resolveContainer: configuration.resolveContainer, output: output)
-        let recoveryExecutor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
-        try removeUnleasedRunnerFiles(in: directory, ownershipDescriptor: store.ownershipDescriptor,
-                                     executor: recoveryExecutor, checkCancellation: stop.check)
+        let executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+        try removeUnleasedRunnerFiles(in: directory, ownershipDescriptor: store.ownershipDescriptor, executor: executor, checkCancellation: stop.check)
     }
 }
 
 struct AgentInstallCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "install", abstract: "Configure and enable the connected agent at login.")
-
     @Option(name: .long, help: "Coordinator HTTPS origin.") var server: String
     @Option(name: .long, help: "Lowercase device UUID configured on the coordinator.") var deviceID: String
     @Option(name: .long, help: "Platform to offer: linux or macos. Repeat for both. Defaults to linux.") var platform: [ConnectedPlatform] = []
     @Option(name: .long, help: "Absolute macOS template bundle path.") var macosTemplate: String?
-
     @Flag(name: .long, help: .hidden) var preflightOnly = false
 
     mutating func run() throws {
         let directory = try yielddApplicationSupportDirectory()
         let platforms = (platform.isEmpty ? [.linux] : platform).map(\.runnerPlatform)
-        let locator = ExecutableLocator()
         let container: URL?
-        do { container = try locator.locate("container") }
+        do { container = try ExecutableLocator().locate("container") }
         catch ExecutableLocatorError.notFound where !platforms.contains(.linux) { container = nil }
         if let macosTemplate, !macosTemplate.hasPrefix("/") { throw ConnectedAgentError.invalidConfiguration }
-        let configuration = ConnectedAgentConfiguration(server: try ConnectedHTTPClient.serverURL(server), deviceID: deviceID,
-            platforms: platforms, template: macosTemplate.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, container: container)
+        let configuration = ConnectedAgentConfiguration(
+            server: try ConnectedHTTPClient.serverURL(server), deviceID: deviceID, platforms: platforms,
+            template: macosTemplate.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, container: container)
         try configuration.validate()
         let memory = RunnerMemoryAdmission()
         for platform in platforms { try memory.validateCapacity(reserving: platform.memoryReservationBytes) }
@@ -224,8 +199,7 @@ struct AgentInstallCommand: ParsableCommand {
             print(platforms.contains(.linux) ? "linux" : "macos")
             return
         }
-        try installConnectedAgent(configuration: configuration, token: token,
-            store: store, credentials: .keychain, service: service)
+        try installConnectedAgent(configuration: configuration, token: token, store: store, credentials: .keychain, service: service)
         print(registrationStatusDescription(service.status()))
     }
 }
@@ -247,8 +221,7 @@ enum ConnectedAgentError: Error, LocalizedError {
 }
 
 func prepareConnectedAgentKeychain() throws {
-    // The file-based login keychain has ACL prompts outside LocalAuthentication.
-    // This process runs as a LaunchAgent and must fail instead of showing them.
+    // LaunchAgent must fail instead of showing legacy file-based keychain ACL prompts.
     let status = SecKeychainSetUserInteractionAllowed(false)
     guard status == errSecSuccess else { throw ConnectedAgentError.keychain(status) }
 }

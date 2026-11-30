@@ -21,11 +21,16 @@ type deviceSlot struct {
 	changed        chan struct{}
 }
 
-func (s *deviceSlot) idle(now time.Time) bool {
-	return s.owner == "" && now.Before(s.availableUntil)
+func (s *deviceSlot) idle(now time.Time) bool { return s.owner == "" && now.Before(s.availableUntil) }
+
+func (s *deviceSlot) notify() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
 }
 
-// Capacity is advertised by idle Mac workers, not inferred from repository demand.
+// Tracks idle Mac worker slots; waiting queues get first choice of a returning slot in FIFO order.
 type deviceQueue struct {
 	mu        sync.Mutex
 	slots     [maximumAssignments]deviceSlot
@@ -57,8 +62,6 @@ func (q *deviceQueue) canClaim(owner string) bool {
 	return q.claimableSlot(owner) >= 0
 }
 
-// Each waiting queue has first choice of one returning slot. A slow first
-// queue keeps its place without withholding additional idle slots.
 func (q *deviceQueue) claimableSlot(owner string) int {
 	ahead := 0
 	for _, waiter := range q.waiting {
@@ -88,7 +91,7 @@ func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 	if i < 0 {
 		return 0, false
 	}
-	q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
+	q.waiting = slices.DeleteFunc(q.waiting, func(v string) bool { return v == owner })
 	slot := &q.slots[i]
 	slot.owner, slot.runner, slot.availableUntil = owner, runner, time.Time{}
 	q.wakeNext()
@@ -98,7 +101,7 @@ func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 func (q *deviceQueue) forget(owner string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
+	q.waiting = slices.DeleteFunc(q.waiting, func(v string) bool { return v == owner })
 	q.wakeNext()
 }
 
@@ -123,12 +126,18 @@ func (q *deviceQueue) redrive(owner string) {
 	}
 }
 
+func (q *deviceQueue) advertiseIdle(slot *deviceSlot) {
+	slot.availableUntil = time.Now().Add(availabilityLifetime)
+	q.wakeNext()
+	q.redrive(slot.releasedOwner)
+	slot.releasedOwner = ""
+}
+
 func (q *deviceQueue) wakeNext() {
 	if len(q.waiting) == 0 {
 		return
 	}
-	idle := 0
-	now := time.Now()
+	idle, now := 0, time.Now()
 	for i := range q.slots {
 		if q.slots[i].idle(now) {
 			idle++
@@ -165,8 +174,7 @@ func (q *deviceQueue) restore(s *state) error {
 func (q *deviceQueue) clearAvailability(index int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	slot := &q.slots[index]
-	if slot.owner == "" {
+	if slot := &q.slots[index]; slot.owner == "" {
 		slot.availableUntil = time.Time{}
 	}
 }
@@ -175,17 +183,11 @@ func (q *deviceQueue) expireAllAvailability() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i := range q.slots {
-		slot := &q.slots[i]
-		if slot.owner == "" {
+		if slot := &q.slots[i]; slot.owner == "" {
 			slot.availableUntil = time.Time{}
 			if slot.polling {
-				// Wake any live long-poll with 204 so a healthy sibling slot immediately
-				// re-polls and re-advertises itself, while a dead/sleeping Mac stays quiet.
 				slot.recheck = true
-				select {
-				case slot.changed <- struct{}{}:
-				default:
-				}
+				slot.notify()
 			}
 		}
 	}
@@ -224,29 +226,21 @@ func (q *deviceQueue) publish(s *state) {
 		if slot.owner != s.Owner {
 			continue
 		}
-		previousOffer, previousLease := slot.offer, slot.lease
+		prevOffer, prevLease := slot.offer, slot.lease
 		slot.offer = nil
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
 			slot.releasedOwner = slot.owner
 			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
 			if slot.polling {
-				// A live long-poll is already waiting on this slot after async cleanup;
-				// make it immediately claimable and wake the queue.
-				slot.availableUntil = time.Now().Add(availabilityLifetime)
-				q.wakeNext()
-				q.redrive(slot.releasedOwner)
-				slot.releasedOwner = ""
+				q.advertiseIdle(slot)
 			}
 		} else if !l.CleanupIntent && l.Local.Phase == localOffered {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
-		if (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
-			select {
-			case slot.changed <- struct{}{}:
-			default:
-			}
+		if (prevOffer == nil) != (slot.offer == nil) || (prevOffer != nil && slot.offer != nil && (*prevOffer != *slot.offer || prevLease != slot.lease)) {
+			slot.notify()
 		}
 	}
 }
@@ -259,11 +253,7 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 		return nil
 	}
 	if slot.owner == "" {
-		slot.availableUntil = time.Now().Add(availabilityLifetime)
-		q.wakeNext()
-		// Refresh completed demand only once the Mac advertises new capacity.
-		q.redrive(slot.releasedOwner)
-		slot.releasedOwner = ""
+		q.advertiseIdle(slot)
 	}
 	if slot.offer == nil || slot.lease.expired() {
 		return nil
@@ -286,8 +276,7 @@ func newDeviceRouter(device string, loops []*coordinatorLoop) (*deviceRouter, er
 		if _, exists := d.loops[owner]; exists {
 			return nil, errors.New("duplicate coordinator queue identity")
 		}
-		d.loops[owner] = loop
-		wake[owner] = loop.capacityChanged
+		d.loops[owner], wake[owner] = loop, loop.capacityChanged
 	}
 	d.queue = newDeviceQueue(wake)
 	for _, loop := range loops {

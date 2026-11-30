@@ -7,111 +7,110 @@ import Testing
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try RunnerNetworkDirectories.createPrivateDirectory(root)
     let volume = ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil)
-    defer {
-        // Never remove a fixture until its mount is gone.
-        if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) }
-    }
+    defer { if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) } }
     let store = try volume.open()
-    let reduced = ArchiveCacheVolume(directory: root, mount: volume.mount, maximumMiB: 32, ownershipDescriptor: nil)
-    do {
-        _ = try reduced.open()
-        Issue.record("The archive disk exceeded the reduced quota")
-    } catch {
-        #expect(error.localizedDescription.contains("32 MiB allowance"))
-    }
+    let reducedErr = try #require(#expect(throws: (any Error).self) {
+        _ = try ArchiveCacheVolume(directory: root, mount: volume.mount, maximumMiB: 32, ownershipDescriptor: nil).open()
+    })
+    #expect(reducedErr.localizedDescription.contains("32 MiB allowance"))
     let published = store.directory.appendingPathComponent("published")
     try Data("keep".utf8).write(to: published)
-    var stats = statfs()
-    #expect(statfs(store.directory.path, &stats) == 0)
-    let capacity = UInt64(stats.f_bsize) * stats.f_blocks
-    let available = UInt64(stats.f_bsize) * stats.f_bavail
-    #expect(store.evictionBytes > 0)
-    #expect(2 * store.evictionBytes + min(capacity / 8, 64 << 20) < available)
+    var stats = statfs(); #expect(statfs(store.directory.path, &stats) == 0)
+    let cap = UInt64(stats.f_bsize) * stats.f_blocks, avail = UInt64(stats.f_bsize) * stats.f_bavail
+    #expect(store.evictionBytes > 0 && 2 * store.evictionBytes + min(cap / 8, 64 << 20) < avail)
 
     let paths = ["upload.pending", "merge.pending"].map { store.directory.appendingPathComponent($0) }
-    let bytes = try await withThrowingTaskGroup(of: Int.self, returning: Int.self) { group in
-        for path in paths { group.addTask { try fillArchiveVolume(path, bytes: 96 << 20) } }
-        var total = 0
-        for try await written in group { total += written }
-        return total
+    let bytes = try await withThrowingTaskGroup(of: Int.self) { group in
+        for p in paths { group.addTask { try fillArchiveVolume(p, bytes: 96 << 20) } }
+        var total = 0; for try await n in group { total += n }; return total
     }
-    #expect(bytes > 96 << 20)
-    #expect(bytes <= 128 << 20)
-    // A new owner adopts an interrupted mount with its unfinished bytes still charged.
+    #expect(bytes > 96 << 20 && bytes <= 128 << 20)
     let recovered = try ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil).open()
-    #expect(recovered.directory == store.directory)
-    #expect(recovered.evictionBytes == store.evictionBytes)
-    #expect(try String(contentsOf: published, encoding: .utf8) == "keep")
+    try #expect(recovered.directory == store.directory && recovered.evictionBytes == store.evictionBytes && String(contentsOf: published, encoding: .utf8) == "keep")
     try volume.detach()
     #expect(!FileManager.default.fileExists(atPath: store.directory.path))
     let reopened = try volume.open()
-    #expect(reopened.evictionBytes == store.evictionBytes)
-    #expect(try paths.allSatisfy { try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize != nil })
-    for path in paths { try FileManager.default.removeItem(at: path) }
+    try #expect(reopened.evictionBytes == store.evictionBytes && paths.allSatisfy { try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize != nil })
+    for p in paths { try FileManager.default.removeItem(at: p) }
     #expect(try fillArchiveVolume(reopened.directory.appendingPathComponent("next"), bytes: 1 << 20) == 1 << 20)
 }
 
-@Test func archiveVolumePreservesUnexpectedMountContentsOnFailedAttach() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let mount = ArchiveCacheVolume.mountPoint(in: root)
-    try RunnerNetworkDirectories.createPrivateDirectory(root)
-    let volume = ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil)
-    defer {
-        if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) }
-    }
+@Test func archiveVolumeMountPreservationShutdownDeadlineAndRecovery() throws {
+    let r1 = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), mount = ArchiveCacheVolume.mountPoint(in: r1)
+    try RunnerNetworkDirectories.createPrivateDirectory(r1)
+    let v1 = ArchiveCacheVolume(directory: r1, mount: mount, maximumMiB: 128, ownershipDescriptor: nil)
+    defer { if (try? v1.detach()) != nil { try? FileManager.default.removeItem(at: r1) } }
     try RunnerNetworkDirectories.createPrivateDirectory(mount)
-    let marker = mount.appendingPathComponent("existing")
-    try Data("keep".utf8).write(to: marker)
-    #expect(throws: (any Error).self) { try volume.open() }
-    try volume.detach()
-    #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
-    #expect(!FileManager.default.fileExists(atPath: mount.appendingPathComponent("store").path))
+    let marker = mount.appendingPathComponent("existing"); try Data("keep".utf8).write(to: marker)
+    #expect(throws: (any Error).self) { try v1.open() }
+    try v1.detach()
+    try #expect(String(contentsOf: marker, encoding: .utf8) == "keep" && !FileManager.default.fileExists(atPath: mount.appendingPathComponent("store").path))
     try FileManager.default.removeItem(at: marker)
-    _ = try volume.open()
-}
+    _ = try v1.open()
 
-@Test func archiveVolumeCleanupHonorsTheRemainingShutdownDeadline() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try RunnerNetworkDirectories.createPrivateDirectory(root)
-    let volume = ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root),
-                                    maximumMiB: 128, ownershipDescriptor: nil)
-    defer {
-        if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) }
-    }
-    let store = try volume.open()
-    let stop = RunnerPoolStop()
-    stop.request()
-    var stopping = volume
-    stopping.executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: { .now() })
-    do {
-        try stopping.detach()
-        Issue.record("An expired shutdown deadline allowed a disk command to start")
-    } catch let ProcessExecutionError.executionDeadlineExceeded(request, nil) {
-        #expect(request.arguments == ["info", "-plist"])
-        #expect(!request.cancellable)
-    }
-    #expect(FileManager.default.fileExists(atPath: store.directory.path))
-    // A new owner can still adopt the mount. While time remains, a stop
-    // request permits cleanup even though it cancels creation and attachment.
-    _ = try volume.open()
+    let r2 = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try RunnerNetworkDirectories.createPrivateDirectory(r2)
+    let v2 = ArchiveCacheVolume(directory: r2, mount: ArchiveCacheVolume.mountPoint(in: r2), maximumMiB: 128, ownershipDescriptor: nil)
+    defer { if (try? v2.detach()) != nil { try? FileManager.default.removeItem(at: r2) } }
+    let store2 = try v2.open(), stop = RunnerPoolStop(); stop.request()
+    var stopping = v2; stopping.executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: { .now() })
+    let deadlineErr = try #require(#expect(throws: ProcessExecutionError.self) { try stopping.detach() })
+    guard case let .executionDeadlineExceeded(req, nil) = deadlineErr else { Issue.record("Unexpected: \(deadlineErr)"); return }
+    #expect(req.arguments == ["info", "-plist"] && !req.cancellable && FileManager.default.fileExists(atPath: store2.directory.path))
+    _ = try v2.open()
     stopping.executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: { .now() + 5 })
     try stopping.detach()
-    #expect(!FileManager.default.fileExists(atPath: store.directory.path))
+    #expect(!FileManager.default.fileExists(atPath: store2.directory.path))
+
+    let state = try TempDirectory(prefix: "arch-rec")
+    try writePrivateRunnerFile(Data("invalid".utf8), to: state.child("storage.json"))
+    let recErr = try #require(#expect(throws: RunnerSessionError.self) {
+        try removeUnleasedRunnerFiles(in: state.url, makeCloneStore: testCloneStore(in: state.url))
+    })
+    guard case let .cleanupFailed(failures) = recErr else { Issue.record("Unexpected: \(recErr)"); return }
+    #expect(failures.map(\.step) == [.archiveCache])
 }
 
-@Test func standaloneRecoveryIdentifiesArchiveStorageFailure() throws {
-    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try RunnerNetworkDirectories.createPrivateDirectory(state)
-    defer { try? FileManager.default.removeItem(at: state) }
-    try writePrivateRunnerFile(Data("invalid".utf8), to: state.appendingPathComponent("storage.json"))
-    do {
-        try removeUnleasedRunnerFiles(in: state, makeCloneStore: { kind in
-            MacOSRunnerCloneStore(rootURL: state.appendingPathComponent(kind.rawValue))
-        })
-        Issue.record("Recovery succeeded with unreadable archive storage configuration")
-    } catch let RunnerSessionError.cleanupFailed(failures) {
-        #expect(failures.map(\.step) == [.archiveCache])
+@Test func archiveServiceRecoversWithoutAWorkerPoll() throws {
+    let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString), storage = root.appendingPathComponent("storage")
+    try RunnerNetworkDirectories.createPrivateDirectory(root); try RunnerNetworkDirectories.createPrivateDirectory(storage)
+    let volume = ArchiveCacheVolume(directory: storage, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil)
+    let exe = root.appendingPathComponent("helper")
+    try writeExecutable(at: exe, contents: "#!/bin/sh\nif [ -f \"$YIELDD_CACHE_SOCKET.fail-once\" ]; then /bin/rm \"$YIELDD_CACHE_SOCKET.fail-once\"; exit 1; fi\necho \"$$\" >> \"$YIELDD_CACHE_SOCKET.starts\"\nexec /usr/bin/nc -lU \"$YIELDD_CACHE_SOCKET\"\n")
+    let service = try ArchiveCacheService(stateDirectory: root, policy: Data("{}".utf8), stop: RunnerPoolStop(), executable: exe, volumeForLaunch: { volume })
+    defer {
+        service.stop()
+        if (try? volume.detach()) != nil { try? fm.removeItem(at: root) }
+        try? fm.removeItem(at: service.socketURL.deletingLastPathComponent())
     }
+    try service.ensureRunning()
+    let starts = service.socketURL.appendingPathExtension("starts")
+    let launches: () throws -> [pid_t] = { try String(contentsOf: starts, encoding: .utf8).split(separator: "\n").compactMap { pid_t($0) } }
+    let first = try #require(launches().first)
+    try Data().write(to: service.socketURL.appendingPathExtension("fail-once"))
+    try #require(kill(first, SIGKILL) == 0)
+    let deadline = DispatchTime.now() + 30
+    while try launches().count < 2, DispatchTime.now() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+    let restarted = try launches(); try #require(restarted.count == 2); #expect(restarted[0] != restarted[1])
+    service.stop()
+    #expect(throws: CancellationError.self) { try service.ensureRunning() }
+    #expect(!fm.fileExists(atPath: service.socketURL.path) && kill(restarted[1], 0) < 0 && errno == ESRCH && !fm.fileExists(atPath: volume.mount.appendingPathComponent("store").path))
+}
+
+@Test func archiveVolumeIgnoresUnrelatedDiskImagesWithUnexpectedPlistShapes() throws {
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict><key>images</key><array>
+        <dict><key>image-path</key><integer>42</integer><key>system-entities</key><string>unexpected</string></dict>
+        <dict><key>image-path</key><string>/tmp/archive.sparseimage</string><key>system-entities</key><array>
+            <dict><key>mount-point</key><string>/tmp/archive-mount</string></dict>
+        </array></dict>
+    </array></dict></plist>
+    """
+    let data = Data(plist.utf8)
+    #expect(try ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/archive.sparseimage", mountPath: "/tmp/archive-mount"))
+    #expect(try !ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/other.sparseimage", mountPath: "/tmp/archive-mount"))
 }
 
 private func fillArchiveVolume(_ file: URL, bytes: Int) throws -> Int {
@@ -122,13 +121,10 @@ private func fillArchiveVolume(_ file: URL, bytes: Int) throws -> Int {
     return try chunk.withUnsafeBytes { data in
         var written = 0
         while written < bytes {
-            let count = Darwin.write(fd, data.baseAddress, min(bytes - written, data.count))
-            if count < 0 {
-                if errno == ENOSPC { return written }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            guard count > 0 else { throw POSIXError(.EIO) }
-            written += count
+            let n = Darwin.write(fd, data.baseAddress, min(bytes - written, data.count))
+            if n < 0 { if errno == ENOSPC { return written }; throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard n > 0 else { throw POSIXError(.EIO) }
+            written += n
         }
         return written
     }

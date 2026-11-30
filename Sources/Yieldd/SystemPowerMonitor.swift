@@ -3,19 +3,20 @@ import IOKit
 import IOKit.pwr_mgt
 import os
 
-/// Observes macOS system sleep/wake transitions via `IORegisterForSystemPower`.
-/// All IOKit callback handling and teardown are serialized on `queue` so `rootPort`
-/// cannot be closed before `IOAllowPowerChange` and the callback context cannot
-/// outlive its owner.
-final class SystemPowerMonitor: @unchecked Sendable {
-    private let queueKey = DispatchSpecificKey<UInt8>()
-    private let queue: DispatchQueue
-    private let onWillSleep: @Sendable () -> Void
-    private let onDidWake: @Sendable () -> Void
-    private let lock = NSLock()
-    private var box: CallbackBox?
-    private var stopped = false
+func readIOKitNumber(service name: String, property key: String) -> NSNumber? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name))
+    guard service != 0 else { return nil }
+    defer { IOObjectRelease(service) }
+    return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber
+}
 
+final class SystemPowerMonitor: @unchecked Sendable {
+    private let queueKey = DispatchSpecificKey<UInt8>(), queue: DispatchQueue
+    private let onWillSleep: @Sendable () -> Void, onDidWake: @Sendable () -> Void
+    private let lock = NSLock()
+    private var box: CallbackBox?, stopped = false
+
+    // All IOKit callbacks and teardown run serialized on `queue`, so `rootPort` is never closed before `IOAllowPowerChange`.
     private final class CallbackBox: @unchecked Sendable {
         var rootPort: io_connect_t = 0
         var notifyPort: IONotificationPortRef?
@@ -31,13 +32,13 @@ final class SystemPowerMonitor: @unchecked Sendable {
 
         func handle(messageType: natural_t, argument: UnsafeMutableRawPointer?) {
             guard active, rootPort != 0 else { return }
-            let notificationID = Int(bitPattern: argument)
+            let id = Int(bitPattern: argument)
             switch messageType {
             case kIOMessageCanSystemSleep:
-                IOAllowPowerChange(rootPort, notificationID)
+                IOAllowPowerChange(rootPort, id)
             case kIOMessageSystemWillSleep:
                 onWillSleep()
-                IOAllowPowerChange(rootPort, notificationID)
+                IOAllowPowerChange(rootPort, id)
             case kIOMessageSystemHasPoweredOn:
                 onDidWake()
             default:
@@ -67,9 +68,7 @@ final class SystemPowerMonitor: @unchecked Sendable {
     init(onWillSleep: @escaping @Sendable () -> Void, onDidWake: @escaping @Sendable () -> Void) {
         let q = DispatchQueue(label: "dev.yieldd.agent.system-power")
         q.setSpecific(key: queueKey, value: 1)
-        self.queue = q
-        self.onWillSleep = onWillSleep
-        self.onDidWake = onDidWake
+        self.queue = q; self.onWillSleep = onWillSleep; self.onDidWake = onDidWake
     }
 
     func start() -> Bool {
@@ -77,20 +76,13 @@ final class SystemPowerMonitor: @unchecked Sendable {
             guard !stopped, box == nil else { return box != nil }
             let newBox = CallbackBox(onWillSleep: onWillSleep, onDidWake: onDidWake)
             let refcon = Unmanaged.passRetained(newBox).toOpaque()
-            var port: IONotificationPortRef?
-            var object: io_object_t = 0
-            let connect = IORegisterForSystemPower(refcon, &port, { refcon, _, messageType, messageArgument in
+            var port: IONotificationPortRef?, object: io_object_t = 0
+            let connect = IORegisterForSystemPower(refcon, &port, { refcon, _, msgType, msgArg in
                 guard let refcon else { return }
-                let box = Unmanaged<CallbackBox>.fromOpaque(refcon).takeUnretainedValue()
-                box.handle(messageType: messageType, argument: messageArgument)
+                Unmanaged<CallbackBox>.fromOpaque(refcon).takeUnretainedValue().handle(messageType: msgType, argument: msgArg)
             }, &object)
-            guard connect != 0, let port else {
-                Unmanaged<CallbackBox>.fromOpaque(refcon).release()
-                return false
-            }
-            newBox.rootPort = connect
-            newBox.notifyPort = port
-            newBox.notifier = object
+            guard connect != 0, let port else { Unmanaged<CallbackBox>.fromOpaque(refcon).release(); return false }
+            newBox.rootPort = connect; newBox.notifyPort = port; newBox.notifier = object
             IONotificationPortSetDispatchQueue(port, queue)
             box = newBox
             return true
@@ -105,71 +97,31 @@ final class SystemPowerMonitor: @unchecked Sendable {
             return current
         }
         guard let activeBox else { return }
+        // Balance the passRetained from start() only after tearing down the notification port on `queue`.
         let cleanup = {
             activeBox.tearDownOnQueue()
-            // Balance the passRetained from start() only after the notification port
-            // has been detached and destroyed on `queue`, so no callback can ever fire after.
             Unmanaged.passUnretained(activeBox).release()
         }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            cleanup()
-        } else {
-            queue.sync(execute: cleanup)
-        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil { cleanup() } else { queue.sync(execute: cleanup) }
     }
 
     deinit { stop() }
 
-    /// Decodes IOPMrootDomain "System Capabilities" bitmask:
-    /// bit 0 (`0x1`) = CPU, bit 1 (`0x2`) = Graphics.
-    /// DarkWake has CPU active without Graphics.
     static func isDarkWakeCapabilities(_ capabilities: UInt32?) -> Bool {
-        guard let capabilities else { return false }
-        let cpuBit: UInt32 = 0x1
-        let graphicsBit: UInt32 = 0x2
-        return (capabilities & cpuBit) != 0 && (capabilities & graphicsBit) == 0
+        capabilities.map { ($0 & 0x1) != 0 && ($0 & 0x2) == 0 } ?? false
     }
 
-    private struct DarkWakeCache {
-        var value = false
-        var updatedAt: TimeInterval = -.infinity
-    }
-    private static let darkWakeCache = OSAllocatedUnfairLock(initialState: DarkWakeCache())
-    private static let darkWakeCacheTTL: TimeInterval = 2
+    private static let darkWakeCache = OSAllocatedUnfairLock(initialState: (value: false, updatedAt: -TimeInterval.infinity))
+    static func invalidateDarkWakeCache() { darkWakeCache.withLock { $0.updatedAt = -.infinity } }
 
-    static func invalidateDarkWakeCache() {
-        darkWakeCache.withLock { $0.updatedAt = -.infinity }
-    }
-
-    /// Reads whether the Mac is currently in a DarkWake (background maintenance wake
-    /// while display/user session is asleep) from `IOPMrootDomain`, cached briefly
-    /// to avoid repeated IOKit registry lookups across 1Hz slot polls.
     static func isDarkWake() -> Bool {
         darkWakeCache.withLock { cache in
             let now = continuousMonotonicSeconds()
-            if now - cache.updatedAt >= darkWakeCacheTTL {
-                cache = DarkWakeCache(value: readDarkWake(), updatedAt: now)
+            if now - cache.updatedAt >= 2 {
+                cache = (isDarkWakeCapabilities(readIOKitNumber(service: "IOPMrootDomain", property: "System Capabilities")?.uint32Value), now)
             }
             return cache.value
         }
-    }
-
-    private static func readDarkWake() -> Bool {
-        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        let value: Bool
-        if rootDomain != 0 {
-            defer { IOObjectRelease(rootDomain) }
-            if let capabilities = IORegistryEntryCreateCFProperty(
-                rootDomain, "System Capabilities" as CFString, kCFAllocatorDefault, 0
-            )?.takeRetainedValue() as? NSNumber {
-                value = isDarkWakeCapabilities(capabilities.uint32Value)
-            } else {
-                value = false
-            }
-        } else {
-            value = false
-        }
-        return value
     }
 }
 
@@ -179,11 +131,7 @@ private let kIOMessageSystemHasPoweredOn: natural_t = 0xE000_0300
 
 enum SystemPowerMonitorError: Error, LocalizedError {
     case registrationFailed
-
     var errorDescription: String? {
-        switch self {
-        case .registrationFailed:
-            "Failed to register for macOS system sleep notifications; refusing to admit connected runners without sleep protection."
-        }
+        "Failed to register for macOS system sleep notifications; refusing to admit connected runners without sleep protection."
     }
 }

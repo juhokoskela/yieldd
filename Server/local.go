@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -31,10 +32,23 @@ type localLease struct {
 	Expires       time.Time  `json:"expires"`
 	JobStarted    bool       `json:"job_started,omitempty"`
 	JobCompleted  bool       `json:"job_completed,omitempty"`
-	JobSucceeded  bool       `json:"job_succeeded,omitempty"`
 	FenceIntent   bool       `json:"fence_intent,omitempty"`
 	Fenced        bool       `json:"fenced,omitempty"`
 	WorkflowRunID int64      `json:"workflow_run_id,omitempty"`
+}
+
+// Accept and discard the retired job_succeeded field on upgrade while keeping strict decoding for all other fields.
+func (l *localLease) UnmarshalJSON(data []byte) error {
+	type alias localLease
+	var legacy struct {
+		alias
+		JobSucceeded *bool `json:"job_succeeded"`
+	}
+	if _, err := decodeStrictJSON(bytes.NewReader(data), &legacy); err != nil {
+		return err
+	}
+	*l = localLease(legacy.alias)
+	return nil
 }
 
 func (l *localLease) retired() bool {
@@ -42,8 +56,7 @@ func (l *localLease) retired() bool {
 }
 
 func (l *localLease) expired() bool {
-	remaining := time.Until(l.Expires)
-	lifetime := offerLifetime
+	remaining, lifetime := time.Until(l.Expires), offerLifetime
 	switch l.Phase {
 	case localDeclined:
 		return true
@@ -52,7 +65,6 @@ func (l *localLease) expired() bool {
 	case localIssued:
 		lifetime = localStartupLifetime
 	}
-	// Issued expiry ends startup authorization, not the obligation to confirm guest destruction.
 	return remaining <= 0 || remaining > lifetime
 }
 
@@ -90,11 +102,11 @@ func (c *coordinator) checkDevice(request deviceRequest) error {
 	return nil
 }
 
-func (c *coordinator) acceptDevice(ctx context.Context, request deviceRequest) (*deviceCredential, error) {
-	if err := c.checkDevice(request); err != nil {
-		return nil, err
+func (c *coordinator) markBusyConfirmed(name string) {
+	if c.busyConfirmedAt == nil {
+		c.busyConfirmedAt = make(map[string]time.Time)
 	}
-	return c.assigned(request.Runner).accept(ctx, request)
+	c.busyConfirmedAt[name] = time.Now()
 }
 
 func (c *coordinator) declineDevice(request deviceRequest) error {
@@ -121,7 +133,11 @@ func (c *coordinator) declineDevice(request deviceRequest) error {
 	return nil
 }
 
-func (a *assignment) accept(ctx context.Context, request deviceRequest) (*deviceCredential, error) {
+func (c *coordinator) acceptDevice(ctx context.Context, request deviceRequest) (*deviceCredential, error) {
+	if err := c.checkDevice(request); err != nil {
+		return nil, err
+	}
+	a := c.assigned(request.Runner)
 	l := a.lease
 	if a.paused != nil || a.demandUnavailable || l == nil || l.Local == nil || l.Local.Slot != request.Slot || l.CleanupIntent || l.Local.Phase != localOffered || l.Local.expired() {
 		return nil, &deviceError{status: http.StatusGone, message: "offer is no longer available; clean up without starting a runner"}
@@ -136,8 +152,7 @@ func (a *assignment) accept(ctx context.Context, request deviceRequest) (*device
 		}
 	}
 	next := *l.Local
-	next.Phase = localAccepted
-	next.Expires = time.Now().UTC().Add(registrationLifetime)
+	next.Phase, next.Expires = localAccepted, time.Now().UTC().Add(registrationLifetime)
 	acceptLatency := time.Since(l.Created)
 	if err := a.saveLocal(&next); err != nil {
 		return nil, err
@@ -151,9 +166,8 @@ func (a *assignment) accept(ctx context.Context, request deviceRequest) (*device
 		return nil, err
 	}
 	issued := *a.lease.Local
-	issued.Phase = localIssued
-	issued.Expires = time.Now().UTC().Add(localStartupLifetime)
-	// Persist possible delivery before returning credentials. Never issue them a second time.
+	issued.Phase, issued.Expires = localIssued, time.Now().UTC().Add(localStartupLifetime)
+	// Persist possible delivery before returning credentials; never issue them a second time.
 	issuedLease := *a.lease
 	issuedLease.Local, issuedLease.RunnerID = &issued, generated.Runner.ID
 	if err := a.replace(&issuedLease); err != nil {
@@ -166,58 +180,20 @@ func (a *assignment) accept(ctx context.Context, request deviceRequest) (*device
 
 type deviceAuthorization struct {
 	Continue      bool  `json:"continue"`
-	JobSucceeded  bool  `json:"job_succeeded,omitempty"`
 	WorkflowRunID int64 `json:"workflow_run_id,omitempty"`
-}
-
-type finalJobResult string
-
-const (
-	resultPending     finalJobResult = "pending"
-	resultSucceeded   finalJobResult = "succeeded"
-	resultUnavailable finalJobResult = "unavailable"
-)
-
-type deviceJobResult struct {
-	Result finalJobResult `json:"result"`
-}
-
-func (l *lease) jobResult(slot int) finalJobResult {
-	if l == nil || l.CleanupIntent || l.Local == nil || l.Local.Slot != slot || l.Local.Phase != localIssued {
-		return resultUnavailable
-	}
-	if !l.Local.JobCompleted {
-		return resultPending
-	}
-	if l.Local.JobSucceeded {
-		return resultSucceeded
-	}
-	return resultUnavailable
-}
-
-func (c *coordinator) deviceJobResult(request deviceRequest) (deviceJobResult, error) {
-	if err := c.checkDevice(request); err != nil {
-		return deviceJobResult{}, err
-	}
-	return deviceJobResult{Result: c.state.Leases[request.Runner].jobResult(request.Slot)}, nil
 }
 
 func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*deviceAuthorization, error) {
 	if err := c.checkDevice(request); err != nil {
 		return nil, err
 	}
-	return c.assigned(request.Runner).renew(ctx, request)
-}
-func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceAuthorization, error) {
+	a := c.assigned(request.Runner)
 	l := a.lease
 	var runID int64
 	if l != nil && l.Local != nil {
 		runID = l.Local.WorkflowRunID
 	}
-	if result := l.jobResult(request.Slot); result != resultPending {
-		return &deviceAuthorization{JobSucceeded: result == resultSucceeded, WorkflowRunID: runID}, nil
-	}
-	if l.Local.Fenced {
+	if l == nil || l.CleanupIntent || l.Local == nil || l.Local.Slot != request.Slot || l.Local.Phase != localIssued || l.Local.JobCompleted || l.Local.Fenced {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if checkedAt, ok := a.busyConfirmedAt[l.Name]; ok && !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && time.Since(checkedAt) < busyCheckInterval {
@@ -233,10 +209,7 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 			return nil, err
 		}
 		if wasStarted {
-			if a.busyConfirmedAt == nil {
-				a.busyConfirmedAt = make(map[string]time.Time)
-			}
-			a.busyConfirmedAt[l.Name] = time.Now()
+			a.markBusyConfirmed(l.Name)
 		}
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
@@ -245,29 +218,18 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if l.Local.JobStarted {
-		// An idle response can lag a start event. Do not grant more execution
-		// time, but let the Mac's offline grace absorb temporary inconsistency.
 		return nil, &deviceError{status: http.StatusServiceUnavailable, message: "GitHub has not confirmed an active runner; execution authorization was not renewed"}
 	}
 	return &deviceAuthorization{Continue: !l.Local.expired(), WorkflowRunID: runID}, nil
 }
 
-type localJobEvent uint8
-
-const (
-	jobStarted localJobEvent = iota
-	jobUnsuccessful
-	jobSucceeded
-)
-
-func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobEvent) error {
+func (a *assignment) recordLocalJob(id int, workflowRunID int64, completed bool) error {
 	l := a.lease
 	if l == nil || l.Local == nil || l.Local.Phase != localIssued || l.RunnerID != id {
 		return nil
 	}
-	if (l.Local.Fenced || l.Local.FenceIntent) && event == jobStarted {
-		// A fenced or pending-fence runner cannot be reauthorized by a delayed start event;
-		// preserve WorkflowRunID if useful, without setting JobStarted or arming the cache.
+	// A fenced or pending-fence runner cannot be reauthorized by a delayed start event.
+	if (l.Local.Fenced || l.Local.FenceIntent) && !completed {
 		if l.Local.FenceIntent && workflowRunID > 0 && l.Local.WorkflowRunID == 0 {
 			next := *l.Local
 			next.WorkflowRunID = workflowRunID
@@ -280,18 +242,13 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 	if workflowRunID > 0 && next.WorkflowRunID == 0 {
 		next.WorkflowRunID = workflowRunID
 	}
-	if event != jobStarted && !next.JobCompleted {
+	if completed && !next.JobCompleted {
 		next.JobCompleted = true
-		next.JobSucceeded = event == jobSucceeded
-		// Job completion unblocks any pending local busy-cleanup backoff immediately.
 		delete(a.cleanupRetry, l.Name)
 		delete(a.fenceDelay, l.Name)
 	}
-	if event == jobStarted && !l.CleanupIntent {
-		if a.busyConfirmedAt == nil {
-			a.busyConfirmedAt = make(map[string]time.Time)
-		}
-		a.busyConfirmedAt[l.Name] = time.Now()
+	if !completed && !l.CleanupIntent {
+		a.markBusyConfirmed(l.Name)
 	}
 	if next == *l.Local {
 		return nil
@@ -303,12 +260,9 @@ func (c *coordinator) completeDevice(ctx context.Context, request deviceRequest)
 	if err := c.checkDevice(request); err != nil {
 		return err
 	}
-	return c.assigned(request.Runner).complete(ctx, request)
-}
-func (a *assignment) complete(ctx context.Context, request deviceRequest) error {
+	a := c.assigned(request.Runner)
 	l := a.lease
 	if l == nil || l.Local == nil {
-		// Completion is idempotent, including a lost response after clearing the lease.
 		return nil
 	}
 	if l.Local.Slot != request.Slot {
@@ -317,10 +271,7 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	if l.CleanupIntent && time.Now().Before(a.cleanupRetry[l.Name].until) {
 		return nil
 	}
-	if err := a.beginCleanup(""); err != nil {
-		return err
-	}
-	_, err := a.finishCleanup(ctx, true)
+	_, err := a.retireLease(ctx, "", true)
 	if errors.Is(err, runnerStillBusy) {
 		a.scheduleCleanupRetry(l.Name)
 		a.logger.Info("Local cleanup recorded; waiting asynchronously for GitHub runner to become idle before removal", "runner", l.Name)
@@ -342,15 +293,11 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	if l.Local.Phase == localOffered && expired && !recoverOnly {
 		a.device.expireAllAvailability()
 	}
-	retire := recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.hostedBlocked()))
-	if retire {
-		if err := a.beginCleanup(""); err != nil {
-			return false, err
-		}
+	if recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.hostedBlocked())) {
 		if a.state.Config.LocalOnly && l.Local.Phase == localOffered && expired {
 			a.logger.Info("Local offer expired; waiting for local capacity", "runner", l.Name)
 		}
-		return a.finishCleanup(ctx, true)
+		return a.retireLease(ctx, "", true)
 	}
 	if l.Local.Phase == localAccepted {
 		a.reportLocalHold("Waiting for local acceptance to finish; undelivered credentials will be cleaned up after expiry")
@@ -359,28 +306,18 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	if !expired {
 		return false, nil
 	}
-	// Confirm live GitHub scale-set demand before fencing siblings or converting to paid hosted fallback.
 	var demand int
 	if liveDemand != nil {
 		demand = *liveDemand
 	} else {
 		var err error
-		demand, err = a.readPlacementDemand(ctx)
-		if err != nil {
+		if demand, err = a.readPlacementDemand(ctx); err != nil || !a.demandRetryAt.IsZero() {
 			return false, err
-		}
-		if !a.demandRetryAt.IsZero() {
-			return false, nil
 		}
 	}
-	// Supply count includes this expired offer, so subtract 1 to check whether
-	// remaining active runners already cover live demand.
 	if demand <= a.supplyCount()-1 {
 		a.refreshOnPlacement = true
-		if err := a.beginCleanup(""); err != nil {
-			return false, err
-		}
-		return a.finishCleanup(ctx, true)
+		return a.retireLease(ctx, "", true)
 	}
 	ready, err := a.fenceExpiredLocalForOverflow(ctx, demand+1)
 	if err != nil {
@@ -391,14 +328,11 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		a.device.forget(a.state.Owner)
 		return false, nil
 	}
+	// An expired, unaccepted offer never carried credentials, so converting it to hosted provisioning is safe.
 	if demand <= a.possibleSupply()-1 {
 		a.refreshOnPlacement = true
-		if err := a.beginCleanup(""); err != nil {
-			return false, err
-		}
-		return a.finishCleanup(ctx, true)
+		return a.retireLease(ctx, "", true)
 	}
-	// An expired, unaccepted offer never carried credentials. Convert it to hosted provisioning.
 	if err := a.saveLocal(nil); err != nil {
 		return false, err
 	}

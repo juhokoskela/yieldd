@@ -1,11 +1,23 @@
 import Darwin
 import Foundation
 
+func lastPOSIXError(_ code: Int32 = errno) -> POSIXError {
+    POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+}
+
+func requirePOSIX(_ status: Int32) throws {
+    guard status == 0 else { throw lastPOSIXError(status) }
+}
+
+func isLowercaseUUID(_ value: String) -> Bool {
+    UUID(uuidString: value)?.uuidString.lowercased() == value
+}
+
 func readPrivateRunnerFile(_ file: URL, maximumBytes: Int) throws -> Data? {
     let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
     guard fd >= 0 else {
         if errno == ENOENT { return nil }
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        throw lastPOSIXError()
     }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     defer { try? handle.close() }
@@ -18,21 +30,31 @@ func readPrivateRunnerFile(_ file: URL, maximumBytes: Int) throws -> Data? {
     return data
 }
 
-func writePrivateRunnerFile(_ data: Data, to file: URL) throws {
+func writePrivateRunnerFile(_ data: Data, to file: URL, publish: ((URL, URL) throws -> Void)? = nil) throws {
     let directory = file.deletingLastPathComponent()
     let temporary = directory.appendingPathComponent(".runner-state-\(UUID().uuidString).tmp")
     let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    guard fd >= 0 else { throw lastPOSIXError() }
     defer { try? FileManager.default.removeItem(at: temporary) }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     defer { try? handle.close() }
     try handle.write(contentsOf: data)
     try handle.synchronize()
     try handle.close()
-    guard Darwin.rename(temporary.path, file.path) == 0 else {
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    if let publish {
+        try publish(temporary, file)
+    } else {
+        guard Darwin.rename(temporary.path, file.path) == 0 else { throw lastPOSIXError() }
     }
     try synchronizeRunnerState(directory)
+}
+
+func readPrivateJSON<T: Decodable>(_ type: T.Type, from file: URL, maximumBytes: Int = 65_536) throws -> T? {
+    try readPrivateRunnerFile(file, maximumBytes: maximumBytes).map { try JSONDecoder().decode(type, from: $0) }
+}
+
+func writePrivateJSON<T: Encodable>(_ value: T, to file: URL, publish: ((URL, URL) throws -> Void)? = nil) throws {
+    try writePrivateRunnerFile(try JSONEncoder().encode(value), to: file, publish: publish)
 }
 
 enum RunnerStateFileError: Error, LocalizedError {

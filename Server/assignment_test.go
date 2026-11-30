@@ -7,676 +7,439 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/actions/scaleset"
 )
 
-type concurrentWorld struct {
-	*fakeWorld
-	runners map[string]*scaleset.RunnerReference
-	nextID  int
-}
-
-func (w *concurrentWorld) GenerateJitRunnerConfig(ctx context.Context, settings *scaleset.RunnerScaleSetJitRunnerSetting, id int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
-	result, err := w.fakeWorld.GenerateJitRunnerConfig(ctx, settings, id)
-	if err != nil {
-		return nil, err
-	}
-	w.nextID++
-	result.Runner.ID = w.nextID
-	w.runners[settings.Name] = result.Runner
-	return result, nil
-}
-
-func (w *concurrentWorld) GetRunnerByName(_ context.Context, name string) (*scaleset.RunnerReference, error) {
-	return w.runners[name], w.lookupErr
-}
-
-func (w *concurrentWorld) RemoveRunner(_ context.Context, id int64) error {
-	for name, runner := range w.runners {
-		if int64(runner.ID) == id {
-			delete(w.runners, name)
-			return nil
+func TestConcurrentLocalAssignmentsAndCapacityBounds(t *testing.T) {
+	t.Run("survive_restart_and_complete_independently", func(t *testing.T) {
+		c, w, store := concurrentFixture(t, 3)
+		reqs := issueSlots(t, c, 3, 3)
+		must(t, len(w.runners) == 3 && w.dispatched == 0, "local jobs serialized or sent to fallback")
+		first := c.state.Leases[reqs[0].Runner]
+		mustJobCompleted(t, c, first.Name, first.RunnerID, 0, "")
+		must(t, c.state.Leases[first.Name].Local.JobCompleted && !c.state.Leases[reqs[1].Runner].Local.JobStarted, "job events crossed")
+		saved := mustLoad(t, store, c.state.Config)
+		c.state, c.device = saved, newDeviceQueue(nil)
+		noErr(t, c.device.restore(saved))
+		for i := range reqs {
+			c.device.pollNow(i)
+			_, ok := c.device.claim("other", "unrelated")
+			must(t, !ok, "restart released issued slot")
 		}
-	}
-	return errors.New("test removed an unknown runner")
-}
-
-func concurrentFixture(t *testing.T, slots int) (*coordinator, *concurrentWorld, *stateStore) {
-	t.Helper()
-	c, world, store := newFixture(t)
-	c.state.Config.DeviceID = testDevice
-	w := &concurrentWorld{fakeWorld: world, runners: make(map[string]*scaleset.RunnerReference)}
-	c.runners, c.bootstrap = w, w
-	for i := range slots {
-		c.device.pollNow(i)
-	}
-	return c, w, store
-}
-
-func issueLocal(t *testing.T, c *coordinator, slot, count int) deviceRequest {
-	t.Helper()
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), count); err != nil {
-		t.Fatal(err)
-	}
-	offer := c.device.pollNow(slot)
-	if offer == nil || offer.Slot != slot {
-		t.Fatal("missing worker offer", slot, offer)
-	}
-	request := requestFor(offer)
-	if _, err := c.acceptDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	return request
-}
-
-func requestFor(offer *deviceOffer) deviceRequest {
-	return deviceRequest{DeviceID: testDevice, Owner: offer.Owner, Runner: offer.Runner, Slot: offer.Slot}
-}
-
-func TestConcurrentLocalAssignmentsSurviveRestartAndCompleteIndependently(t *testing.T) {
-	c, w, store := concurrentFixture(t, 3)
-	requests := make([]deviceRequest, 3)
-	for i := range requests {
-		requests[i] = issueLocal(t, c, i, 3)
-	}
-	if len(w.runners) != 3 || w.dispatched != 0 {
-		t.Fatal("local jobs were serialized or sent to fallback", w.runners)
-	}
-	first := c.state.Leases[requests[0].Runner]
-	if err := c.HandleJobCompleted(t.Context(), &scaleset.JobCompleted{RunnerName: first.Name, RunnerID: first.RunnerID}); err != nil {
-		t.Fatal(err)
-	}
-	if !c.state.Leases[first.Name].Local.JobCompleted || c.state.Leases[requests[1].Runner].Local.JobStarted {
-		t.Fatal("job events crossed assignments")
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.state, c.device = saved, newDeviceQueue(nil)
-	if err := c.device.restore(saved); err != nil {
-		t.Fatal(err)
-	}
-	for i := range requests {
-		c.device.pollNow(i)
-		if _, ok := c.device.claim("other", "unrelated"); ok {
-			t.Fatal("restart released an issued slot")
+		wrong := reqs[1]
+		wrong.Slot = 0
+		_, err := c.acceptDevice(t.Context(), wrong)
+		must(t, err != nil && !mustRenew(t, c, wrong).Continue && c.completeDevice(t.Context(), wrong) != nil, "wrong slot acted")
+		mustComplete(t, c, reqs[1])
+		must(t, len(c.state.Leases) == 2 && len(w.runners) == 2, "cleanup removed siblings")
+		mustComplete(t, c, reqs[1])
+		w.assignedJobs = 1
+		c.device.pollNow(1)
+		must(t, mustDemand(t, c, 3) == 2, "cached demand created extra work")
+		w.assignedJobs = 2
+		must(t, mustDemand(t, c, 3) == 3 && mustOffer(t, c.device, 1).Runner != reqs[1].Runner, "did not refill with new identity")
+		for _, req := range []deviceRequest{reqs[0], reqs[2]} {
+			must(t, c.state.Leases[req.Runner].Local.Phase == localIssued, "sibling state changed")
 		}
-	}
-	wrong := requests[1]
-	wrong.Slot = 0
-	if _, err := c.acceptDevice(t.Context(), wrong); err == nil {
-		t.Fatal("another slot accepted credentials")
-	}
-	if renewed, err := c.renewDevice(t.Context(), wrong); err != nil || renewed.Continue {
-		t.Fatal("another slot renewed", renewed, err)
-	}
-	if err := c.completeDevice(t.Context(), wrong); err == nil {
-		t.Fatal("another slot cleared an assignment")
-	}
-	if err := c.completeDevice(t.Context(), requests[1]); err != nil {
-		t.Fatal(err)
-	}
-	if len(c.state.Leases) != 2 || len(w.runners) != 2 {
-		t.Fatal("cleanup removed sibling assignments")
-	}
-	if err := c.completeDevice(t.Context(), requests[1]); err != nil {
-		t.Fatal("completion is not idempotent", err)
-	}
-	w.assignedJobs = 1
-	c.device.pollNow(1)
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); n != 2 || err != nil {
-		t.Fatal("cached demand created extra work", n, err)
-	}
-	w.assignedJobs = 2
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); n != 3 || err != nil {
-		t.Fatal("fresh demand did not refill capacity", n, err)
-	}
-	if offer := c.device.pollNow(1); offer == nil || offer.Runner == requests[1].Runner {
-		t.Fatal("freed slot was not reused with a fresh identity", offer)
-	}
-	for _, request := range []deviceRequest{requests[0], requests[2]} {
-		if c.state.Leases[request.Runner].Local.Phase != localIssued {
-			t.Fatal("sibling state changed")
-		}
-	}
-}
+	})
 
-func TestConcurrentCleanupRefreshesDemandAndRefillsWithoutListenerTick(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, w, _ := concurrentFixture(t, 2)
-		ctx, cancel := context.WithCancel(t.Context())
-		loop := newCoordinatorLoop(ctx, c)
-		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		startLoops(t, cancel, []*coordinatorLoop{loop})
-		router.queue.pollNow(0)
-		router.queue.pollNow(1)
-		if n, err := loop.HandleDesiredRunnerCount(t.Context(), 2); n != 1 || err != nil {
-			t.Fatal(n, err)
-		}
-		var first deviceRequest
-		for slot := range 2 {
+	t.Run("cleanup_refills_without_listener_tick", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := concurrentFixture(t, 2)
+			loop, router := startLoop(t, c)
+			router.queue.pollNow(0)
+			router.queue.pollNow(1)
+			must(t, mustLoopDemand(t, loop, 2) == 1, "expected 1")
+			var first deviceRequest
+			for slot := range 2 {
+				synctest.Wait()
+				req := requestFor(mustOffer(t, router.queue, slot))
+				if slot == 0 {
+					first = req
+				}
+				noErr(t, router.invoke(t.Context(), req, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
+			}
 			synctest.Wait()
-			offer := router.queue.pollNow(slot)
-			if offer == nil {
-				t.Fatal("next offer not created after issuance", slot)
-			}
-			request := requestFor(offer)
-			if slot == 0 {
-				first = request
-			}
-			if err := router.invoke(t.Context(), request, func(ctx context.Context, c *coordinator) error {
-				_, err := c.acceptDevice(ctx, request)
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// Drain the second issuance wake while both slots still satisfy demand.
-		synctest.Wait()
-		if err := router.invoke(t.Context(), first, func(ctx context.Context, c *coordinator) error {
-			w.assignedJobs = 2
-			return c.completeDevice(ctx, first)
-		}); err != nil {
-			t.Fatal(err)
-		}
-		router.queue.pollNow(0)
-		synctest.Wait()
-		if offer := router.queue.pollNow(0); offer == nil || offer.Runner == first.Runner {
-			t.Fatal("new capacity did not refill", offer)
-		}
+			noErr(t, router.invoke(t.Context(), first, func(ctx context.Context, c *coordinator) error {
+				w.assignedJobs = 2
+				return c.completeDevice(ctx, first)
+			}))
+			router.queue.pollNow(0)
+			synctest.Wait()
+			must(t, mustOffer(t, router.queue, 0).Runner != first.Runner, "new capacity did not refill")
+		})
 	})
-}
 
-func TestConcurrentAssignmentsBoundLocalCapacityAndPaidFallback(t *testing.T) {
-	t.Run("one fallback alongside three local runners", func(t *testing.T) {
+	t.Run("capacity_bounds_and_expired_offer_fallback", func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 3)
-		for slot := range 3 {
-			issueLocal(t, c, slot, 20)
-		}
-		if n, err := c.HandleDesiredRunnerCount(t.Context(), 20); n != 4 || err != nil {
-			t.Fatal(n, err)
-		}
-		if w.dispatched != 1 {
-			t.Fatal("paid fallback limit changed", w.dispatched)
-		}
-		for range 3 {
-			if n, err := c.HandleDesiredRunnerCount(t.Context(), 20); n != 4 || err != nil {
-				t.Fatal(n, err)
-			}
-		}
-		if w.dispatched != 1 {
-			t.Fatal("reconciliation dispatched more paid runners")
+		issueSlots(t, c, 3, 20)
+		for range 4 {
+			must(t, mustDemand(t, c, 20) == 4 && w.dispatched == 1, w.dispatched)
 		}
 
-	})
-	t.Run("expired offer does not duplicate fallback", func(t *testing.T) {
-		c, w, _ := concurrentFixture(t, 0)
-
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-			t.Fatal(err)
-		}
-		c.device.pollNow(0)
-		if n, err := c.HandleDesiredRunnerCount(t.Context(), 2); n != 2 || err != nil {
-			t.Fatal(n, err)
-		}
-		for _, l := range c.state.Leases {
+		c2, w2, _ := concurrentFixture(t, 0)
+		mustDemand(t, c2, 2)
+		c2.device.pollNow(0)
+		must(t, mustDemand(t, c2, 2) == 2, "expected 2")
+		for _, l := range c2.state.Leases {
 			if l.Local != nil {
 				l.Local.Expires = time.Now().Add(-time.Second)
 			}
 		}
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-			t.Fatal(err)
-		}
-		if len(c.state.Leases) != 1 || w.dispatched != 1 {
-			t.Fatal("expired offer created a second paid runner")
-		}
+		mustDemand(t, c2, 2)
+		must(t, len(c2.state.Leases) == 1 && w2.dispatched == 1, "expired offer duplicated fallback")
 
-	})
-	t.Run("local assignments respect queue limit", func(t *testing.T) {
-		c, _, _ := concurrentFixture(t, maximumAssignments)
-
-		c.state.Config.LocalOnly, c.state.Config.Fallback = true, ""
-		for slot := range maximumAssignments {
-			issueLocal(t, c, slot, 100)
-		}
-		if n, err := c.HandleDesiredRunnerCount(t.Context(), 100); n != maximumAssignments || err != nil {
-			t.Fatal(n, err)
-		}
-	})
-}
-func TestConcurrentPublicationFailureRetainsSiblingAndUncertainSlot(t *testing.T) {
-	c, _, store := concurrentFixture(t, 2)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	request := requestFor(c.device.pollNow(0))
-	if _, err := c.acceptDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	failure := errors.New("journal unavailable")
-	c.save = func(*state) error { return failure }
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || len(saved.Leases) != 1 || saved.Leases[request.Runner].Local.Phase != localIssued {
-		t.Fatal("failed publication damaged sibling", saved, err)
-	}
-	if c.device.pollNow(1) != nil {
-		t.Fatal("unpublished offer became visible")
-	}
-	if _, ok := c.device.claim("other", "unrelated"); ok {
-		t.Fatal("uncertain publication released slot")
-	}
-}
-
-func TestProvisioningFailurePausesNewWorkWithoutRevokingIssuedSiblings(t *testing.T) {
-	c, w, store := concurrentFixture(t, 2)
-	requests := []deviceRequest{issueLocal(t, c, 0, 2), issueLocal(t, c, 1, 2)}
-	w.generateErr = context.DeadlineExceeded
-	c.device.wait(c.state.Owner)
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); err != nil || n != 3 || c.paused == nil {
-		t.Fatal("hosted failure would stop healthy local runners", n, err)
-	}
-	if len(c.device.waiting) != 0 {
-		t.Fatal("paused queue blocks other repositories' capacity")
-	}
-	w.generateErr, w.busy = nil, true
-	for _, request := range requests {
-		if auth, err := c.renewDevice(t.Context(), request); err != nil || !auth.Continue {
-			t.Fatal("healthy sibling cannot renew", auth, err)
-		}
-	}
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 10); n != 2 || err != nil {
-		t.Fatal(n, err)
-	}
-	if w.dispatched != 0 || len(w.runners) != 2 {
-		t.Fatal("paused queue provisioned more work")
-	}
-	w.busy = false
-	for _, request := range requests {
-		if err := c.completeDevice(t.Context(), request); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 10); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal("pause disappeared without restart", err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || len(saved.Leases) != 0 {
-		t.Fatal("cleanup failed while queue paused", saved, err)
-	}
-}
-
-func TestFailedFallbackDoesNotStarveLaterExpiredOffer(t *testing.T) {
-	c, w, store := concurrentFixture(t, 1)
-	issued := issueLocal(t, c, 0, 1)
-	// Fixed names establish the failure-before-expiry ordering deterministically.
-	fallback := &lease{Name: "yieldd-bootstrap-00000000-0000-4000-8000-000000000000", Created: time.Now().UTC(), RunnerID: 99, DispatchIntent: true, RunID: 99}
-	offer := &lease{Name: "yieldd-bootstrap-ffffffff-ffff-4fff-8fff-ffffffffffff", Created: time.Now().UTC(), Local: &localLease{DeviceID: testDevice, Slot: 1, Phase: localOffered, Expires: time.Now().Add(-time.Second)}}
-	c.state.Leases[fallback.Name], c.state.Leases[offer.Name] = fallback, offer
-	c.device = newDeviceQueue(nil)
-	if err := c.device.restore(c.state); err != nil {
-		t.Fatal(err)
-	}
-	w.getErr = errors.New("GitHub unavailable")
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); err != nil || n != 2 || c.paused == nil {
-		t.Fatalf("expired offer was starved behind a failed fallback: count=%d err=%v", n, err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || saved.Leases[offer.Name] != nil || saved.Leases[issued.Runner] == nil || c.device.slots[1].owner != "" {
-		t.Fatal("cleanup was not published without releasing the issued sibling", saved, err)
-	}
-	// No expired offer remains to arm an immediate redrive timer.
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		loop := newCoordinatorLoop(ctx, c)
-		loop.demandObserved, loop.desiredCount = true, 3
-		startLoops(t, cancel, []*coordinatorLoop{loop})
-		before := w.getCalls
-		time.Sleep(time.Minute)
-		if w.getCalls != before {
-			t.Fatal("paused queue spun without new demand", w.getCalls-before)
-		}
+		c3, _, _ := concurrentFixture(t, maximumAssignments)
+		c3.state.Config.LocalOnly, c3.state.Config.Fallback = true, ""
+		issueSlots(t, c3, maximumAssignments, 100)
+		must(t, mustDemand(t, c3, 100) == maximumAssignments, "exceeded max")
 	})
 }
 
-func TestPausedQueueRejectsOutstandingOfferWithoutIssuingCredentials(t *testing.T) {
-	c, w, _ := concurrentFixture(t, 1)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	request := requestFor(c.device.pollNow(0))
-	c.paused = errors.New("another assignment failed")
-	credential, err := c.acceptDevice(t.Context(), request)
-	var rejection *deviceError
-	if credential != nil || !errors.As(err, &rejection) || rejection.status != 410 || len(w.runners) != 0 || len(w.events) != 0 {
-		t.Fatal("paused queue issued new credentials", credential, err, w.events)
-	}
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal("pause blocked unused offer cleanup", err)
-	}
-}
+func TestConcurrentPublicationPauseAndDecline(t *testing.T) {
+	t.Run("publication_and_provisioning_failure_isolation", func(t *testing.T) {
+		c, _, store := concurrentFixture(t, 2)
+		req := issueLocal(t, c, 0, 1)
+		failure := errors.New("journal unavailable")
+		c.save = func(*state) error { return failure }
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 2)
+		must(t, errors.Is(err, failure), err)
+		saved := mustLoad(t, store, c.state.Config)
+		_, ok := c.device.claim("other", "unrelated")
+		must(t, len(saved.Leases) == 1 && saved.Leases[req.Runner].Local.Phase == localIssued && c.device.pollNow(1) == nil && !ok, "failed publication leaked or damaged sibling")
 
-func TestDeclinedOfferReconcilesWithoutWaitingForAcceptanceExpiry(t *testing.T) {
+		c2, w2, store2 := concurrentFixture(t, 2)
+		reqs := issueSlots(t, c2, 2, 2)
+		w2.generateErr = context.DeadlineExceeded
+		c2.device.wait(c2.state.Owner)
+		must(t, mustDemand(t, c2, 3) == 3 && c2.paused != nil && len(c2.device.waiting) == 0, "hosted failure broke siblings")
+		w2.generateErr, w2.busy = nil, true
+		for _, r := range reqs {
+			must(t, mustRenew(t, c2, r).Continue, "healthy sibling cannot renew")
+		}
+		must(t, mustDemand(t, c2, 10) == 2 && w2.dispatched == 0 && len(w2.runners) == 2, "paused queue provisioned")
+		w2.busy = false
+		for _, r := range reqs {
+			mustComplete(t, c2, r)
+		}
+		_, err = c2.HandleDesiredRunnerCount(t.Context(), 10)
+		must(t, errors.Is(err, context.DeadlineExceeded) && len(mustLoad(t, store2, c2.state.Config).Leases) == 0, err)
+
+		c3, w3, store3 := concurrentFixture(t, 1)
+		issued := issueLocal(t, c3, 0, 1)
+		fallback := &lease{Name: "yieldd-bootstrap-00000000-0000-4000-8000-000000000000", Created: time.Now().UTC(), RunnerID: 99, DispatchIntent: true, RunID: 99}
+		offer := &lease{Name: "yieldd-bootstrap-ffffffff-ffff-4fff-8fff-ffffffffffff", Created: time.Now().UTC(), Local: &localLease{DeviceID: testDevice, Slot: 1, Phase: localOffered, Expires: time.Now().Add(-time.Second)}}
+		c3.state.Leases[fallback.Name], c3.state.Leases[offer.Name] = fallback, offer
+		c3.device = newDeviceQueue(nil)
+		noErr(t, c3.device.restore(c3.state))
+		w3.getErr = errors.New("GitHub unavailable")
+		must(t, mustDemand(t, c3, 3) == 2 && c3.paused != nil, "expired offer starved")
+		saved3 := mustLoad(t, store3, c3.state.Config)
+		must(t, saved3.Leases[offer.Name] == nil && saved3.Leases[issued.Runner] != nil && c3.device.slots[1].owner == "", "cleanup damaged sibling")
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			loop := newCoordinatorLoop(ctx, c3)
+			loop.demandObserved, loop.desiredCount = true, 3
+			startLoops(t, cancel, []*coordinatorLoop{loop})
+			before := w3.getCalls
+			time.Sleep(time.Minute)
+			must(t, w3.getCalls == before, "paused queue spun")
+		})
+
+		c4, w4, _ := concurrentFixture(t, 1)
+		mustDemand(t, c4, 1)
+		req4 := requestFor(mustOffer(t, c4.device, 0))
+		c4.paused = errors.New("another assignment failed")
+		cred, err := c4.acceptDevice(t.Context(), req4)
+		assertDevErr(t, err, 410)
+		must(t, cred == nil && len(w4.runners) == 0 && len(w4.events) == 0, "paused queue issued")
+		mustComplete(t, c4, req4)
+	})
+
 	for _, localOnly := range []bool{false, true} {
-		t.Run(fmt.Sprint("local-only=", localOnly), func(t *testing.T) {
+		t.Run(fmt.Sprintf("decline_immediate/local_only=%t", localOnly), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, w, _ := concurrentFixture(t, 0)
 				c.state.Config.LocalOnly = localOnly
 				if localOnly {
 					c.state.Config.Fallback = ""
 				}
-				ctx, cancel := context.WithCancel(t.Context())
-				loop := newCoordinatorLoop(ctx, c)
-				router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
-				if err != nil {
-					cancel()
-					t.Fatal(err)
-				}
-				startLoops(t, cancel, []*coordinatorLoop{loop})
+				loop, router := startLoop(t, c)
 				router.queue.pollNow(0)
-				if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-					t.Fatal(err)
-				}
-				request := requestFor(router.queue.pollNow(0))
+				mustLoopDemand(t, loop, 1)
+				req := requestFor(mustOffer(t, router.queue, 0))
 				before := time.Now()
-				handler := router.deviceHandler(strings.Repeat("x", 32))
-				if out := requestDevice(handler, "decline", request); out.Code != 200 {
-					t.Fatal(out.Code, out.Body)
-				}
+				handler := router.deviceHandler(testToken)
+				must(t, requestDevice(handler, "decline", req).Code == 200, "decline failed")
 				synctest.Wait()
-				if time.Since(before) != 0 || router.queue.slots[0].owner != "" {
-					t.Fatal("decline waited for expiry or retained the worker")
-				}
-				if localOnly {
-					if len(c.state.Leases) != 0 || w.dispatched != 0 {
-						t.Fatal("local-only decline dispatched fallback")
-					}
-				} else if len(c.state.Leases) != 1 || w.dispatched != 1 {
-					t.Fatal("decline did not start fallback")
-				}
-				if out := requestDevice(handler, "decline", request); out.Code != 200 {
-					t.Fatal("decline not idempotent", out.Code)
-				}
-				if out := requestDevice(handler, "accept", request); out.Code != 410 {
-					t.Fatal("declined offer issued credentials", out.Code)
-				}
+				must(t, time.Since(before) == 0 && router.queue.slots[0].owner == "", "decline waited or kept slot")
+				must(t, (localOnly && len(c.state.Leases) == 0 && w.dispatched == 0) || (!localOnly && len(c.state.Leases) == 1 && w.dispatched == 1), w.dispatched)
+				must(t, requestDevice(handler, "decline", req).Code == 200 && requestDevice(handler, "accept", req).Code == 410, "idempotency/rejection failed")
 			})
 		})
 	}
-}
 
-func TestDeclineCannotRevokeAnotherSlotOrIssuedAssignment(t *testing.T) {
-	c, _, store := concurrentFixture(t, 2)
-	issued := issueLocal(t, c, 0, 2)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-		t.Fatal(err)
-	}
-	offered := requestFor(c.device.pollNow(1))
-	wrong := offered
-	wrong.Slot = 0
-	for _, request := range []deviceRequest{issued, wrong} {
-		var rejection *deviceError
-		if err := c.declineDevice(request); !errors.As(err, &rejection) || rejection.status != 409 {
-			t.Fatal(err)
+	t.Run("decline_guards_and_rollback", func(t *testing.T) {
+		c, w, store := concurrentFixture(t, 2)
+		issued, offer := issuedWithSiblingOffer(t, c, 2)
+		offered := requestFor(offer)
+		wrong := offered
+		wrong.Slot = 0
+		for _, req := range []deviceRequest{issued, wrong} {
+			assertDevErr(t, c.declineDevice(req), 409)
 		}
-	}
-	failure := errors.New("journal unavailable")
-	c.save = func(*state) error { return failure }
-	if err := c.declineDevice(offered); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil || saved.Leases[offered.Runner].Local.expired() || c.state.Leases[offered.Runner].Local.expired() {
-		t.Fatal("failed decline publication changed the offer", err)
-	}
-}
-
-func TestDeclineRemainsUnavailableAfterRestartAndClockRollback(t *testing.T) {
-	c, w, store := concurrentFixture(t, 1)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	request := requestFor(c.device.pollNow(0))
-	if err := c.declineDevice(request); err != nil {
-		t.Fatal(err)
-	}
-	saved, err := store.load(c.state.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.state = saved
-	// Even a deadline that becomes live again cannot reopen an explicit decline.
-	c.state.Leases[request.Runner].Local.Expires = time.Now().Add(offerLifetime)
-	if _, err := c.acceptDevice(t.Context(), request); err == nil || len(w.events) != 0 {
-		t.Fatal("declined offer reopened", err)
-	}
-	if err := c.declineDevice(request); err != nil {
-		t.Fatal(err)
-	}
-}
-
-type blockedBootstrapStatus struct {
-	bootstrapAPI
-	entered chan struct{}
-	resume  chan struct{}
-}
-
-func (b *blockedBootstrapStatus) getRun(ctx context.Context, id int64) (*workflowRun, error) {
-	select {
-	case b.entered <- struct{}{}:
-	default:
-	}
-	select {
-	case <-b.resume:
-		return b.bootstrapAPI.getRun(ctx, id)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func TestSlowFallbackStatusDoesNotBlockAnotherRepositoryFromIdleCapacity(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		router, loops, worlds := routerFixture(t, false)
-		first := loops[0]
-		if _, err := first.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-			t.Fatal(err)
-		}
-		blocked := &blockedBootstrapStatus{bootstrapAPI: worlds[0], entered: make(chan struct{}, 1), resume: make(chan struct{})}
-		if err := first.invoke(t.Context(), func(context.Context) error { first.worker.bootstrap = blocked; return nil }); err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan error, 1)
-		go func() { _, err := first.HandleDesiredRunnerCount(t.Context(), 2); done <- err }()
-		defer func() {
-			close(blocked.resume)
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		}()
-		<-blocked.entered
-		router.queue.pollNow(0)
-		if _, err := loops[1].HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
-		if offer := router.queue.pollNow(0); offer == nil || offer.Owner != loops[1].worker.state.Owner || worlds[1].dispatched != 0 {
-			t.Fatal("slow fallback status blocked an idle Mac slot", offer, worlds[1].dispatched)
-		}
+		failure := errors.New("journal unavailable")
+		c.save = func(*state) error { return failure }
+		must(t, errors.Is(c.declineDevice(offered), failure), "expected save failure")
+		must(t, !mustLoad(t, store, c.state.Config).Leases[offered.Runner].Local.expired() && !c.state.Leases[offered.Runner].Local.expired(), "failed decline mutated offer")
+		c.save = store.save
+		noErr(t, c.declineDevice(offered))
+		c.state = mustLoad(t, store, c.state.Config)
+		c.state.Leases[offered.Runner].Local.Expires = time.Now().Add(offerLifetime)
+		_, err := c.acceptDevice(t.Context(), offered)
+		must(t, err != nil && len(w.events) == 1, "declined offer reopened")
+		noErr(t, c.declineDevice(offered))
 	})
 }
 
-func TestWorkerLongPollsAreIndependentAndRejectDuplicateSlots(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, _, _ := concurrentFixture(t, 0)
-		c.state.Config.LocalOnly, c.state.Config.Fallback = true, ""
-		ctx, cancel := context.WithCancel(t.Context())
-		loop := newCoordinatorLoop(ctx, c)
-		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		startLoops(t, cancel, []*coordinatorLoop{loop})
-		handler := router.deviceHandler(strings.Repeat("x", 32))
-		results := make(chan *httptest.ResponseRecorder, 2)
-		for slot := range 2 {
-			go func() { results <- requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: slot}) }()
-		}
-		synctest.Wait()
-		if out := requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: 1}); out.Code != 409 {
-			t.Fatal(out.Code, out.Body)
-		}
-		for _, slot := range []int{-1, maximumAssignments} {
-			if out := requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: slot}); out.Code != 400 {
-				t.Fatal(out.Code, out.Body)
-			}
-		}
-		if count, err := loop.HandleDesiredRunnerCount(t.Context(), 2); count != 1 || err != nil {
-			t.Fatal(count, err)
-		}
-		seen := make(map[int]string)
-		for range 2 {
-			out := <-results
-			var offer deviceOffer
-			if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &offer) != nil {
-				t.Fatal(out.Code, out.Body)
-			}
-			if seen[offer.Slot] != "" {
-				t.Fatal("polls received the same worker", offer)
-			}
-			seen[offer.Slot] = offer.Runner
-			if out := requestDevice(handler, "accept", requestFor(&offer)); out.Code != 200 {
-				t.Fatal(out.Code, out.Body)
-			}
-		}
-		if seen[0] == seen[1] {
-			t.Fatal("two slots received one assignment")
-		}
+func TestSlowFallbackLongPollsAndJournalValidation(t *testing.T) {
+	t.Run("slow_fallback_does_not_block_other_repo", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			router, loops, worlds := routerFixture(t, false)
+			first := loops[0]
+			mustLoopDemand(t, first, 2)
+			entered, resume := make(chan struct{}, 1), make(chan struct{})
+			mustInvoke(t, first, func(context.Context) error {
+				worlds[0].onGetRun = func(ctx context.Context, id int64) (*workflowRun, error) {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					select {
+					case <-resume:
+						return worlds[0].defaultGetRun(id)
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return nil
+			})
+			done := make(chan error, 1)
+			go func() { _, err := first.HandleDesiredRunnerCount(t.Context(), 2); done <- err }()
+			defer func() { close(resume); noErr(t, <-done) }()
+			<-entered
+			router.queue.pollNow(0)
+			mustLoopDemand(t, loops[1], 1)
+			offer := router.queue.pollNow(0)
+			must(t, offer != nil && offer.Owner == loops[1].worker.state.Owner && worlds[1].dispatched == 0, "slow fallback blocked Mac slot")
+		})
 	})
-}
 
-func TestListenerAdmitsSeveralLocalRunnersForOneRepository(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, world, _ := concurrentFixture(t, 3)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		p := testPlatform(t, ctx, c, &controlledMessages{initial: 3})
-		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for slot := range 3 {
-			router.queue.pollNow(slot)
-		}
-		world.beforeGenerate = func() { time.Sleep(4 * time.Second) }
-		done := make(chan error, 1)
-		go func() { done <- p.run(ctx, false) }()
-		for slot := range 3 {
+	t.Run("independent_long_polls_and_listener_multi_local", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, _ := concurrentFixture(t, 0)
+			c.state.Config.LocalOnly, c.state.Config.Fallback = true, ""
+			loop, router := startLoop(t, c)
+			handler := router.deviceHandler(testToken)
+			results := make(chan *httptest.ResponseRecorder, 2)
+			for slot := range 2 {
+				go func() { results <- requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: slot}) }()
+			}
 			synctest.Wait()
-			offer := router.queue.pollNow(slot)
-			if offer == nil {
-				t.Fatal("worker was not offered after slow sibling registration", slot)
+			must(t, requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: 1}).Code == 409, "duplicate slot poll")
+			for _, slot := range []int{-1, maximumAssignments} {
+				must(t, requestDevice(handler, "poll", deviceRequest{DeviceID: testDevice, Slot: slot}).Code == 400, "invalid slot")
 			}
-			request := requestFor(offer)
-			if err := router.invoke(t.Context(), request, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, request); return err }); err != nil {
-				t.Fatal(err)
+			must(t, mustLoopDemand(t, loop, 2) == 1, "expected 1")
+			seen := make(map[int]string)
+			for range 2 {
+				out := <-results
+				var offer deviceOffer
+				must(t, out.Code == 200 && json.Unmarshal(out.Body.Bytes(), &offer) == nil && seen[offer.Slot] == "", out.Code, offer)
+				seen[offer.Slot] = offer.Runner
+				must(t, requestDevice(handler, "accept", requestFor(&offer)).Code == 200, "accept failed")
 			}
-		}
-		synctest.Wait()
-		if len(c.state.Leases) != 3 {
-			t.Fatal("upstream listener still serialized demand", len(c.state.Leases))
-		}
-		cancel()
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+			must(t, seen[0] != seen[1], "two slots received one assignment")
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, world, _ := concurrentFixture(t, 3)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 3})
+			router := mustRouter(t, p.loop)
+			for slot := range 3 {
+				router.queue.pollNow(slot)
+			}
+			world.beforeGenerate = func() { time.Sleep(4 * time.Second) }
+			done := make(chan error, 1)
+			go func() { done <- p.run(ctx, false) }()
+			for slot := range 3 {
+				synctest.Wait()
+				req := requestFor(mustOffer(t, router.queue, slot))
+				noErr(t, router.invoke(t.Context(), req, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
+			}
+			synctest.Wait()
+			must(t, len(c.state.Leases) == 3, "listener serialized demand", len(c.state.Leases))
+			cancel()
+			noErr(t, <-done)
+		})
 	})
-}
 
-func TestAssignmentStateRejectsMismatchedKeysDuplicateSlotsAndOldActiveJournal(t *testing.T) {
 	for _, kind := range []string{"key", "slot", "old"} {
-		t.Run(kind, func(t *testing.T) {
+		t.Run("journal_validation/"+kind, func(t *testing.T) {
 			c, _, store := concurrentFixture(t, 2)
-			issueLocal(t, c, 0, 2)
-			issueLocal(t, c, 1, 2)
+			issueSlots(t, c, 2, 2)
 			names := c.names()
-			switch kind {
-			case "key":
+			if kind == "key" {
 				c.state.Leases[names[0]] = c.state.Leases[names[1]]
-			case "slot":
+			} else if kind == "slot" {
 				c.state.Leases[names[0]].Local.Slot = c.state.Leases[names[1]].Local.Slot
 			}
-			if err := store.save(c.state); err != nil {
-				t.Fatal(err)
-			}
+			noErr(t, store.save(c.state))
 			if kind == "old" {
-				data, err := store.root.ReadFile("state.json")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := store.root.WriteFile("state.json", []byte(strings.Replace(string(data), `"leases":`, `"lease":`, 1)), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				data, _ := store.root.ReadFile("state.json")
+				noErr(t, store.root.WriteFile("state.json", []byte(strings.Replace(string(data), `"leases":`, `"lease":`, 1)), 0o600))
 			}
-			if _, err := store.load(c.state.Config); err == nil {
-				t.Fatal("invalid journal accepted")
-			} else if kind == "old" && !errors.Is(err, previousVersionState) {
-				t.Fatal("old journal did not explain previous-version recovery", err)
+			_, err := store.load(c.state.Config)
+			must(t, err != nil && (kind != "old" || errors.Is(err, previousVersionState)), err)
+		})
+	}
+
+	t.Run("oversized_journal_atomic", func(t *testing.T) {
+		c, _, store := concurrentFixture(t, 1)
+		mustDemand(t, c, 1)
+		before, _ := store.root.ReadFile("state.json")
+		c.state.Leases[c.names()[0]].Conclusion = strings.Repeat("x", maximumStateBytes)
+		must(t, store.save(c.state) != nil, "oversized journal published")
+		after, err := store.root.ReadFile("state.json")
+		must(t, err == nil && string(before) == string(after), "previous journal replaced")
+		mustLoad(t, store, c.state.Config)
+		entries, err := fs.ReadDir(store.root.FS(), ".")
+		noErr(t, err)
+		for _, entry := range entries {
+			must(t, !strings.HasSuffix(entry.Name(), ".tmp"), "temp journal leaked")
+		}
+	})
+}
+
+func TestPositiveScaleDown(t *testing.T) {
+	for _, localOnly := range []bool{false, true} {
+		for _, phase := range []localPhase{localOffered, localAccepted, localDeclined} {
+			t.Run(fmt.Sprintf("retires_unused/local_only=%t/%s", localOnly, phase), func(t *testing.T) {
+				c, w, store := concurrentFixture(t, 3)
+				c.state.Config.LocalOnly = localOnly
+				reqs := issueSlots(t, c, 2, 3)
+				mustDemand(t, c, 3)
+				offer := requestFor(mustOffer(t, c.device, 2))
+				a := c.assigned(offer.Runner)
+				local := *a.lease.Local
+				local.Phase, local.Expires = phase, time.Now().Add(-time.Second)
+				noErr(t, a.saveLocal(&local))
+				if phase == localAccepted {
+					_, err := a.generateRegistration(t.Context())
+					noErr(t, err)
+				}
+				started, idle := reqs[0], reqs[1]
+				if started.Runner < idle.Runner {
+					started, idle = idle, started
+				}
+				mustJobStarted(t, c, started.Runner, c.state.Leases[started.Runner].RunnerID, 0)
+				must(t, mustDemand(t, c, 1) == 2 && w.dispatched == 0 && c.state.Leases[offer.Runner] == nil && w.runners[offer.Runner] == nil && c.device.slots[2].owner == "", "surplus offer mishandled")
+				c.state = mustLoad(t, store, c.state.Config)
+				for range 2 {
+					mustDemand(t, c, 1)
+					must(t, c.state.Leases[idle.Runner].Local.expired() && !c.state.Leases[started.Runner].CleanupIntent && !c.state.Leases[started.Runner].Local.expired(), "scale-down broke started/idle")
+				}
+				w.busy = true
+				must(t, mustRenew(t, c, started).Continue, "started runner lost auth")
+				w.busy = false
+				must(t, !mustRenew(t, c, idle).Continue && len(w.runners) == 2 && c.device.slots[idle.Slot].owner == c.state.Owner, "surplus idle still authorized")
+				mustComplete(t, c, idle)
+				must(t, len(c.state.Leases) == 1 && c.state.Leases[started.Runner] != nil && c.device.slots[idle.Slot].owner == "", "cleanup affected started runner")
+			})
+		}
+	}
+
+	for _, desired := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("idempotent_retry/%d", desired), func(t *testing.T) {
+			c, w, store := concurrentFixture(t, 3)
+			issueSlots(t, c, 3, 3)
+			for range 3 {
+				must(t, mustDemand(t, c, desired) == 3, "expected 3")
+				c.state = mustLoad(t, store, c.state.Config)
+				authorized := 0
+				for _, l := range c.state.Leases {
+					if mustRenew(t, c, deviceRequest{DeviceID: testDevice, Owner: c.state.Owner, Runner: l.Name, Slot: l.Local.Slot}).Continue {
+						authorized++
+					}
+				}
+				mustf(t, authorized == desired && len(w.runners) == 3 && w.dispatched == 0, "authorized=%d want=%d", authorized, desired)
 			}
 		})
 	}
-}
 
-func TestOversizedAssignmentStateCannotReplaceReadableJournal(t *testing.T) {
-	c, _, store := concurrentFixture(t, 1)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	before, err := store.root.ReadFile("state.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.state.Leases[c.names()[0]].Conclusion = strings.Repeat("x", maximumStateBytes)
-	if err := store.save(c.state); err == nil {
-		t.Fatal("oversized journal was published")
-	}
-	after, err := store.root.ReadFile("state.json")
-	if err != nil || string(before) != string(after) {
-		t.Fatal("previous journal replaced", err)
-	}
-	if _, err := store.load(c.state.Config); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := fs.ReadDir(store.root.FS(), ".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".tmp") {
-			t.Fatal("temporary journal leaked")
+	t.Run("barriers_priorities_and_late_start_renewal", func(t *testing.T) {
+		c, w, store := concurrentFixture(t, 2)
+		reqs := issueSlots(t, c, 2, 2)
+		failure := errors.New("journal unavailable")
+		c.save = func(*state) error { return failure }
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, errors.Is(err, failure) && isJournalWrite(err), err)
+		saved := mustLoad(t, store, c.state.Config)
+		for _, req := range reqs {
+			must(t, !saved.Leases[req.Runner].Local.expired() && !c.state.Leases[req.Runner].Local.expired() && c.device.slots[req.Slot].owner == c.state.Owner, "failed save changed auth")
 		}
-	}
-}
+		must(t, len(w.runners) == 2 && w.dispatched == 0, "failed save changed resources")
 
-// This helper keeps single-assignment lifecycle tests explicit without adding
-// a single-lease compatibility path to production.
-func singleLease(s *state) *lease {
-	if len(s.Leases) > 1 {
-		panic("test expected at most one assignment")
-	}
-	for _, l := range s.Leases {
-		return l
-	}
-	return nil
+		c2, w2, store2 := concurrentFixture(t, 0)
+		mustDemand(t, c2, 1)
+		fallback := singleLease(c2.state).Name
+		c2.device.pollNow(0)
+		mustDemand(t, c2, 2)
+		offer := requestFor(mustOffer(t, c2.device, 0))
+		expireLocal(c2, offer.Runner, time.Second)
+		must(t, mustDemand(t, c2, 1) == 1, "expected 1")
+		saved2 := mustLoad(t, store2, c2.state.Config)
+		must(t, saved2.Leases[fallback] != nil && !saved2.Leases[fallback].CleanupIntent && saved2.Leases[offer.Runner] == nil && w2.dispatched == 1 && c2.device.slots[0].owner == "" && !slices.Contains(w2.events, "cancel"), "mishandled fallback or offer")
+
+		c3, w3, _ := concurrentFixture(t, 3)
+		reqs3 := issueSlots(t, c3, 2, 3)
+		mustDemand(t, c3, 3)
+		offer3 := requestFor(mustOffer(t, c3.device, 2))
+		must(t, mustDemand(t, c3, 2) == 2 && c3.state.Leases[offer3.Runner] == nil, "live surplus offer kept")
+		for _, req := range reqs3 {
+			must(t, mustRenew(t, c3, req).Continue, "needed idle retired")
+		}
+		noErr(t, c3.assigned(reqs3[0].Runner).beginCleanup(""))
+		w3.lookupErr = &apiError{503}
+		for range 2 {
+			must(t, mustDemand(t, c3, 1) == 2 && mustRenew(t, c3, reqs3[1]).Continue, "pending cleanup retired idle worker")
+		}
+
+		c4, w4, store4 := concurrentFixture(t, 1)
+		req4 := issueLocal(t, c4, 0, 1)
+		mustJobStarted(t, c4, req4.Runner, c4.state.Leases[req4.Runner].RunnerID, 0)
+		w4.secretErr = errors.New("secret upload interrupted")
+		must(t, mustDemand(t, c4, 2) == 2 && c4.paused != nil, "expected pause")
+		c4.state, c4.paused, w4.secretErr = mustLoad(t, store4, c4.state.Config), nil, nil
+		must(t, mustDemand(t, c4, 1) == 1 && w4.dispatched == 0 && len(w4.runners) == 1 && w4.runners[req4.Runner] != nil && !c4.state.Leases[req4.Runner].CleanupIntent, "restart did not retire surplus fallback")
+
+		c5, w5, _ := concurrentFixture(t, 2)
+		issueSlots(t, c5, 2, 2)
+		mustDemand(t, c5, 1)
+		var retired *lease
+		for _, l := range c5.state.Leases {
+			if l.Local.expired() {
+				retired = l
+			}
+		}
+		must(t, retired != nil, "no surplus retired")
+		w5.busy = true
+		req5 := deviceRequest{DeviceID: testDevice, Owner: c5.state.Owner, Runner: retired.Name, Slot: retired.Local.Slot}
+		must(t, mustRenew(t, c5, req5).Continue && c5.state.Leases[retired.Name].Local.JobStarted && len(c5.state.Leases) == 2 && len(w5.runners) == 2, "revoked confirmed running job")
+	})
 }

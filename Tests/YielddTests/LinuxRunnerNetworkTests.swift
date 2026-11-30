@@ -5,50 +5,43 @@ import Testing
 private let linuxNetworkID = RunnerID(value: "yieldd-network-test")
 private let linuxContainer = URL(fileURLWithPath: "/test/container")
 
-@Suite
-struct LinuxRunnerNetworkTests {
+private func linuxReadyOutcomes(_ extra: [Result<ProcessResult, any Error>] = []) -> [Result<ProcessResult, any Error>] {
+    [.success(processResult()), .success(linuxInspection(id: linuxNetworkID)), .success(processResult()), .success(processResult()), .success(processResult())] + extra
+}
 
+@Suite struct LinuxRunnerNetworkTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"] != nil))
     func linuxBackendUsesAndStopsTheRealRelayWithoutBootingAVM() throws {
-        let executable = try #require(ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"])
-        let fixture = try StorageFixture()
-        defer { fixture.remove() }
+        let exe = try #require(ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"]), temp = try TempDirectory(prefix: "linux-net")
         let executor = RelayLinuxExecutor()
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: fixture.directory, loadStorage: { nil },
-            network: try RunnerNetwork(stateDirectory: fixture.directory, platform: .linux, executableURL: URL(fileURLWithPath: executable)))
+        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor, stateDirectory: temp.url,
+            loadStorage: { nil }, network: try RunnerNetwork(stateDirectory: temp.url, platform: .linux, executableURL: URL(fileURLWithPath: exe)))
         defer { try? backend.destroy(linuxNetworkID) }
         try backend.create(id: linuxNetworkID, memory: .full)
         let socket = try #require(executor.socket)
-        #expect(FileManager.default.fileExists(atPath: socket))
-        #expect(executor.commands.first?.contains("--no-boot") == true)
+        #expect(FileManager.default.fileExists(atPath: socket) && executor.commands.first?.contains("--no-boot") == true)
         try backend.exec(["true"], on: linuxNetworkID)
         try backend.destroy(linuxNetworkID)
         #expect(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: socket).deletingLastPathComponent().path))
     }
 
     private final class RelayLinuxExecutor: ProcessExecuting {
-        var commands: [[String]] = []
-        var socket: String?
-        func execute(_ request: ProcessRequest) throws -> ProcessResult {
-            commands.append(request.arguments)
-            if request.arguments.starts(with: ["machine", "create"]), let index = request.arguments.firstIndex(of: "--network-socket") {
-                socket = request.arguments[index + 1]
+        var commands: [[String]] = [], socket: String?
+        func execute(_ req: ProcessRequest) throws -> ProcessResult {
+            commands.append(req.arguments)
+            if req.arguments.starts(with: ["machine", "create"]), let i = req.arguments.firstIndex(of: "--network-socket") { socket = req.arguments[i + 1] }
+            if req.arguments.starts(with: ["machine", "inspect"]) {
+                return ProcessResult(stdout: try JSONSerialization.data(withJSONObject: [["id": linuxNetworkID.value, "homeMount": "none", "networkSocket": try #require(socket)]]),
+                                     stderr: Data(), terminationReason: .exit, terminationStatus: 0)
             }
-            if request.arguments.starts(with: ["machine", "inspect"]) {
-                let payload = [["id": linuxNetworkID.value, "homeMount": "none", "networkSocket": try #require(socket)]]
-                return ProcessResult(stdout: try JSONSerialization.data(withJSONObject: payload), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
-            }
-            if request.arguments.starts(with: ["machine", "list"]) { return processResult(stdout: linuxNetworkID.value) }
-            return processResult()
+            return processResult(stdout: req.arguments.starts(with: ["machine", "list"]) ? linuxNetworkID.value : "")
         }
     }
 
     @Test(arguments: ["", "machine create --home-mount <homeMount>"])
-    func linuxPreflightRejectsTheStockContainerCLI(_ help: String) {
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: help))])
+    func linuxPreflightRejectsStockContainerCLI(_ help: String) {
         #expect(throws: AppleContainerBackendError.self) {
-            try AppleContainerBackend.requireNetworkSupport(containerURL: linuxContainer, executor: executor)
+            try AppleContainerBackend.requireNetworkSupport(containerURL: linuxContainer, executor: RecordingProcessExecutor(outcomes: [.success(processResult(stdout: help))]))
         }
     }
 
@@ -58,124 +51,70 @@ struct LinuxRunnerNetworkTests {
                       "[{\"id\":\"another-machine\",\"homeMount\":\"none\",\"networkSocket\":\"/unused/network.sock\"}]"])
     func linuxRejectsUnverifiedNetworkBeforeBoot(_ inspection: String) throws {
         let relay = BackendRelay()
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(processResult(stdout: inspection)),
-                                                          .success(processResult(stdout: linuxNetworkID.value)), .success(processResult())])
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: unconfiguredContainerStateDirectory, loadStorage: { nil }, network: BackendNetwork(relay: relay))
+        let exec = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(processResult(stdout: inspection)),
+            .success(processResult(stdout: linuxNetworkID.value)), .success(processResult())])
+        let backend = try makeLinuxBackend(containerURL: linuxContainer, executor: exec, network: BackendNetwork(relay: relay))
         var recorded = false
-        #expect(throws: AppleContainerBackendError.self) {
-            try backend.create(id: linuxNetworkID, memory: .full, recordIntent: { recorded = true })
-        }
-        #expect(recorded)
-        #expect(executor.requests.first?.arguments.contains("--no-boot") == true)
-        #expect(!executor.requests.contains { $0.arguments.starts(with: ["machine", "run"]) })
+        #expect(throws: AppleContainerBackendError.self) { try backend.create(id: linuxNetworkID, memory: .full, recordIntent: { recorded = true }) }
+        #expect(recorded && exec.requests.first?.arguments.contains("--no-boot") == true && !exec.requests.contains { $0.arguments.starts(with: ["machine", "run"]) })
         try backend.destroy(linuxNetworkID)
-        #expect(!relay.isRunning)
-        #expect(executor.requests.last?.arguments == ["machine", "delete", linuxNetworkID.value])
+        #expect(!relay.isRunning && exec.requests.last?.arguments == ["machine", "delete", linuxNetworkID.value])
     }
 
     @Test
-    func linuxRelayFailurePreventsGuestCommands() throws {
-        let relay = BackendRelay()
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(linuxInspection(id: linuxNetworkID)), .success(processResult()),
-                                                          .success(processResult()), .success(processResult())])
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: unconfiguredContainerStateDirectory, loadStorage: { nil }, network: BackendNetwork(relay: relay))
-        try backend.create(id: linuxNetworkID, memory: .full)
-        relay.failure = RunnerNetworkRelayError.exited(status: 9)
-        executor.clearRequests()
-        let error = try #require(#expect(throws: RunnerNetworkRelayError.self) { try backend.exec(["true"], on: linuxNetworkID) })
-        #expect(!isCancellation(error))
-        #expect(executor.requests.isEmpty)
+    func linuxRelayStorageAndCleanupFailureSemantics() throws {
+        let r1 = BackendRelay(), e1 = RecordingProcessExecutor(outcomes: linuxReadyOutcomes())
+        let b1 = try makeLinuxBackend(containerURL: linuxContainer, executor: e1, network: BackendNetwork(relay: r1))
+        try b1.create(id: linuxNetworkID, memory: .full)
+        r1.failure = RunnerNetworkRelayError.exited(status: 9); e1.clearRequests()
+        let err1 = try #require(#expect(throws: RunnerNetworkRelayError.self) { try b1.exec(["true"], on: linuxNetworkID) })
+        #expect(!isCancellation(err1) && e1.requests.isEmpty)
+
+        let r2 = BackendRelay(), e2 = RecordingProcessExecutor(outcomes: linuxReadyOutcomes()); var missing = false
+        let b2 = try AppleContainerBackend(containerURL: linuxContainer, executor: e2, stateDirectory: unconfiguredContainerStateDirectory,
+            loadStorage: { if missing { throw RunnerStorageError.notConfigured }; return nil }, network: BackendNetwork(relay: r2))
+        try b2.create(id: linuxNetworkID, memory: .full)
+        missing = true; e2.clearRequests()
+        #expect(throws: RunnerStorageError.notConfigured) { try b2.destroy(linuxNetworkID) }
+        #expect(!r2.isRunning && e2.requests.isEmpty)
+
+        let r3 = BackendRelay(), deadline = DispatchTime.now() + 1
+        let e3 = RecordingProcessExecutor(outcomes: linuxReadyOutcomes([.success(processResult(stdout: linuxNetworkID.value)), .success(processResult()), .success(processResult())]))
+        let b3 = try AppleContainerBackend(containerURL: linuxContainer, executor: e3, stateDirectory: unconfiguredContainerStateDirectory,
+            loadStorage: { nil }, network: BackendNetwork(relay: r3), maximumExecutionDeadline: { deadline })
+        try b3.create(id: linuxNetworkID, memory: .full)
+        r3.stopFailure = TestFailure.cleanup
+        let err3 = try #require(#expect(throws: RunnerSessionError.self) { try b3.destroy(linuxNetworkID) })
+        guard case let .cleanupFailed(entries) = err3 else { Issue.record("Expected network cleanup failure"); return }
+        #expect(entries.map(\.step) == [.network] && e3.requests.last?.arguments == ["machine", "delete", linuxNetworkID.value] && r3.stopDeadline == deadline)
+        r3.stopFailure = nil; try b3.destroy(linuxNetworkID)
+        #expect(!r3.isRunning)
     }
 
     @Test
-    func linuxStorageFailureCutsTheRelayWithoutTargetingAnotherContainerRoot() throws {
-        let relay = BackendRelay()
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(linuxInspection(id: linuxNetworkID)), .success(processResult()),
-                                                          .success(processResult()), .success(processResult())])
-        var storageMissing = false
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: unconfiguredContainerStateDirectory, loadStorage: {
-                if storageMissing { throw RunnerStorageError.notConfigured }
-                return nil
-            }, network: BackendNetwork(relay: relay))
-        try backend.create(id: linuxNetworkID, memory: .full)
-        storageMissing = true
-        executor.clearRequests()
-        #expect(throws: RunnerStorageError.notConfigured) { try backend.destroy(linuxNetworkID) }
-        #expect(!relay.isRunning)
-        #expect(executor.requests.isEmpty)
-    }
+    func linuxRecoveryHeadlessBootFailureAndForkPreflight() throws {
+        let temp = try TempDirectory(prefix: "linux-rec"), dirs = try RunnerNetworkDirectories(stateDirectory: temp.url)
+        let sockDir = try dirs.create(for: linuxNetworkID); defer { try? dirs.remove(linuxNetworkID) }
+        try AppleContainerBackend(containerURL: linuxContainer, executor: RecordingProcessExecutor.succeeding(1), stateDirectory: temp.url, loadStorage: { nil }).destroy(linuxNetworkID)
+        #expect(!FileManager.default.fileExists(atPath: sockDir.path))
 
-    @Test
-    func linuxCleanupAttemptsMachineDeletionAfterRelayStopFailureAndCanRetry() throws {
-        let relay = BackendRelay()
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(linuxInspection(id: linuxNetworkID)), .success(processResult()),
-            .success(processResult()), .success(processResult()), .success(processResult(stdout: linuxNetworkID.value)),
-            .success(processResult()), .success(processResult())])
-        let deadline = DispatchTime.now() + 1
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: unconfiguredContainerStateDirectory, loadStorage: { nil }, network: BackendNetwork(relay: relay),
-            maximumExecutionDeadline: { deadline })
-        try backend.create(id: linuxNetworkID, memory: .full)
-        relay.stopFailure = TestFailure.cleanup
-        let failure = try #require(#expect(throws: RunnerSessionError.self) { try backend.destroy(linuxNetworkID) })
-        guard case let .cleanupFailed(entries) = failure else { Issue.record("Expected network cleanup failure"); return }
-        #expect(entries.count == 1 && entries[0].step == .network)
-        #expect(executor.requests.last?.arguments == ["machine", "delete", linuxNetworkID.value])
-        #expect(relay.stopDeadline == deadline)
-        relay.stopFailure = nil
-        try backend.destroy(linuxNetworkID)
-        #expect(!relay.isRunning)
-    }
+        let e1 = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: linuxNetworkID.value)), .success(processResult())])
+        let b1 = try makeLinuxBackend(containerURL: linuxContainer, executor: e1)
+        #expect(e1.requests.isEmpty)
+        try b1.destroy(linuxNetworkID)
+        #expect(e1.requests.map(\.arguments) == [["machine", "list", "--quiet"], ["machine", "delete", linuxNetworkID.value]])
 
-    @Test
-    func linuxRecoveryRemovesTheCrashedOwnersSocketDirectory() throws {
-        let fixture = try StorageFixture()
-        defer { fixture.remove() }
-        let directories = try RunnerNetworkDirectories(stateDirectory: fixture.directory)
-        let socketDirectory = try directories.create(for: linuxNetworkID)
-        defer { try? directories.remove(linuxNetworkID) }
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult())])
-        let backend = try AppleContainerBackend(containerURL: linuxContainer, executor: executor,
-            stateDirectory: fixture.directory, loadStorage: { nil })
-        try backend.destroy(linuxNetworkID)
-        #expect(!FileManager.default.fileExists(atPath: socketDirectory.path))
-    }
+        let e2 = RecordingProcessExecutor(outcomes: [.success(processResult()), .success(linuxInspection(id: linuxNetworkID)),
+            .failure(TestFailure.create), .success(processResult(stdout: linuxNetworkID.value)), .success(processResult())])
+        let b2 = try makeLinuxBackend(containerURL: linuxContainer, executor: e2)
+        #expect(throws: TestFailure.create) { try b2.create(id: linuxNetworkID, memory: .full) }
+        #expect(e2.requests.last?.arguments == ["machine", "boot", linuxNetworkID.value] && e2.requests.last?.timeout == AppleContainerBackend.creationTimeout)
+        try b2.destroy(linuxNetworkID)
+        #expect(!e2.requests.contains { $0.arguments.starts(with: ["machine", "run"]) })
 
-    @Test
-    func recoveryDoesNotBootAnUnownedGuestOrRequireTheFork() throws {
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: linuxNetworkID.value)), .success(processResult())])
-        let backend = try makeLinuxBackend(containerURL: linuxContainer, executor: executor)
-        #expect(executor.requests.isEmpty)
-        try backend.destroy(linuxNetworkID)
-        #expect(executor.requests.map(\.arguments) == [
-            ["machine", "list", "--quiet"], ["machine", "delete", linuxNetworkID.value],
-        ])
-    }
-
-    @Test
-    func failedHeadlessBootDoesNotRunGuestReadinessOrStopTheListener() throws {
-        let executor = RecordingProcessExecutor(outcomes: [
-            .success(processResult()), .success(linuxInspection(id: linuxNetworkID)),
-            .failure(TestFailure.create), .success(processResult(stdout: linuxNetworkID.value)), .success(processResult()),
-        ])
-        let backend = try makeLinuxBackend(containerURL: linuxContainer, executor: executor)
-        #expect(throws: TestFailure.create) { try backend.create(id: linuxNetworkID, memory: .full) }
-        #expect(executor.requests.last?.arguments == ["machine", "boot", linuxNetworkID.value])
-        #expect(executor.requests.last?.timeout == AppleContainerBackend.creationTimeout)
-        try backend.destroy(linuxNetworkID)
-        #expect(!executor.requests.contains { $0.arguments.starts(with: ["machine", "run"]) })
-    }
-
-    @Test
-    func forkPreflightChecksCreationAndHeadlessBootExactlyOnce() throws {
-        let executor = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: "--network-socket")), .success(processResult())])
-        try AppleContainerBackend.requireNetworkSupport(containerURL: linuxContainer, executor: executor)
-        #expect(executor.requests.map(\.arguments) == [
-            ["machine", "create", "--help"], ["machine", "boot", "--help"],
-        ])
-        #expect(executor.requests.allSatisfy { $0.timeout == AppleContainerBackend.preflightTimeout })
+        let e3 = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: "--network-socket")), .success(processResult())])
+        try AppleContainerBackend.requireNetworkSupport(containerURL: linuxContainer, executor: e3)
+        #expect(e3.requests.map(\.arguments) == [["machine", "create", "--help"], ["machine", "boot", "--help"]]
+            && e3.requests.allSatisfy { $0.timeout == AppleContainerBackend.preflightTimeout })
     }
 }
