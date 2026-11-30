@@ -157,10 +157,6 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
         ], timeout: 4, outputCapture: .tail(maxBytes: 4096), cancellable: false)
     }
 
-    func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws {
-        try applyResolvedCPUQuota({ cpus }, on: id)
-    }
-
     func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws {
         try quotaLock.withLock {
             let booted = stateLock.withLock { guests[id]?.booted == true }

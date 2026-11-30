@@ -10,6 +10,8 @@ final class ConnectedSlotReservation {
     }
 }
 
+struct PollEligibilityChanged: Error {}
+
 func runConnectedClient(
     checkCancellation: () throws -> Void,
     recover: () throws -> Void,
@@ -23,12 +25,15 @@ func runConnectedClient(
     retrying: (any Error) -> Void,
     available: () -> Bool = { true },
     blocked: () -> Void = {},
+    waitForAdmission: ((() -> Bool) throws -> Void)? = nil,
     paused: () -> Bool = { false },
-    beginAssignment: () -> Bool = { true },
-    beginOfferAssignment: ((ConnectedOffer) -> Bool)? = nil,
+    beginAssignment: (ConnectedOffer) -> Bool = { _ in true },
     finishAssignment: () -> Void = {},
     slotReservation: ConnectedSlotReservation = ConnectedSlotReservation()
 ) throws {
+    func waitForEligibility(while blocked: () -> Bool) throws {
+        if let waitForAdmission { try waitForAdmission(blocked) } else { try wait(1) }
+    }
     func releaseCapacity() {
         slotReservation.release(using: release)
     }
@@ -48,13 +53,17 @@ func runConnectedClient(
     }
     try recoverWithRetry()
     var reportedBlocked = false
+    var cancelledPoll = false
     while true {
         try checkCancellation()
         do {
-            if paused() { try wait(1); continue }
+            if paused() {
+                try waitForEligibility(while: paused)
+                continue
+            }
             guard available() else {
                 if !reportedBlocked { blocked(); reportedBlocked = true }
-                try wait(1)
+                try waitForEligibility { !paused() && !available() }
                 continue
             }
             reportedBlocked = false
@@ -65,7 +74,17 @@ func runConnectedClient(
                 try wait(5)
                 continue
             }
-            guard let offer = try poll() else { try wait(1); continue }
+            let nextOffer: ConnectedOffer?
+            do {
+                nextOffer = try poll()
+            } catch let error as ConnectedRunnerError where cancelledPoll && error.isOverlappingPoll {
+                // The server may still be unwinding the poll we just cancelled.
+                cancelledPoll = false
+                try wait(0.2)
+                continue
+            }
+            cancelledPoll = false
+            guard let offer = nextOffer else { try wait(1); continue }
             // Polling advertises a snapshot, not a reservation. Another slot can win
             // capacity before an offer arrives; decline without accepting credentials.
             guard let reservation = try acquire() else {
@@ -74,7 +93,7 @@ func runConnectedClient(
                 continue
             }
             slotReservation.reservation = reservation
-            guard beginOfferAssignment?(offer) ?? beginAssignment() else {
+            guard beginAssignment(offer) else {
                 releaseCapacity()
                 try decline(offer)
                 try wait(1)
@@ -82,6 +101,9 @@ func runConnectedClient(
             }
             try run(offer, reservation.allocation, releaseCapacity)
             finishAssignment()
+        } catch is PollEligibilityChanged {
+            cancelledPoll = true
+            continue
         } catch {
             if case let RunnerSessionError.operationAndCleanupFailed(operation, cleanup) = error,
                !isCancellation(operation), cleanup.allSatisfy({ isTransientConnectedFailure($0.error) }) {
@@ -95,6 +117,13 @@ func runConnectedClient(
             // Never retry acceptance or execution. Reconcile the recorded assignment first.
             try recoverWithRetry()
         }
+    }
+}
+
+extension ConnectedRunnerError {
+    var isOverlappingPoll: Bool {
+        if case .http(409, _, "one poll per worker slot") = self { return true }
+        return false
     }
 }
 

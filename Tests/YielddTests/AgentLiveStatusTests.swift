@@ -13,8 +13,7 @@ func liveStatusKeepsCleanupActiveAfterMachineCapacityIsReleased() throws {
     let reservation = try #require(try memory.tryAcquire(reserving: RunnerPlatform.linux.memoryReservationBytes))
     let offer = try ConnectedOffer(owner: "01234567-89ab-4def-8123-456789abcdef",
         runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo", platform: "linux", architecture: "arm64")
-    #expect(control.beginAssignment(worker: "linux-0"))
-    control.assign(worker: "linux-0", offer: offer)
+    #expect(control.beginAssignment(worker: "linux-0", offer: offer))
     control.connection(worker: "linux-0", state: .connected, error: nil)
     control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: offer.runner)))
     #expect(control.snapshot.workers.first?.phase == .running)
@@ -99,7 +98,7 @@ func stopRequestReportsStoppingBeforeAssignmentCleanupFinishes() throws {
     defer { try? FileManager.default.removeItem(at: directory) }
     let control = ConnectedAgentControl(directory: directory)
     control.markReady()
-    #expect(control.beginAssignment(worker: "linux-0"))
+    #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     let stop = RunnerPoolStop(shutdownTimeout: 50, onStop: control.stopping)
     stop.request()
     #expect(stop.executionDeadline() != nil)

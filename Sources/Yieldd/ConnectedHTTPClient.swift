@@ -51,8 +51,8 @@ final class ConnectedHTTPClient {
         }
     }
 
-    func poll() throws -> ConnectedOffer? {
-        try request("poll", offer: nil, checkCancellation: checkCancellation) { status, data in
+    func poll(stop: RunnerPoolStop, eligible: () -> Bool = { true }) throws -> ConnectedOffer? {
+        try request("poll", offer: nil, checkCancellation: checkCancellation, pollStop: stop, eligible: eligible) { status, data in
             if status == 204 { return nil }
             let offer = try JSONDecoder().decode(ConnectedOffer.self, from: data)
             guard offer.runnerPlatform == platform, offer.slot == slot else { throw ConnectedRunnerError.invalidOffer }
@@ -75,10 +75,6 @@ final class ConnectedHTTPClient {
         try request("decline", offer: offer, checkCancellation: checkCancellation) { _, _ in }
     }
 
-    func renew(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> Bool {
-        try renewWithMetadata(offer, checkDeadline: checkDeadline).shouldContinue
-    }
-
     func renewWithMetadata(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> ConnectedAuthorizationRenewal {
         struct Authorization: Decodable {
             let `continue`: Bool
@@ -99,12 +95,18 @@ final class ConnectedHTTPClient {
     }
 
     private func request<T>(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void,
+                            pollStop: RunnerPoolStop? = nil, eligible: () -> Bool = { true },
                             read: (Int, Data) throws -> T) throws -> T {
         do {
-            let (status, data) = try performRequest(action, offer: offer, checkCancellation: check)
+            let (status, data) = try performRequest(action, offer: offer, checkCancellation: check, pollStop: pollStop, eligible: eligible)
             let result = try read(status, data)
             connectionChanged(.connected, nil)
             return result
+        } catch let overlap as ConnectedRunnerError where action == "poll" && overlap.isOverlappingPoll {
+            // The slot loop reports this only if it has to enter ordinary retry.
+            throw overlap
+        } catch is PollEligibilityChanged {
+            throw PollEligibilityChanged()
         } catch is DecodingError {
             let error = ConnectedRunnerError.invalidResponse
             connectionChanged(.retrying, describeError(error))
@@ -119,7 +121,8 @@ final class ConnectedHTTPClient {
         }
     }
 
-    private func performRequest(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void) throws -> (Int, Data) {
+    private func performRequest(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void,
+                                pollStop: RunnerPoolStop?, eligible: () -> Bool) throws -> (Int, Data) {
         func checkRequest() throws {
             try check()
             if let deadline = maximumExecutionDeadline(), DispatchTime.now() >= deadline { throw CancellationError() }
@@ -148,9 +151,27 @@ final class ConnectedHTTPClient {
         let task = session.dataTask(with: request)
         task.delegate = response
         defer { task.cancel() }
+        try pollStop?.check()
+        guard eligible() else { throw PollEligibilityChanged() }
         task.resume()
-        while response.completed.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
-            try checkRequest()
+        if let pollStop {
+            try pollStop.withWakeSignal(response.completed) {
+                while !response.finished {
+                    try pollStop.check()
+                    try checkRequest()
+                    if !eligible() {
+                        if response.finished { break }
+                        throw PollEligibilityChanged()
+                    }
+                    let fallback = DispatchTime.now() + 5
+                    _ = response.completed.wait(timeout: min(maximumExecutionDeadline() ?? fallback, fallback))
+                }
+                try pollStop.check()
+            }
+        } else {
+            while response.completed.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+                try checkRequest()
+            }
         }
         try checkRequest()
         let (status, data) = try response.result()
@@ -187,8 +208,11 @@ final class ConnectedHTTPClient {
 
 // URLSession callbacks and the synchronous command share only lock-protected response state.
 private final class ConnectedHTTPResponse: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    let completed = DispatchSemaphore(value: 0)
+    let completed = RunnerWakeSignal()
     private let lock = NSLock()
+    private var didFinish = false
+    var finished: Bool { lock.withLock { didFinish } }
+
     private var data = Data()
     private var status = 0
     private var failure: ConnectedRunnerError?
@@ -220,7 +244,10 @@ private final class ConnectedHTTPResponse: NSObject, URLSessionDataDelegate, @un
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        lock.withLock { if error != nil, failure == nil { failure = .transport } }
+        lock.withLock {
+            if error != nil, failure == nil { failure = .transport }
+            didFinish = true
+        }
         completed.signal()
     }
 

@@ -162,3 +162,26 @@ private enum RunnerPoolTestError: Error {
     case cancellationMissing
     case concurrentStartTimedOut
 }
+
+@Test
+func admissionWakeBetweenPredicateAndSleepIsRetained() throws {
+    let stop = RunnerPoolStop()
+    var calls = 0
+    let start = ContinuousClock.now
+    try stop.wait(for: 5) {
+        calls += 1
+        if calls == 1 { stop.wake(); return true }
+        return false
+    }
+    #expect(calls == 2)
+    #expect(start.duration(to: .now) < .seconds(2))
+}
+
+
+@Test
+func repeatedWakeupsLeaveOnePendingSignal() {
+    let signal = RunnerWakeSignal()
+    for _ in 0..<5 { signal.signal() }
+    #expect(signal.wait(timeout: .now()) == .success)
+    #expect(signal.wait(timeout: .now()) == .timedOut)
+}

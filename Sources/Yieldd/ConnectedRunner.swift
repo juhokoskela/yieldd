@@ -106,7 +106,7 @@ final class ConnectedRunner {
                         }, on: id)
                         if requested { onQuotaApplied() }
                     } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
-                        onWarning("Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps.")
+                        onWarning(unsupportedQuotaMessage(id))
                     } catch {
                         onWarning("Failed to apply initial Linux CPU quota for \(id.value); continuing with default vCPUs: \(describeError(error))")
                     }
@@ -206,4 +206,8 @@ func acknowledgeConnectedRunner(_ offer: ConnectedOffer, complete: (ConnectedOff
     do { try complete(offer) } catch ConnectedRunnerError.http(409, _, _) {
         throw ConnectedRunnerError.registrationReconciliationRequired(offer.runner)
     }
+}
+
+func unsupportedQuotaMessage(_ id: RunnerID) -> String {
+    "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
 }

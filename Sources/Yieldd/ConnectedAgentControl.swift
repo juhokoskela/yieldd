@@ -13,7 +13,7 @@ struct AgentControlSnapshot: Codable, Equatable, Sendable {
     let paused: Bool
     let ready: Bool
     let activeAssignments: Int
-    let recordedAt: Date
+    var recordedAt: Date
     let phase: AgentServicePhase
     let server: String?
     let deviceID: String?
@@ -21,98 +21,27 @@ struct AgentControlSnapshot: Codable, Equatable, Sendable {
     let workers: [AgentWorkerStatus]
     let lastError: AgentReportedError?
 
-    let pauseOnBattery: Bool?
-    let pausedByBattery: Bool?
-    let manuallyPaused: Bool?
+    var pauseOnBattery: Bool? = nil
+    var pausedByBattery: Bool? = nil
+    var manuallyPaused: Bool? = nil
 
-    let admissionReasons: [AgentAdmissionReason]?
-    let pausedUntil: Date?
-    let meetingMode: Bool?
-    let meetingModeUntil: Date?
-    let meetingModeCPUs: Int?
-    let meetingModeConfiguredCPUs: Int?
-    let hostPower: HostPowerStatus?
-    let thermalState: HostThermalState?
+    var admissionReasons: [AgentAdmissionReason]? = nil
+    var pausedUntil: Date? = nil
+    var meetingMode: Bool? = nil
+    var meetingModeUntil: Date? = nil
+    var meetingModeCPUs: Int? = nil
+    var meetingModeConfiguredCPUs: Int? = nil
+    var hostPower: HostPowerStatus? = nil
+    var thermalState: HostThermalState? = nil
 
     var drained: Bool { ready && paused && activeAssignments == 0 }
 
-    init(
-        version: Int,
-        instanceID: UUID,
-        resumeGeneration: UInt64,
-        paused: Bool,
-        ready: Bool,
-        activeAssignments: Int,
-        recordedAt: Date,
-        phase: AgentServicePhase,
-        server: String?,
-        deviceID: String?,
-        memory: RunnerMemoryStatus?,
-        workers: [AgentWorkerStatus],
-        lastError: AgentReportedError?,
-        pauseOnBattery: Bool? = nil,
-        pausedByBattery: Bool? = nil,
-        manuallyPaused: Bool? = nil,
-        admissionReasons: [AgentAdmissionReason]? = nil,
-        pausedUntil: Date? = nil,
-        meetingMode: Bool? = nil,
-        meetingModeUntil: Date? = nil,
-        meetingModeCPUs: Int? = nil,
-        meetingModeConfiguredCPUs: Int? = nil,
-        hostPower: HostPowerStatus? = nil,
-        thermalState: HostThermalState? = nil
-    ) {
-        self.version = version
-        self.instanceID = instanceID
-        self.resumeGeneration = resumeGeneration
-        self.paused = paused
-        self.ready = ready
-        self.activeAssignments = activeAssignments
-        self.recordedAt = recordedAt
-        self.phase = phase
-        self.server = server
-        self.deviceID = deviceID
-        self.memory = memory
-        self.workers = workers
-        self.lastError = lastError
-        self.pauseOnBattery = pauseOnBattery
-        self.pausedByBattery = pausedByBattery
-        self.manuallyPaused = manuallyPaused
-        self.admissionReasons = admissionReasons
-        self.pausedUntil = pausedUntil
-        self.meetingMode = meetingMode
-        self.meetingModeUntil = meetingModeUntil
-        self.meetingModeCPUs = meetingModeCPUs
-        self.meetingModeConfiguredCPUs = meetingModeConfiguredCPUs
-        self.hostPower = hostPower
-        self.thermalState = thermalState
+    func hasVisibleChanges(from previous: AgentControlSnapshot) -> Bool {
+        var sample = self
+        sample.recordedAt = previous.recordedAt
+        return sample != previous
     }
 
-    func hasVisibleChanges(from previous: AgentControlSnapshot) -> Bool {
-        version != previous.version
-            || instanceID != previous.instanceID
-            || resumeGeneration != previous.resumeGeneration
-            || paused != previous.paused
-            || ready != previous.ready
-            || activeAssignments != previous.activeAssignments
-            || phase != previous.phase
-            || server != previous.server
-            || deviceID != previous.deviceID
-            || memory != previous.memory
-            || workers != previous.workers
-            || lastError != previous.lastError
-            || pauseOnBattery != previous.pauseOnBattery
-            || pausedByBattery != previous.pausedByBattery
-            || manuallyPaused != previous.manuallyPaused
-            || admissionReasons != previous.admissionReasons
-            || pausedUntil != previous.pausedUntil
-            || meetingMode != previous.meetingMode
-            || meetingModeUntil != previous.meetingModeUntil
-            || meetingModeCPUs != previous.meetingModeCPUs
-            || meetingModeConfiguredCPUs != previous.meetingModeConfiguredCPUs
-            || hostPower != previous.hostPower
-            || thermalState != previous.thermalState
-    }
 }
 
 struct AgentControlRequest: Codable, Equatable, Sendable {
@@ -256,13 +185,21 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
 
 // The lock serializes admission with pause/meeting/reclaim and owns the assignment set.
 final class ConnectedAgentControl: @unchecked Sendable {
-    static let wakeHoldDownDuration: TimeInterval = ConnectedSleepCoordinator.wakeHoldDownDuration
     static let thermalHoldDownDuration: TimeInterval = 10 * 60
 
     let sleepCoordinator: ConnectedSleepCoordinator
 
     private let lock = NSLock()
-    private let quotaQueue = DispatchQueue(label: "dev.yieldd.agent.quota", qos: .userInitiated)
+    private weak var admissionStop: RunnerPoolStop?
+    private let quotaQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    // A second policy change during a write schedules one more resolution under the guest lock.
+    private enum QuotaWrite { case scheduled, writing, repeatWrite }
+    private var quotaWrites: [String: QuotaWrite] = [:]
     private let policyTimerQueue = DispatchQueue(label: "dev.yieldd.agent.timer")
     private let pauseFile: URL
     private let batteryPolicyFile: URL
@@ -296,20 +233,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private var workers: [String: AgentWorkerStatus] = [:]
     private var lastError: AgentReportedError?
     private var policyObservers: [any NSObjectProtocol] = []
-
-    convenience init(directory: URL, configuration: ConnectedAgentConfiguration? = nil,
-                     usingBattery: @escaping @Sendable () -> Bool) {
-        self.init(
-            directory: directory,
-            configuration: configuration,
-            powerStatus: {
-                HostPowerStatus(source: usingBattery() ? .battery : .ac, batteryPercent: nil, lowPowerMode: false, drainingOnAC: false)
-            },
-            thermalState: { .nominal },
-            isDarkWake: { false },
-            notificationName: nil
-        )
-    }
 
     init(directory: URL, configuration: ConnectedAgentConfiguration? = nil,
          powerStatus: @escaping @Sendable () -> HostPowerStatus = AgentPowerSource.system.status,
@@ -392,6 +315,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
     }
 
+    private var meetingTargetUnlocked: Int {
+        meetingMode && thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+    }
+
     var effectiveLinuxCPUs: Int {
         let thermal = thermalStateProvider()
         return withPolicyLock { syncQuotas, stateChanged in
@@ -403,7 +330,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             if updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true
             }
-            return thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+            return meetingTargetUnlocked
         }
     }
 
@@ -415,7 +342,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             guard assignments.contains(worker) else { return nil }
             if let expectedRunner, workers[worker]?.runner != expectedRunner { return nil }
             if !meetingMode { return AppleContainerBackend.virtualCPUs }
-            return thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+            return meetingTargetUnlocked
         }
     }
 
@@ -445,8 +372,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
         notifyStateChanged()
     }
 
-    func configure(workers slots: [ConnectedWorker], memory: RunnerMemoryAdmission) {
+    func configure(workers slots: [ConnectedWorker], memory: RunnerMemoryAdmission, stop: RunnerPoolStop? = nil) {
         lock.withLock {
+            admissionStop = stop
             self.memory = memory
             precondition(assignments.isEmpty)
             workers = Dictionary(uniqueKeysWithValues: slots.map { worker in
@@ -455,14 +383,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
             })
         }
         notifyStateChanged()
-    }
-
-    func registerSlotHandler(worker: String, handler: AgentSlotControlHandler) {
-        sleepCoordinator.register(worker: worker, handler: handler)
-    }
-
-    func unregisterSlotHandler(worker: String) {
-        sleepCoordinator.unregister(worker: worker)
     }
 
     func recovering(_ leases: [ConnectedLease]) {
@@ -486,18 +406,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
             return true
         }
         if changed { notifyStateChanged() }
-    }
-
-    func assign(worker: String, offer: ConnectedOffer) {
-        lock.withLock {
-            workers[worker]?.phase = .provisioning
-            workers[worker]?.runner = offer.runner
-            workers[worker]?.repository = offer.repository
-            workers[worker]?.jobStartedAt = nil
-            workers[worker]?.workflowRunID = nil
-            workers[worker]?.reclaiming = nil
-        }
-        notifyStateChanged()
     }
 
     func recordSlotFault(_ message: String, worker: String) {
@@ -572,16 +480,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
         notifyStateChanged()
     }
 
-    /// Invoked inside `kIOMessageSystemWillSleep` (strictly <= 1.5s budget before `IOAllowPowerChange`).
-    func handleSystemWillSleep() {
-        sleepCoordinator.handleSystemWillSleep()
-    }
-
-    /// Invoked on `kIOMessageSystemHasPoweredOn` to enforce flap damping before new admissions.
-    func handleSystemDidWake() {
-        sleepCoordinator.handleSystemDidWake()
-    }
-
     func canPoll(platform: RunnerPlatform) -> Bool {
         let power = powerStatus()
         let thermal = thermalStateProvider()
@@ -592,16 +490,15 @@ final class ConnectedAgentControl: @unchecked Sendable {
                                     syncQuotas: &syncQuotas, stateChanged: &stateChanged) else {
                 return false
             }
-            if meetingMode {
-                if platform == .macOS { return false }
-                if assignments.count >= 1 { return false }
-            }
-            return true
+            return admitsUnlocked(platform)
         }
     }
 
-    func beginAssignment(worker: String, platform: RunnerPlatform? = nil, offer: ConnectedOffer? = nil) -> Bool {
-        let resolvedPlatform = platform ?? (worker.hasPrefix("macOS-") ? .macOS : .linux)
+    private func admitsUnlocked(_ platform: RunnerPlatform) -> Bool {
+        !meetingMode || (platform == .linux && assignments.isEmpty)
+    }
+
+    func beginAssignment(worker: String, offer: ConnectedOffer) -> Bool {
         let power = powerStatus()
         let thermal = thermalStateProvider()
         let darkWake = isDarkWakeProvider()
@@ -611,20 +508,12 @@ final class ConnectedAgentControl: @unchecked Sendable {
                                                      syncQuotas: &syncQuotas, stateChanged: &stateChanged) else {
                 return false
             }
-            if meetingMode {
-                // Meeting mode atomically caps total active slots across both platforms to 1 Linux guest.
-                guard resolvedPlatform == .linux, assignments.isEmpty else { return false }
-            }
+            guard admitsUnlocked(offer.runnerPlatform) else { return false }
             precondition(!assignments.contains(worker))
             assignments.insert(worker)
-            if let offer {
-                workers[worker]?.phase = .provisioning
-                workers[worker]?.runner = offer.runner
-                workers[worker]?.repository = offer.repository
-                workers[worker]?.jobStartedAt = nil
-                workers[worker]?.workflowRunID = nil
-                workers[worker]?.reclaiming = nil
-            }
+            workers[worker]?.phase = .provisioning
+            workers[worker]?.runner = offer.runner
+            workers[worker]?.repository = offer.repository
             stateChanged = true
             return true
         }
@@ -641,7 +530,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             workers[worker]?.workflowRunID = nil
             workers[worker]?.reclaiming = nil
         }
-        notifyStateChanged()
+        notifyAdmissionChanged()
     }
 
     func request(_ command: String) throws -> AgentControlSnapshot {
@@ -667,13 +556,18 @@ final class ConnectedAgentControl: @unchecked Sendable {
             // and always flush any timer-expiry quota restores/notifications even if the command threw.
             for action in abortActions { action() }
             if syncQuotas { syncLinuxQuotas() }
-            if stateChanged { notifyStateChanged() }
+            if stateChanged { notifyAdmissionChanged() }
         }
         return try lock.withLock { () throws -> AgentControlSnapshot in
             let now = currentDate()
             let wasMeetingModeBeforeExpiry = meetingMode
             if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true
+            }
+            let originalPause = paused
+            let originalBatteryPolicy = pauseOnBattery
+            defer {
+                if paused != originalPause || pauseOnBattery != originalBatteryPolicy { stateChanged = true }
             }
             switch parsed.action {
             case "pause":
@@ -785,7 +679,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         var stateChanged = false
         defer {
             if syncQuotas { syncLinuxQuotas() }
-            if stateChanged { notifyStateChanged() }
+            if stateChanged { notifyAdmissionChanged() }
         }
         return try lock.withLock {
             try body(&syncQuotas, &stateChanged)
@@ -793,20 +687,29 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     private func syncLinuxQuotas() {
-        let targets: [(worker: String, runner: String?, handler: AgentSlotControlHandler)] = lock.withLock {
-            workers.compactMap { id, status in
-                guard status.platform == .linux, assignments.contains(id),
+        let targets = lock.withLock {
+            workers.compactMap { id, status -> (String, String, AgentSlotControlHandler)? in
+                guard status.platform == .linux, let runner = status.runner, assignments.contains(id),
                       let handler = sleepCoordinator.handler(for: id) else { return nil }
-                return (id, status.runner, handler)
+                if let write = quotaWrites[runner] {
+                    if write == .writing { quotaWrites[runner] = .repeatWrite }
+                    return nil
+                }
+                quotaWrites[runner] = .scheduled
+                return (id, runner, handler)
             }
         }
-        guard !targets.isEmpty else { return }
-        quotaQueue.async { [weak self] in
-            guard let self else { return }
-            for target in targets {
-                target.handler.applyCPUQuota(target.runner) { [weak self] in
-                    self?.resolveLinuxCPUs(worker: target.worker, expectedRunner: target.runner)
-                }
+        for (worker, runner, handler) in targets {
+            quotaQueue.addOperation { [weak self] in
+                guard let self else { return }
+                repeat {
+                    self.lock.withLock { self.quotaWrites[runner] = .writing }
+                    handler.applyCPUQuota(runner) { self.resolveLinuxCPUs(worker: worker, expectedRunner: runner) }
+                } while self.lock.withLock({
+                    if self.quotaWrites[runner] == .repeatWrite { return true }
+                    self.quotaWrites.removeValue(forKey: runner)
+                    return false
+                })
             }
         }
     }
@@ -945,11 +848,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
             thermalCappedToTwo = true
             reschedulePolicyTimerUnlocked(now: now)
         }
-        if !wasCapped && thermalCappedToTwo && meetingMode {
-            syncQuotas = true
-            return true
-        }
-        return !wasCapped && thermalCappedToTwo
+        guard !wasCapped && thermalCappedToTwo else { return false }
+        syncQuotas = true
+        return true
     }
 
     private func admissionReasonsUnlocked(
@@ -1024,6 +925,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if descriptor >= 0 { _ = Darwin.close(descriptor) }
     }
 
+    private func notifyAdmissionChanged() {
+        lock.withLock { admissionStop }?.wake()
+        notifyStateChanged()
+    }
+
     private func notifyStateChanged() {
         guard let stateChangedNotificationName else { return }
         _ = notify_post(stateChangedNotificationName)
@@ -1039,7 +945,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         let battery = (pauseOnBattery || meetingMode) && power.source == .battery
         let effectivePaused = reasons.contains { $0 != .reclaiming }
         let displayedReasons = meetingMode ? (reasons + [.meetingMode]) : reasons
-        let effectiveCPUs = meetingMode && thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+        let effectiveCPUs = meetingTargetUnlocked
         return AgentControlSnapshot(
             version: 1, instanceID: instanceID, resumeGeneration: resumeGeneration,
             paused: effectivePaused, ready: phase == .ready, activeAssignments: assignments.count,

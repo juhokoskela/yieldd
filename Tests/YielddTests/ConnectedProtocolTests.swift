@@ -42,7 +42,7 @@ func connectedSwiftClientUsesGoRouterAcrossPlatformsAndWorkers() throws {
         for slot in 0..<2 {
             let client = ConnectedHTTPClient(server: server, deviceID: "01234567-89ab-4def-8123-456789abcdef",
                 token: String(repeating: "x", count: 32), platform: platform, slot: slot, checkCancellation: {})
-            let offer = try #require(try client.poll())
+            let offer = try #require(try client.poll(stop: RunnerPoolStop()))
             #expect(offer.runnerPlatform == platform && offer.slot == slot)
             #expect(!active.contains { $0.1.owner == offer.owner || $0.1.runner == offer.runner })
             #expect(try client.accept(offer) == "private-jit")
@@ -51,16 +51,16 @@ func connectedSwiftClientUsesGoRouterAcrossPlatformsAndWorkers() throws {
     }
     #expect(active.count == 4)
     for (client, offer) in active {
-        #expect(try client.renew(offer, checkDeadline: {}) == true)
+        #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == true)
     }
     try active[0].0.complete(active[0].1)
-    #expect(try active[0].0.renew(active[0].1, checkDeadline: {}) == false)
+    #expect(try active[0].0.renewWithMetadata(active[0].1, checkDeadline: {}).shouldContinue == false)
     for (client, offer) in active.dropFirst() {
-        #expect(try client.renew(offer, checkDeadline: {}) == true)
+        #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == true)
         try client.complete(offer)
     }
     try active[0].0.complete(active[0].1)
-    let declined = try #require(try active[0].0.poll())
+    let declined = try #require(try active[0].0.poll(stop: RunnerPoolStop()))
     try active[0].0.decline(declined)
     #expect(throws: ConnectedRunnerError.http(410, request: "POST /v1/accept (linux ARM64 slot 0)",
         reason: "offer is no longer available; clean up without starting a runner")) { try active[0].0.accept(declined) }

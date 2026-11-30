@@ -1,45 +1,8 @@
 import Foundation
 
-private func destroyConnectedGuest(
-    store: ConnectedRunnerStore,
-    id: RunnerID,
-    directory: URL,
-    executor: ProcessExecutor,
-    makeCloneStore: ((RunnerCloneKind) throws -> MacOSRunnerCloneStore)?,
-    resolveContainer: () throws -> URL,
-    maximumExecutionDeadline: @escaping () -> DispatchTime?
-) throws {
-    try withConnectedRunnerActivity(id.value) {
-        switch store.platform {
-        case .macOS:
-            try removeMacOSRunnerFiles(id, in: directory, executor: executor, makeCloneStore: makeCloneStore)
-        case .linux:
-            let container = try resolveContainer()
-            try AppleContainerSystem(containerURL: container, executor: executor, stateDirectory: directory).start()
-            try AppleContainerBackend(containerURL: container, executor: executor, stateDirectory: directory,
-                                      maximumExecutionDeadline: maximumExecutionDeadline).destroy(id)
-        }
-    }
-}
-
 /// Single-pass startup recovery: destroys any locally persisted guest machines/clones first
 /// (before calling `loadToken`, so a locked Keychain cannot leave an orphaned container running),
 /// then loads credentials and finishes remote `/v1/complete` acknowledgements for the staged leases.
-@discardableResult
-func recoverConnectedPlatforms(
-    directory: URL, server: URL, deviceID: String, token: String,
-    confirmation: String?, stop: RunnerPoolStop,
-    makeCloneStore: ((RunnerCloneKind) throws -> MacOSRunnerCloneStore)? = nil,
-    resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
-    output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil
-) throws -> String {
-    try recoverConnectedPlatforms(
-        directory: directory, server: server, deviceID: deviceID, loadToken: { token },
-        confirmation: confirmation, stop: stop, makeCloneStore: makeCloneStore,
-        resolveContainer: resolveContainer, output: output, control: control
-    )
-}
-
 @discardableResult
 func recoverConnectedPlatforms(
     directory: URL, server: URL, deviceID: String, loadToken: () throws -> String,
@@ -48,30 +11,51 @@ func recoverConnectedPlatforms(
     resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
     output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil
 ) throws -> String {
-    let leases = ConnectedRunnerStore.all(in: directory).compactMap { try? $0.load() }
-    if !leases.isEmpty {
-        control?.recovering(leases)
-    }
-    typealias Staged = (ConnectedRunnerStore, ConnectedOffer)
-    var staged: [Staged] = []
+    var records: [(ConnectedRunnerStore, ConnectedLease)] = []
     var firstFailure: (any Error)?
-    let executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
     for store in ConnectedRunnerStore.all(in: directory) {
         try stop.check()
         do {
-            guard let lease = try store.load() else { continue }
+            if let lease = try store.load() { records.append((store, lease)) }
+        } catch {
+            firstFailure = firstFailure ?? error
+            output.error(describeError(error))
+        }
+    }
+    if !records.isEmpty { control?.recovering(records.map { $0.1 }) }
+    var staged: [(ConnectedRunnerStore, ConnectedOffer)] = []
+    let executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+    var linux: AppleContainerBackend?
+    func linuxBackend() throws -> AppleContainerBackend {
+        if let linux { return linux }
+        let container = try resolveContainer()
+        try AppleContainerSystem(containerURL: container, executor: executor, stateDirectory: directory).start()
+        let backend = try AppleContainerBackend(containerURL: container, executor: executor, stateDirectory: directory,
+                                                maximumExecutionDeadline: stop.executionDeadline)
+        linux = backend
+        return backend
+    }
+    for (store, lease) in records {
+        try stop.check()
+        do {
             if let confirmation, lease.offer.runner != confirmation { continue }
             try lease.requireRecoveryIdentity(server: server.absoluteString, deviceID: deviceID)
             let id = RunnerID(value: lease.offer.runner)
-            try destroyConnectedGuest(
-                store: store,
-                id: id,
-                directory: directory,
-                executor: executor,
-                makeCloneStore: makeCloneStore,
-                resolveContainer: resolveContainer,
-                maximumExecutionDeadline: stop.executionDeadline
-            )
+            try withConnectedRunnerActivity(id.value) {
+                switch store.platform {
+                case .macOS:
+                    try removeMacOSRunnerFiles(id, in: directory, executor: executor, makeCloneStore: makeCloneStore)
+                case .linux:
+                    let reusingBackend = linux != nil
+                    do {
+                        try linuxBackend().destroy(id)
+                    } catch RunnerStorageError.containerUnavailable where reusingBackend {
+                        linux = nil
+                        try stop.check()
+                        try linuxBackend().destroy(id)
+                    }
+                }
+            }
             staged.append((store, lease.offer))
         } catch is CancellationError {
             throw CancellationError()

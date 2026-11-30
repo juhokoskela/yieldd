@@ -147,16 +147,29 @@ func runConnectedService(
         let cacheSocket = archiveService?.socketURL
         let sleepCoordinator = control?.sleepCoordinator ?? ConnectedSleepCoordinator()
         let powerMonitor = SystemPowerMonitor(
-            onWillSleep: { sleepCoordinator.handleSystemWillSleep() },
-            onDidWake: { sleepCoordinator.handleSystemDidWake() }
+            onWillSleep: {
+                sleepCoordinator.handleSystemWillSleep()
+                stop.wake()
+            },
+            onDidWake: {
+                sleepCoordinator.handleSystemDidWake()
+                if control == nil {
+                    stop.wake()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + ConnectedSleepCoordinator.wakeHoldDownDuration) { [weak stop] in stop?.wake() }
+                }
+            }
         )
         guard powerMonitor.start() else {
             throw SystemPowerMonitorError.registrationFailed
         }
         defer { powerMonitor.stop() }
-        control?.configure(workers: slots, memory: memory)
+        control?.configure(workers: slots, memory: memory, stop: stop)
         control?.markReady()
         if control?.isPaused == true { output.info("Connected agent is paused. New jobs will wait until admission resumes.") }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+        pressure.setEventHandler { stop.wake() }
+        pressure.activate()
+        defer { pressure.cancel() }
         let linuxSetup = ConnectedLinuxSetup()
         try RunnerPool(stop: stop).run(slots: slots) { worker, stop in
             let workerID = worker.id
@@ -167,9 +180,14 @@ func runConnectedService(
             let authorization = ConnectedExecutionAuthorization(
                 renewWithMetadata: client.renewWithMetadata,
                 checkCancellation: stop.check,
-                initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace,
                 onWorkflowRunID: { control?.recordWorkflowRun(worker: workerID, runID: $0) }
             )
+            let waitForAssignment: (TimeInterval) throws -> Void = { seconds in
+                try stop.wait(for: seconds) {
+                    if let failure = authorization.failure { throw failure }
+                    return true
+                }
+            }
             let executor = ProcessExecutor(checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline)
             let network = try RunnerNetwork(stateDirectory: directory, platform: platform, cacheSocket: cacheSocket)
             let backend: any RunnerBackend & Sendable
@@ -201,11 +219,11 @@ func runConnectedService(
                 backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
                     checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline,
-                    dockerReadiness: DockerReadiness(wait: stop.wait, checkCancellation: authorization.check))
+                    dockerReadiness: DockerReadiness(wait: waitForAssignment, checkCancellation: authorization.check))
             case let .macOS(templateURL):
                 backend = try MacOSVirtualizationBackend(stateDirectory: directory, templateURL: templateURL,
                     cloneRootURL: RunnerStorage.cloneRoot(in: directory),
-                    executor: executor, network: network, checkCancellation: authorization.check, wait: stop.wait,
+                    executor: executor, network: network, checkCancellation: authorization.check, wait: waitForAssignment,
                     maximumExecutionDeadline: stop.executionDeadline)
             }
             let store = ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot)
@@ -213,7 +231,7 @@ func runConnectedService(
             var faults = ConnectedSlotFailures()
             let runner = ConnectedRunner(backend: backend, store: store,
                 server: serverURL.absoluteString, deviceID: deviceID, accept: client.accept, complete: client.complete,
-                authorization: authorization, wait: stop.wait, localCache: cacheSocket != nil,
+                authorization: authorization, wait: waitForAssignment, localCache: cacheSocket != nil,
                 stateChanged: {
                     if case .jobStarted = $0 { faults = ConnectedSlotFailures() }
                     control?.session(worker: workerID, state: $0)
@@ -233,7 +251,11 @@ func runConnectedService(
             }
             let quotaLock = runner.quotaLock
             let slotHandler = AgentSlotControlHandler(
-                abort: { reason, expected in authorization.abort(reason: reason, expectedRunner: expected) },
+                abort: { reason, expected in
+                    let aborted = authorization.abort(reason: reason, expectedRunner: expected)
+                    if aborted { stop.wake() }
+                    return aborted
+                },
                 severNetwork: { deadline in
                     if let id = activeRunnerID.withLock({ $0 }) {
                         backend.severNetwork(id, deadline: deadline)
@@ -252,7 +274,7 @@ func runConnectedService(
                             }, on: id)
                             if requested { control?.recordQuotaWarning(nil, worker: workerID, runner: id.value) }
                         } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
-                            let message = "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
+                            let message = unsupportedQuotaMessage(id)
                             output.warning(message)
                             control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
                         } catch AppleContainerBackendError.notReady {
@@ -278,24 +300,37 @@ func runConnectedService(
                 control?.recordSlotFault(message, worker: workerID)
                 output.warning("\(workerID): \(message)")
             }
+            func paused() -> Bool {
+                if let control { return !control.canPoll(platform: platform) }
+                return sleepCoordinator.isPausedForWake() || SystemPowerMonitor.isDarkWake()
+            }
+            func eligible() -> Bool {
+                !paused() && memory.isAvailable(reserving: platform.memoryReservationBytes)
+            }
+            func release(_ reservation: RunnerMemoryReservation) {
+                memory.release(reservation)
+                stop.wake()
+            }
             runner.preStartFailed = { quarantine(for: $0, duringAssignment: true) }
             while true {
                 try stop.check()
                 do {
                     try runConnectedClient(checkCancellation: stop.check, recover: {
                         control?.update(worker: workerID, phase: .recovering)
-                        try runner.recover { slotReservation.release(using: memory.release) }
+                        try runner.recover { slotReservation.release(using: release) }
                         if !quarantined {
                             output.info("Connected \(platform.rawValue) ARM64 slot \(worker.slot) ready. Idle polling reserves no RAM and starts no guest.")
                         }
                     }, acquire: {
-                        try memory.tryAcquire(reserving: platform.memoryReservationBytes)
-                    }, release: memory.release, prepareToPoll: {
+                        let reservation = try memory.tryAcquire(reserving: platform.memoryReservationBytes)
+                        if reservation != nil { stop.wake() }
+                        return reservation
+                    }, release: release, prepareToPoll: {
                         try archiveService?.ensureRunning()
                     }, poll: {
                         control?.update(worker: workerID, phase: .idle)
                         do {
-                            let offer = try client.poll()
+                            let offer = try client.poll(stop: stop, eligible: eligible)
                             if offer == nil { platformBackoff = 5 }
                             return offer
                         } catch {
@@ -307,16 +342,18 @@ func runConnectedService(
                         try runner.run(offer, memory: allocation, releaseCapacity: release)
                         platformBackoff = 5
                     }, wait: stop.wait, retrying: { error in
+                        if (error as? ConnectedRunnerError)?.isOverlappingPoll == true {
+                            control?.connection(worker: workerID, state: .retrying, error: describeError(error))
+                        }
                         output.info("Retrying \(platform.rawValue) slot \(worker.slot) in five seconds: \(describeError(error))")
                     }, available: {
                         memory.isAvailable(reserving: platform.memoryReservationBytes)
                     }, blocked: {
                         control?.update(worker: workerID, phase: .waitingForMemory)
                         output.info("Waiting for host memory for \(platform.rawValue). Local capacity is not being advertised; hosted fallback remains available.")
-                    }, paused: {
-                        if let control { return !control.canPoll(platform: platform) }
-                        return sleepCoordinator.isPausedForWake() || SystemPowerMonitor.isDarkWake()
-                    }, beginOfferAssignment: { offer in
+                    }, waitForAdmission: { blocked in
+                        try stop.wait(for: 5, while: blocked)
+                    }, paused: paused, beginAssignment: { offer in
                         // Register the runner UUID and authorization target BEFORE exposing the slot
                         // as active so a concurrent sleep or reclaim can never be dropped.
                         let id = RunnerID(value: offer.runner)
@@ -324,7 +361,7 @@ func runConnectedService(
                         authorization.prepare(runner: offer.runner)
                         let admitted: Bool
                         if let control {
-                            admitted = control.beginAssignment(worker: workerID, platform: platform, offer: offer)
+                            admitted = control.beginAssignment(worker: workerID, offer: offer)
                         } else {
                             admitted = !SystemPowerMonitor.isDarkWake() && sleepCoordinator.beginAssignment()
                         }
@@ -350,7 +387,7 @@ func runConnectedService(
                     // Release capacity only when store.load() succeeds and confirms no persisted lease.
                     do {
                         if try store.load() == nil {
-                            slotReservation.release(using: memory.release)
+                            slotReservation.release(using: release)
                             authorization.stop()
                             activeRunnerID.withLock { $0 = nil }
                             control?.finishAssignment(worker: workerID)

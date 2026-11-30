@@ -9,18 +9,45 @@ import notify
 func powerSourceReadsOnlyOnStartupAndPowerChanges() async throws {
     let notification = "dev.yieldd.test.power." + UUID().uuidString
     let reads = Mutex(0)
-    let source = AgentPowerSource(notification: notification) {
-        reads.withLock { $0 += 1; return $0 > 1 }
+    let source = AgentPowerSource(notifications: [notification], refreshTTL: nil) {
+        testPowerStatus(onBattery: reads.withLock { $0 += 1; return $0 > 1 })
     }
-    for _ in 0..<100 { #expect(!source.onBattery()) }
+    for _ in 0..<100 { #expect(source.status().source != .battery) }
     #expect(reads.withLock { $0 } == 1)
     try #require(notify_post(notification) == NOTIFY_STATUS_OK)
     let deadline = ContinuousClock.now + .seconds(2)
-    while !source.onBattery() && ContinuousClock.now < deadline {
+    while source.status().source != .battery && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(5))
     }
-    #expect(source.onBattery())
+    #expect(source.status().source == .battery)
     #expect(reads.withLock { $0 } == 2)
+}
+
+@Test
+func willSleepCanFinishWhileAnotherThreadHoldsThePolicyLock() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let blockNext = Mutex(false)
+    let inPolicy = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let slept = DispatchSemaphore(value: 0)
+    let control = ConnectedAgentControl(directory: fixture.directory, currentDate: {
+        let block = blockNext.withLock { value in defer { value = false }; return value }
+        if block {
+            inPolicy.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        return Date()
+    }, notificationName: nil)
+    blockNext.withLock { $0 = true }
+    DispatchQueue.global().async { control.recordError("test") }
+    defer { release.signal() }
+    try #require(inPolicy.wait(timeout: .now() + 2) == .success)
+    DispatchQueue.global().async {
+        control.sleepCoordinator.handleSystemWillSleep()
+        slept.signal()
+    }
+    #expect(slept.wait(timeout: .now() + 1) == .success)
 }
 
 @Test
@@ -28,15 +55,15 @@ func batteryPolicyGatesNewAssignmentsAndPreservesManualPause() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
     let battery = Mutex(false)
-    let control = ConnectedAgentControl(directory: fixture.directory, usingBattery: { battery.withLock { $0 } })
+    let control = ConnectedAgentControl(directory: fixture.directory, powerStatus: { testPowerStatus(onBattery: battery.withLock { $0 }) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     control.markReady()
-    #expect(control.beginAssignment(worker: "macos-0"))
+    #expect(control.beginAssignment(worker: "macos-0", offer: controlOffer(.macOS, slot: 0)))
     #expect(try control.request("pause-on-battery").pauseOnBattery == true)
     battery.withLock { $0 = true }
-    #expect(!control.beginAssignment(worker: "linux-0"))
+    #expect(!control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     #expect(control.snapshot.activeAssignments == 1)
     #expect(control.snapshot.pausedByBattery == true)
-    let relaunched = ConnectedAgentControl(directory: fixture.directory, usingBattery: { true })
+    let relaunched = ConnectedAgentControl(directory: fixture.directory, powerStatus: { testPowerStatus(onBattery: true) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     #expect(relaunched.isPaused)
     _ = try control.request("pause")
     battery.withLock { $0 = false }
@@ -44,7 +71,7 @@ func batteryPolicyGatesNewAssignmentsAndPreservesManualPause() throws {
     #expect(try !control.request("resume").paused)
     battery.withLock { $0 = true }
     #expect(try !control.request("allow-on-battery").paused)
-    #expect(control.beginAssignment(worker: "linux-0"))
+    #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
 }
 
 @MainActor @Test
@@ -52,7 +79,7 @@ func companionCanPauseManuallyWhileBatteryPolicyIsActive() async throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
     let battery = Mutex(true)
-    let control = ConnectedAgentControl(directory: fixture.directory, usingBattery: { battery.withLock { $0 } })
+    let control = ConnectedAgentControl(directory: fixture.directory, powerStatus: { testPowerStatus(onBattery: battery.withLock { $0 }) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     _ = try control.request("pause-on-battery")
     let model = CompanionModel { try control.request($0) }
     await model.update()
@@ -89,13 +116,13 @@ func batteryPreferenceFollowsMarkerAfterDirectorySyncFailure() throws {
     defer { fixture.remove() }
     let alias = fixture.directory.appendingPathComponent("alias")
     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.directory)
-    let control = ConnectedAgentControl(directory: alias, usingBattery: { true })
+    let control = ConnectedAgentControl(directory: alias, powerStatus: { testPowerStatus(onBattery: true) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     for (command, expected) in [("pause-on-battery", true), ("allow-on-battery", false)] {
         // The marker operation succeeds through the alias. Directory sync rejects a symlink.
         #expect(throws: POSIXError.self) { try control.request(command) }
         #expect(control.isPaused == expected)
-        #expect(ConnectedAgentControl(directory: fixture.directory, usingBattery: { true }).isPaused == expected)
-        let restarted = ConnectedAgentControl(directory: alias, usingBattery: { true })
+        #expect(ConnectedAgentControl(directory: fixture.directory, powerStatus: { testPowerStatus(onBattery: true) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil).isPaused == expected)
+        let restarted = ConnectedAgentControl(directory: alias, powerStatus: { testPowerStatus(onBattery: true) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
         #expect(throws: POSIXError.self) { try restarted.request(command) }
         #expect(throws: POSIXError.self) { try control.request(command) }
     }
@@ -200,9 +227,9 @@ func connectedPauseSerializesAdmissionAndDrainsOnlyAfterCleanup() throws {
     control.markReady()
     #expect(control.snapshot.drained)
     _ = try control.request("resume")
-    #expect(control.beginAssignment(worker: "linux-0"))
+    #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     #expect(try !control.request("pause").drained)
-    #expect(!control.beginAssignment(worker: "linux-1"))
+    #expect(!control.beginAssignment(worker: "linux-1", offer: controlOffer(.linux, slot: 1)))
     #expect(control.snapshot.activeAssignments == 1)
     control.finishAssignment(worker: "linux-0")
     #expect(control.snapshot.drained)
@@ -242,7 +269,7 @@ func connectedClientDeclinesAnOfferReceivedDuringPauseWithoutAcceptingIt() throw
             poll: { _ = try fixture.control.request("pause"); return offer },
             decline: { _ in declined = true }, run: { _, _, _ in Issue.record("Paused offer must not execute") },
             wait: { _ in }, retrying: { _ in }, paused: { fixture.control.snapshot.paused },
-            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0") },
+            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0", offer: $0) },
             finishAssignment: { fixture.control.finishAssignment(worker: "linux-0") })
     }
     #expect(declined && released && fixture.control.snapshot.drained)
@@ -295,7 +322,7 @@ func connectedDrainWaitsForRetryingCleanupBeforeReleasingAssignment(combined: Bo
                 }
                 throw ConnectedRunnerError.transport
             }, wait: { _ in }, retrying: { _ in }, paused: { fixture.control.snapshot.paused },
-            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0") },
+            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0", offer: $0) },
             finishAssignment: { fixture.control.finishAssignment(worker: "linux-0") })
     }
     #expect(attempts == 2)
@@ -307,7 +334,7 @@ func drainDetectsResumePauseRaceAndAgentRestart(restart: Bool) throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
     fixture.control.markReady()
-    #expect(fixture.control.beginAssignment(worker: "linux-0"))
+    #expect(fixture.control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     var current = fixture.control
     #expect(throws: AgentControlError.self) {
         try waitForAgentDrain(request: { try current.request($0) }, wait: {
@@ -328,7 +355,7 @@ func timedPauseInterruptsDrainEvenIfCleanupJustFinished(restoreIndefinitePause: 
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
     fixture.control.markReady()
-    #expect(fixture.control.beginAssignment(worker: "linux-0"))
+    #expect(fixture.control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     #expect(throws: AgentControlError.self) {
         try waitForAgentDrain(request: fixture.control.request, wait: {
             _ = try fixture.control.request(AgentControlRequest(action: "pause", durationSeconds: 60).encodedCommand())
@@ -368,7 +395,7 @@ func connectedDrainCompletesAfterASuccessfulAssignmentAndCleanup() throws {
                 release()
                 #expect(!fixture.control.snapshot.drained)
             }, wait: { _ in }, retrying: { _ in }, paused: { fixture.control.snapshot.paused },
-            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0") }, finishAssignment: {
+            beginAssignment: { fixture.control.beginAssignment(worker: "linux-0", offer: $0) }, finishAssignment: {
                 if fixture.control.snapshot.activeAssignments > 0 { finished = true }
                 fixture.control.finishAssignment(worker: "linux-0")
             })
@@ -409,7 +436,7 @@ func companionControlsTheAgentOverXPCAndRecoversFromLostContact() async throws {
     await model.update()
     #expect(model.snapshot?.ready == true && model.error == nil)
     #expect(model.idleRefreshInterval == .seconds(30))
-    #expect(fixture.control.beginAssignment(worker: "linux-0"))
+    #expect(fixture.control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
     await model.update()
     #expect(model.idleRefreshInterval == .seconds(5))
     fixture.control.finishAssignment(worker: "linux-0")
@@ -429,7 +456,7 @@ func quarantineSummaryPreservesHealthySiblingAvailability() throws {
     let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
     let workers = connectedWorkers(backends: [.unavailable(.macOS, reason: "template missing"), .linux(containerURL: fixture.directory)],
         memory: mem, report: { _, _ in })
-    let control = ConnectedAgentControl(directory: fixture.directory, usingBattery: { false })
+    let control = ConnectedAgentControl(directory: fixture.directory, powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     control.configure(workers: workers, memory: mem)
     control.markReady()
     let mac = try #require(workers.first { $0.backend.platform == .macOS })
@@ -440,4 +467,14 @@ func quarantineSummaryPreservesHealthySiblingAvailability() throws {
     }
     #expect(control.snapshot.ready)
     #expect(control.snapshot.admissionSummary == "No eligible workers available")
+}
+
+func controlOffer(_ platform: RunnerPlatform, slot: Int) -> ConnectedOffer {
+    try! ConnectedOffer(owner: "01234567-89ab-4def-8123-456789abcdef",
+        runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo",
+        platform: platform.rawValue.lowercased(), architecture: "arm64", slot: slot)
+}
+
+func testPowerStatus(onBattery: Bool) -> HostPowerStatus {
+    HostPowerStatus(source: onBattery ? .battery : .ac, batteryPercent: nil, lowPowerMode: false, drainingOnAC: false)
 }
