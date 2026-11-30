@@ -401,7 +401,8 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		return false, err
 	}
 	a.logger.Info("Local offer expired; using hosted fallback", "runner", l.Name, "device", a.state.Config.DeviceID, "offer_age", time.Since(l.Created))
-	return false, a.provisionHosted(ctx)
+	err = a.provisionHosted(ctx)
+	return a.lease == nil && err == nil, err
 }
 
 func (a *assignment) saveLocal(local *localLease) error {
