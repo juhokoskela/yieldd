@@ -380,19 +380,25 @@ final class ConnectedLinuxSetup: @unchecked Sendable {
         try lock.withLock {
             if let result { return try result.get() }
             var delay: TimeInterval = 5
+            var startRejections = 0
             while true {
                 do {
                     try start()
                     result = .success(())
                     return
                 } catch {
-                    let transient: Bool = switch error {
-                    case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
-                         ProcessExecutionError.timedOut: true
-                    case let ProcessExecutionError.nonZeroExit(request, _): request.arguments.starts(with: ["system", "start"])
-                    default: false
+                    let retry: Bool
+                    switch error {
+                    case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable, ProcessExecutionError.timedOut:
+                        startRejections = 0
+                        retry = true
+                    case let ProcessExecutionError.nonZeroExit(request, _) where request.arguments.starts(with: ["system", "start"]):
+                        startRejections += 1
+                        retry = startRejections < 3
+                    default:
+                        retry = false
                     }
-                    guard transient else {
+                    guard retry else {
                         result = .failure(error)
                         throw error
                     }

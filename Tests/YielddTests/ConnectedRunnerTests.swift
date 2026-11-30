@@ -1376,3 +1376,21 @@ func transientLinuxSetupRetriesAndSharesSuccessfulInitialization() throws {
     #expect(attempts == 2)
     #expect(delays == [5])
 }
+
+@Test
+func repeatedContainerStartRejectionsDisableLinuxAfterBoundedRetries() {
+    let setup = ConnectedLinuxSetup()
+    var delays: [TimeInterval] = []
+    var attempts = 0
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/test/container"), arguments: ["system", "start"])
+    for _ in 0..<2 {
+        #expect(throws: ProcessExecutionError.self) {
+            try setup.prepare(wait: { delays.append($0) }, retrying: { _ in }) {
+                attempts += 1
+                throw ProcessExecutionError.nonZeroExit(request: request, result: processResult(status: 1))
+            }
+        }
+    }
+    #expect(attempts == 3)
+    #expect(delays == [5, 10])
+}
