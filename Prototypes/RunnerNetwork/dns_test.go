@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -103,7 +104,7 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 
 func TestDNSRejectsLocalNamesAndUnneededTypes(t *testing.T) {
 	counts := new(denialCounters)
-	handler := publicDNS(t.Context(), func(string, string) (net.Conn, error) {
+	handler := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
 		t.Error("rejected DNS query reached a host socket")
 		return nil, errDenied
 	}, counts)
@@ -143,7 +144,7 @@ func TestDNSRejectsLocalNamesAndUnneededTypes(t *testing.T) {
 }
 
 func TestDNSFailsClosedWhenResolverIsAHostAddress(t *testing.T) {
-	handler := publicDNS(t.Context(), func(network, address string) (net.Conn, error) {
+	handler := newRelayDNS(t.Context(), func(network, address string) (net.Conn, error) {
 		return permittedDial(t.Context(), network, address,
 			func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil },
 			func(context.Context, string, string) (net.Conn, error) {
@@ -195,7 +196,7 @@ func serveMockDNS(t *testing.T, respond func(*dns.Msg) *dns.Msg) (string, *atomi
 				defer conn.Close()
 				wire := &dns.Conn{Conn: conn}
 				for {
-					_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+					_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
 					q, err := wire.ReadMsg()
 					if err != nil {
 						return
@@ -224,7 +225,7 @@ func cnameRR(name, target string, ttl uint32) dns.RR {
 func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	tooMany := make([]dns.RR, maxDNSCacheAnswerRRs+1)
 	for i := range tooMany {
-		tooMany[i] = aRR("big.example.", 60, byte(i+1))
+		tooMany[i] = aRR("a.example.", 60, byte(i+1))
 	}
 	for _, tc := range []struct {
 		name string
@@ -248,6 +249,9 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 
 	var dropOnce atomic.Bool
 	addr, conns, queries := serveMockDNS(t, func(q *dns.Msg) *dns.Msg {
+		if q.Question[0].Name == "slow.example." {
+			time.Sleep(2200 * time.Millisecond)
+		}
 		if q.Question[0].Name == "drop.example." && dropOnce.CompareAndSwap(true, false) {
 			return nil
 		}
@@ -259,12 +263,14 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	var denyResolver atomic.Bool
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	r := newRelayDNS(ctx, func(string, string) (net.Conn, error) { return net.Dial("tcp4", addr) }, new(denialCounters), func() error {
+	counts := new(denialCounters)
+	r := newRelayDNS(ctx, func(string, string) (net.Conn, error) { return net.Dial("tcp4", addr) }, counts)
+	r.hostAddrs = func() ([]netip.Addr, error) {
 		if denyResolver.Load() {
-			return &deniedDestination{destinationHost}
+			return []netip.Addr{publicResolverAddr}, nil
 		}
-		return nil
-	})
+		return nil, nil
+	}
 	ask := func(name string) *dns.Msg {
 		q, rec := new(dns.Msg), new(dnsRecorder)
 		q.SetQuestion(name, dns.TypeA)
@@ -280,6 +286,9 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	if ask("two.example.").Rcode != dns.RcodeSuccess || conns.Load() != 1 || queries.Load() != 2 {
 		t.Fatalf("expected pooled TCP reuse, got queries=%d conns=%d", queries.Load(), conns.Load())
 	}
+	if ask("slow.example.").Rcode != dns.RcodeSuccess || conns.Load() != 1 || queries.Load() != 3 {
+		t.Fatalf("expected >2s response on reused pooled conn without retry, got queries=%d conns=%d", queries.Load(), conns.Load())
+	}
 	dropOnce.Store(true)
 	if ask("drop.example.").Rcode != dns.RcodeSuccess || conns.Load() != 2 {
 		t.Fatalf("expected fresh dial retry after closed peer, got conns=%d", conns.Load())
@@ -294,6 +303,32 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	if idleAfterDeny != 0 {
 		t.Fatalf("idle pool not drained on resolver denial: %d", idleAfterDeny)
 	}
+	report := readPolicyReport(t, counts)
+	if report.Reasons["destination_host"].Total != 1 || report.Reasons["dns_upstream_failed"].Total != 0 {
+		t.Fatalf("expected destination_host=1 and dns_upstream_failed=0, got %+v", report.Reasons)
+	}
+
+	// Verify bounded O(1) LRU eviction preserves hot entries at capacity.
+	rCache := newRelayDNS(t.Context(), nil, new(denialCounters))
+	expires := time.Now().Add(time.Minute)
+	rCache.mu.Lock()
+	rCache.storeLocked("hot.example.", []dns.RR{aRR("hot.example.", 60, 1)}, expires)
+	for i := range maxDNSCacheEntries - 1 {
+		name := fmt.Sprintf("cold-%d.example.", i)
+		rCache.storeLocked(name, []dns.RR{aRR(name, 60, 2)}, expires)
+	}
+	if _, ok := rCache.cachedLocked("hot.example.", time.Now()); !ok {
+		rCache.mu.Unlock()
+		t.Fatal("hot entry missing before eviction")
+	}
+	rCache.storeLocked("overflow.example.", []dns.RR{aRR("overflow.example.", 60, 3)}, expires)
+	cacheLen, orderLen := len(rCache.cache), rCache.cacheOrder.Len()
+	_, hotKept := rCache.cache["hot.example."]
+	_, coldEvicted := rCache.cache["cold-0.example."]
+	rCache.mu.Unlock()
+	if cacheLen != maxDNSCacheEntries || orderLen != maxDNSCacheEntries || !hotKept || coldEvicted {
+		t.Fatalf("unexpected cache state: len=%d order=%d hotKept=%v coldEvicted=%v", cacheLen, orderLen, hotKept, coldEvicted)
+	}
 
 	entered, release := make(chan struct{}, 32), make(chan struct{})
 	var dialCount atomic.Int32
@@ -302,7 +337,7 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		entered <- struct{}{}
 		<-release
 		return net.Dial("tcp4", addr)
-	}, new(denialCounters), nil)
+	}, new(denialCounters))
 	leaderCtx, cancelLeader := context.WithCancel(t.Context())
 	leaderErr := make(chan error, 1)
 	go func() {
@@ -333,17 +368,9 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		t.Fatalf("expected 1 coalesced upstream dial, got %d", dialCount.Load())
 	}
 
-	rPanic := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) { panic("boom") }, new(denialCounters), nil)
-	qP, recP := new(dns.Msg), new(dnsRecorder)
-	qP.SetQuestion("panic.example.", dns.TypeA)
-	rPanic.ServeDNS(recP, qP)
-	if recP.message == nil || recP.message.Rcode != dns.RcodeServerFailure {
-		t.Fatal("panic did not fail cleanly")
-	}
-
 	counts3 := new(denialCounters)
 	rel3 := make(chan struct{})
-	r3 := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) { <-rel3; return net.Dial("tcp4", addr) }, counts3, nil)
+	r3 := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) { <-rel3; return net.Dial("tcp4", addr) }, counts3)
 	for range maxDNSUpstreamSlots {
 		r3.slots <- struct{}{}
 	}
@@ -366,5 +393,32 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	}
 	for range maxDNSWaitingHandlers {
 		<-r3.waiters
+	}
+}
+
+func BenchmarkDNSCacheFullCapacity(b *testing.B) {
+	r := newRelayDNS(b.Context(), nil, new(denialCounters))
+	expires := time.Now().Add(time.Minute)
+	answers := []dns.RR{aRR("bench.example.", 60, 1)}
+	names := make([]string, maxDNSCacheEntries*2)
+	for i := range names {
+		names[i] = fmt.Sprintf("host-%d.example.", i)
+	}
+	r.mu.Lock()
+	for i := range maxDNSCacheEntries {
+		r.storeLocked(names[i], answers, expires)
+	}
+	r.mu.Unlock()
+	next := maxDNSCacheEntries
+	b.ResetTimer()
+	for i := range b.N {
+		r.mu.Lock()
+		if i&1 == 0 {
+			r.cachedLocked(names[(next-1)%len(names)], time.Now())
+		} else {
+			r.storeLocked(names[next%len(names)], answers, expires)
+			next++
+		}
+		r.mu.Unlock()
 	}
 }

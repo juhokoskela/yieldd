@@ -78,7 +78,7 @@ func testNetwork(t *testing.T, dial func(string, string) (net.Conn, error)) (*st
 	}
 	s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFrom4([4]byte{192, 168, 127, 1}), NIC: 1}})
 	counts := new(denialCounters)
-	v, err := newRelayNetwork(ctx, dial, counts)
+	v, err := newRelayNetwork(dial, newRelayDNS(ctx, dial, counts))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,11 +204,16 @@ func TestPacketsReachPolicyAndCannotDialHost(t *testing.T) {
 	}
 }
 
+func testOutboundDial(ctx context.Context, counts *denialCounters) func(string, string) (net.Conn, error) {
+	dial := outboundDialContext(counts)
+	return func(network, address string) (net.Conn, error) { return dial(ctx, network, address) }
+}
+
 func TestHostCanConnectIntoGuest(t *testing.T) {
 	if runInRelayProcess(t) {
 		return
 	}
-	s, v := testNetwork(t, outboundDial(t.Context(), new(denialCounters)))
+	s, v := testNetwork(t, testOutboundDial(t.Context(), new(denialCounters)))
 	listener, err := gonet.ListenTCP(s, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 168, 127, 2}), Port: 22}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +247,7 @@ func TestGuestUDPToPrivateDestinationIsDenied(t *testing.T) {
 	}
 	decisions := make(chan error, 1)
 	s, _ := testNetwork(t, func(network, address string) (net.Conn, error) {
-		conn, err := outboundDial(t.Context(), new(denialCounters))(network, address)
+		conn, err := testOutboundDial(t.Context(), new(denialCounters))(network, address)
 		select {
 		case decisions <- err:
 		default:
@@ -274,7 +279,7 @@ func TestPublicHTTPS(t *testing.T) {
 	if runInRelayProcess(t) {
 		return
 	}
-	s, _ := testNetwork(t, outboundDial(t.Context(), new(denialCounters)))
+	s, _ := testNetwork(t, testOutboundDial(t.Context(), new(denialCounters)))
 	dnsConn, err := gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 168, 127, 1}), Port: 53}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +351,8 @@ func TestAcceptVfkitRawEthernetFirstFrameAndTCPBurst(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	counts := new(denialCounters)
-	v, err := newRelayNetwork(ctx, outboundDial(ctx, counts), counts)
+	dial := testOutboundDial(ctx, counts)
+	v, err := newRelayNetwork(dial, newRelayDNS(ctx, dial, counts))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -60,7 +60,7 @@ func decodePolicyReports(t *testing.T, output []byte) policyReport {
 func TestDiagnosticsIdentifyRelayAndSeparateRepeatedQuestionsByInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		counts := &denialCounters{identity: relayIdentity{Runner: "yieldd-test", Platform: "macos"}, reportedAt: time.Now()}
-		handler := publicDNS(t.Context(), func(string, string) (net.Conn, error) {
+		handler := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
 			t.Error("local query reached resolver")
 			return nil, errDenied
 		}, counts)
@@ -92,7 +92,7 @@ func TestFrameTrafficDoesNotConsumeDNSRepeatTracking(t *testing.T) {
 	for i := range 300 {
 		counts.record(frameProtocol, []byte(fmt.Sprint(i)))
 	}
-	handler := publicDNS(t.Context(), nil, counts)
+	handler := newRelayDNS(t.Context(), nil, counts)
 	query := new(dns.Msg)
 	query.SetQuestion("printer.local.", dns.TypeA)
 	for range 50 {
@@ -106,7 +106,7 @@ func TestFrameTrafficDoesNotConsumeDNSRepeatTracking(t *testing.T) {
 
 func TestDNSPolicyDenialIsNotAnUpstreamFailure(t *testing.T) {
 	counts := new(denialCounters)
-	handler := publicDNS(t.Context(), func(string, string) (net.Conn, error) {
+	handler := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
 		counts.record(destinationHost, []byte(publicResolver))
 		return nil, &deniedDestination{destinationHost}
 	}, counts)
@@ -141,7 +141,7 @@ func TestDNSSaturationAndUpstreamFailuresAreSeparateFromPolicyRefusals(t *testin
 	var once sync.Once
 	var pending sync.WaitGroup
 	defer func() { once.Do(func() { close(release) }); pending.Wait() }()
-	handler := publicDNS(t.Context(), func(string, string) (net.Conn, error) {
+	handler := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
 		entered <- struct{}{}
 		<-release
 		return nil, errors.New("upstream unavailable")

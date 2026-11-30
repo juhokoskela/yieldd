@@ -1,10 +1,10 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -24,17 +24,16 @@ const (
 	maxIdleDNSConns       = 4
 	maxIdleDNSConnAge     = 8 * time.Second
 	maxDNSConnLifetime    = 60 * time.Second
-	reusedDNSQueryTimeout = 2 * time.Second
-	freshDNSQueryTimeout  = 5 * time.Second
+	dnsQueryTimeout       = 5 * time.Second
 	maxRFC2181TTL         = 0x7fffffff
 )
 
 var publicResolverAddr = netip.MustParseAddr("1.1.1.1")
 
 type dnsCacheEntry struct {
-	rcode   int
 	answers []dns.RR
 	expires time.Time
+	elem    *list.Element
 }
 
 type dnsInflightCall struct {
@@ -49,37 +48,47 @@ type pooledDNSConn struct {
 	createdAt, idleSince time.Time
 }
 
-type relayDNS struct {
-	ctx              context.Context
-	dial             func(string, string) (net.Conn, error)
-	counts           *denialCounters
-	validateResolver func() error
-	slots, waiters   chan struct{}
-	client           *dns.Client
-	mu               sync.Mutex
-	cache            map[string]dnsCacheEntry
-	inflight         map[string]*dnsInflightCall
-	poolMu           sync.Mutex
-	idleConns        []pooledDNSConn
-	cleanupSet       bool
-	closed           bool
-}
-
-func newRelayDNS(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters, validateResolver func() error) *relayDNS {
-	return &relayDNS{
-		ctx: ctx, dial: dial, counts: counts, validateResolver: validateResolver,
-		slots:    make(chan struct{}, maxDNSUpstreamSlots),
-		waiters:  make(chan struct{}, maxDNSWaitingHandlers),
-		client:   &dns.Client{Timeout: freshDNSQueryTimeout},
-		cache:    make(map[string]dnsCacheEntry),
-		inflight: make(map[string]*dnsInflightCall),
-	}
-}
-
 // Forward DNS directly so host search domains, hosts files, VPN resolvers, and
 // mDNS are never consulted. Public DNS is still an Internet egress channel.
-func publicDNS(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters) dns.Handler {
-	return newRelayDNS(ctx, dial, counts, nil)
+type relayDNS struct {
+	ctx            context.Context
+	dial           func(string, string) (net.Conn, error)
+	counts         *denialCounters
+	hostAddrs      func() ([]netip.Addr, error)
+	slots, waiters chan struct{}
+	client         *dns.Client
+	mu             sync.Mutex
+	cache          map[string]dnsCacheEntry
+	cacheOrder     *list.List
+	inflight       map[string]*dnsInflightCall
+	poolMu         sync.Mutex
+	idleConns      []pooledDNSConn
+}
+
+func newRelayDNS(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters) *relayDNS {
+	r := &relayDNS{
+		ctx:        ctx,
+		dial:       dial,
+		counts:     counts,
+		hostAddrs:  hostAddresses,
+		slots:      make(chan struct{}, maxDNSUpstreamSlots),
+		waiters:    make(chan struct{}, maxDNSWaitingHandlers),
+		client:     &dns.Client{Timeout: dnsQueryTimeout},
+		cache:      make(map[string]dnsCacheEntry),
+		cacheOrder: list.New(),
+		inflight:   make(map[string]*dnsInflightCall),
+	}
+	context.AfterFunc(ctx, r.drainIdleConns)
+	return r
+}
+
+func (r *relayDNS) validateResolver() error {
+	err := checkHostAddress(publicResolverAddr, r.hostAddrs)
+	var denied *deniedDestination
+	if errors.As(err, &denied) {
+		r.counts.record(denied.reason, []byte("tcp "+publicResolver))
+	}
+	return err
 }
 
 func (r *relayDNS) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
@@ -92,21 +101,23 @@ func (r *relayDNS) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
 		}
 		_ = w.WriteMsg(response)
 	}()
-	var signature []byte
-	refuse := func(reason denialReason) { response.Rcode = dns.RcodeRefused; r.counts.record(reason, signature) }
 	if request.Opcode != dns.OpcodeQuery || len(request.Question) != 1 {
-		signature = []byte{byte(request.Opcode)}
-		refuse(dnsMalformed)
+		response.Rcode = dns.RcodeRefused
+		r.counts.record(dnsMalformed, []byte{byte(request.Opcode)})
 		return
 	}
 	question := request.Question[0]
 	name := strings.ToLower(question.Name)
-	// Ignore transaction IDs and case when tracking repeated questions.
-	signature = make([]byte, 0, len(name)+5)
-	signature = append(signature, name...)
-	signature = append(signature, 0)
-	signature = binary.BigEndian.AppendUint16(signature, question.Qtype)
-	signature = binary.BigEndian.AppendUint16(signature, question.Qclass)
+	record := func(reason denialReason) {
+		// Ignore transaction IDs and case when tracking repeated questions.
+		signature := make([]byte, 0, len(name)+5)
+		signature = append(signature, name...)
+		signature = append(signature, 0)
+		signature = binary.BigEndian.AppendUint16(signature, question.Qtype)
+		signature = binary.BigEndian.AppendUint16(signature, question.Qclass)
+		r.counts.record(reason, signature)
+	}
+	refuse := func(reason denialReason) { response.Rcode = dns.RcodeRefused; record(reason) }
 	if question.Qclass != dns.ClassINET || !dns.IsFqdn(name) {
 		refuse(dnsMalformed)
 		return
@@ -125,74 +136,65 @@ func (r *relayDNS) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
 	if question.Qtype == dns.TypeAAAA {
 		return
 	}
-	rcode, answers, saturated, err := r.lookupGuestA(r.ctx, name, question.Name)
+	rcode, answers, saturated, err := r.lookupA(r.ctx, name, true)
 	if saturated {
 		response.Rcode = dns.RcodeServerFailure
-		r.counts.record(dnsSaturated, signature)
+		record(dnsSaturated)
 		return
 	}
 	if err != nil {
 		response.Rcode = dns.RcodeServerFailure
 		var denied *deniedDestination
 		if r.ctx.Err() == nil && !errors.As(err, &denied) {
-			r.counts.record(dnsUpstreamFailure, signature)
+			record(dnsUpstreamFailure)
 		}
 		return
 	}
 	response.Rcode, response.Answer = rcode, answers
 }
 
-func (r *relayDNS) cachedLocked(normalizedName string, now time.Time) (int, []dns.RR, bool) {
-	entry, ok := r.cache[normalizedName]
+func (r *relayDNS) cachedLocked(name string, now time.Time) ([]dns.RR, bool) {
+	entry, ok := r.cache[name]
 	if !ok {
-		return 0, nil, false
+		return nil, false
 	}
 	if !now.Before(entry.expires) {
-		delete(r.cache, normalizedName)
-		return 0, nil, false
+		delete(r.cache, name)
+		r.cacheOrder.Remove(entry.elem)
+		return nil, false
 	}
-	rem := max(int64(entry.expires.Sub(now)/time.Second), 0)
-	return entry.rcode, cloneRecords(entry.answers, rem), true
-}
-
-func (r *relayDNS) lookupCache(normalizedName string) (int, []dns.RR, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.cachedLocked(normalizedName, time.Now())
-}
-
-func (r *relayDNS) lookupGuestA(ctx context.Context, normalizedName, wireName string) (int, []dns.RR, bool, error) {
-	if rcode, answers, ok := r.lookupCache(normalizedName); ok {
-		return rcode, answers, false, nil
-	}
-	// Bound total waiting guest handlers so duplicate queries for a slow name cannot accumulate unbounded goroutines.
-	select {
-	case r.waiters <- struct{}{}:
-		defer func() { <-r.waiters }()
-	default:
-		return dns.RcodeServerFailure, nil, true, nil
-	}
-	return r.lookupSharedA(ctx, normalizedName, wireName, true)
+	r.cacheOrder.MoveToBack(entry.elem)
+	return cloneRecordsWithTTL(entry.answers, uint32(entry.expires.Sub(now)/time.Second)), true
 }
 
 func (r *relayDNS) lookupInternalA(ctx context.Context, name string) (int, []dns.RR, error) {
-	normalized := strings.ToLower(name)
-	if rcode, answers, ok := r.lookupCache(normalized); ok {
-		return rcode, answers, nil
-	}
-	rcode, answers, _, err := r.lookupSharedA(ctx, normalized, name, false)
+	rcode, answers, _, err := r.lookupA(ctx, strings.ToLower(name), false)
 	return rcode, answers, err
 }
 
-func (r *relayDNS) lookupSharedA(ctx context.Context, normalizedName, wireName string, enforceGuestSlots bool) (int, []dns.RR, bool, error) {
+func (r *relayDNS) lookupA(ctx context.Context, name string, guest bool) (int, []dns.RR, bool, error) {
 	r.mu.Lock()
-	if rcode, answers, ok := r.cachedLocked(normalizedName, time.Now()); ok {
+	if answers, ok := r.cachedLocked(name, time.Now()); ok {
 		r.mu.Unlock()
-		return rcode, answers, false, nil
+		return dns.RcodeSuccess, answers, false, nil
 	}
-	call, joining := r.inflight[normalizedName]
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return dns.RcodeServerFailure, nil, false, err
+	}
+	if guest {
+		// Bound total waiting guest handlers so duplicate queries for a slow name cannot accumulate unbounded goroutines.
+		select {
+		case r.waiters <- struct{}{}:
+			defer func() { <-r.waiters }()
+		default:
+			r.mu.Unlock()
+			return dns.RcodeServerFailure, nil, true, nil
+		}
+	}
+	call, joining := r.inflight[name]
 	if !joining {
-		if enforceGuestSlots {
+		if guest {
 			select {
 			case r.slots <- struct{}{}:
 			default:
@@ -201,10 +203,10 @@ func (r *relayDNS) lookupSharedA(ctx context.Context, normalizedName, wireName s
 			}
 		}
 		call = &dnsInflightCall{done: make(chan struct{})}
-		r.inflight[normalizedName] = call
+		r.inflight[name] = call
 		r.mu.Unlock()
 		// Run the upstream lookup on the relay lifetime context so cancelling one coalesced caller never fails siblings.
-		go r.runInflightLookup(normalizedName, wireName, call, enforceGuestSlots)
+		go r.runInflightLookup(name, call, guest)
 	} else {
 		r.mu.Unlock()
 	}
@@ -213,61 +215,51 @@ func (r *relayDNS) lookupSharedA(ctx context.Context, normalizedName, wireName s
 		if call.err != nil {
 			return dns.RcodeServerFailure, nil, false, call.err
 		}
-		return call.rcode, cloneRecords(call.answer, -1), false, nil
+		return call.rcode, call.answer, false, nil
 	case <-ctx.Done():
 		return dns.RcodeServerFailure, nil, false, ctx.Err()
 	}
 }
 
-func (r *relayDNS) runInflightLookup(normalizedName, wireName string, call *dnsInflightCall, releaseSlot bool) {
+func (r *relayDNS) runInflightLookup(name string, call *dnsInflightCall, releaseSlot bool) {
 	var answer *dns.Msg
 	var err error
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			answer, err = nil, fmt.Errorf("DNS lookup panic: %v", recovered)
-		}
 		if releaseSlot {
 			<-r.slots
 		}
 		r.mu.Lock()
-		delete(r.inflight, normalizedName)
-		switch {
-		case err == nil && answer != nil:
+		delete(r.inflight, name)
+		if err == nil && answer != nil {
 			call.rcode, call.answer = answer.Rcode, answer.Answer
-			if ttl := cacheableTTL(normalizedName, answer); ttl > 0 {
-				r.storeLocked(normalizedName, answer.Rcode, answer.Answer, time.Now().Add(ttl))
+			if ttl := cacheableTTL(name, answer); ttl > 0 {
+				r.storeLocked(name, answer.Answer, time.Now().Add(ttl))
 			}
-		case err != nil:
+		} else {
 			call.err = err
-		default:
-			call.err = errors.New("DNS lookup aborted")
 		}
 		r.mu.Unlock()
 		close(call.done)
 	}()
-	answer, err = r.exchangePooled(r.ctx, wireName)
+	answer, err = r.exchangePooled(r.ctx, name)
 }
 
-func (r *relayDNS) storeLocked(name string, rcode int, answers []dns.RR, expires time.Time) {
-	if _, exists := r.cache[name]; !exists && len(r.cache) >= maxDNSCacheEntries {
-		now := time.Now()
-		for k, v := range r.cache {
-			if !now.Before(v.expires) {
-				delete(r.cache, k)
-			}
-		}
-		if len(r.cache) >= maxDNSCacheEntries {
-			var oldestKey string
-			var oldestExpiry time.Time
-			for k, v := range r.cache {
-				if oldestKey == "" || v.expires.Before(oldestExpiry) {
-					oldestKey, oldestExpiry = k, v.expires
-				}
-			}
-			delete(r.cache, oldestKey)
+func (r *relayDNS) storeLocked(name string, answers []dns.RR, expires time.Time) {
+	if entry, exists := r.cache[name]; exists {
+		entry.answers = answers
+		entry.expires = expires
+		r.cacheOrder.MoveToBack(entry.elem)
+		r.cache[name] = entry
+		return
+	}
+	if len(r.cache) >= maxDNSCacheEntries {
+		if oldest := r.cacheOrder.Front(); oldest != nil {
+			delete(r.cache, oldest.Value.(string))
+			r.cacheOrder.Remove(oldest)
 		}
 	}
-	r.cache[name] = dnsCacheEntry{rcode: rcode, answers: cloneRecords(answers, -1), expires: expires}
+	elem := r.cacheOrder.PushBack(name)
+	r.cache[name] = dnsCacheEntry{answers: answers, expires: expires, elem: elem}
 }
 
 func cacheableTTL(normalizedName string, answer *dns.Msg) time.Duration {
@@ -312,17 +304,14 @@ func cacheableTTL(normalizedName string, answer *dns.Msg) time.Duration {
 	return 0
 }
 
-// cloneRecords copies records; if ttl >= 0, each copied record's TTL is overwritten with uint32(ttl).
-func cloneRecords(records []dns.RR, ttl int64) []dns.RR {
+func cloneRecordsWithTTL(records []dns.RR, ttl uint32) []dns.RR {
 	if len(records) == 0 {
 		return nil
 	}
 	out := make([]dns.RR, len(records))
 	for i, rr := range records {
 		copied := dns.Copy(rr)
-		if ttl >= 0 {
-			copied.Header().Ttl = uint32(ttl)
-		}
+		copied.Header().Ttl = ttl
 		out[i] = copied
 	}
 	return out
@@ -346,24 +335,17 @@ func (r *relayDNS) takeIdleConn() (net.Conn, time.Time) {
 func (r *relayDNS) putIdleConn(conn net.Conn, createdAt time.Time) {
 	now := time.Now()
 	r.poolMu.Lock()
-	if r.closed || r.ctx.Err() != nil || len(r.idleConns) >= maxIdleDNSConns || now.Sub(createdAt) >= maxDNSConnLifetime {
+	if r.ctx.Err() != nil || len(r.idleConns) >= maxIdleDNSConns || now.Sub(createdAt) >= maxDNSConnLifetime {
 		r.poolMu.Unlock()
 		_ = conn.Close()
 		return
-	}
-	if !r.cleanupSet {
-		r.cleanupSet = true
-		context.AfterFunc(r.ctx, func() { r.drainIdleConns(true) })
 	}
 	r.idleConns = append(r.idleConns, pooledDNSConn{conn: conn, createdAt: createdAt, idleSince: now})
 	r.poolMu.Unlock()
 }
 
-func (r *relayDNS) drainIdleConns(closePool bool) {
+func (r *relayDNS) drainIdleConns() {
 	r.poolMu.Lock()
-	if closePool {
-		r.closed = true
-	}
 	conns := r.idleConns
 	r.idleConns = nil
 	r.poolMu.Unlock()
@@ -372,11 +354,9 @@ func (r *relayDNS) drainIdleConns(closePool bool) {
 	}
 }
 
-func (r *relayDNS) exchangeOnConn(ctx context.Context, connection net.Conn, name string, timeout time.Duration) (*dns.Msg, bool, error) {
+func (r *relayDNS) exchangeOnConn(lookup context.Context, connection net.Conn, name string) (*dns.Msg, bool, error) {
 	query := new(dns.Msg)
 	query.SetQuestion(name, dns.TypeA)
-	lookup, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	stop := context.AfterFunc(lookup, func() { _ = connection.Close() })
 	answer, _, err := r.client.ExchangeWithConnContext(lookup, query, &dns.Conn{Conn: connection})
 	stopped := stop()
@@ -392,22 +372,30 @@ func (r *relayDNS) finishConn(conn net.Conn, createdAt time.Time, reusable bool)
 	}
 }
 
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (r *relayDNS) exchangePooled(ctx context.Context, name string) (*dns.Msg, error) {
+	lookup, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
+	defer cancel()
 	if conn, createdAt := r.takeIdleConn(); conn != nil {
-		if r.validateResolver != nil {
-			if err := r.validateResolver(); err != nil {
-				_ = conn.Close()
-				r.drainIdleConns(false)
-				return nil, err
-			}
+		if err := r.validateResolver(); err != nil {
+			_ = conn.Close()
+			r.drainIdleConns()
+			return nil, err
 		}
-		answer, reusable, err := r.exchangeOnConn(ctx, conn, name, reusedDNSQueryTimeout)
+		answer, reusable, err := r.exchangeOnConn(lookup, conn, name)
 		if err == nil {
 			r.finishConn(conn, createdAt, reusable)
 			return answer, nil
 		}
 		_ = conn.Close()
-		if ctx.Err() != nil {
+		if lookup.Err() != nil || isTimeoutError(err) {
 			return nil, err
 		}
 	}
@@ -417,7 +405,7 @@ func (r *relayDNS) exchangePooled(ctx context.Context, name string) (*dns.Msg, e
 		return nil, err
 	}
 	createdAt := time.Now()
-	answer, reusable, err := r.exchangeOnConn(ctx, connection, name, freshDNSQueryTimeout)
+	answer, reusable, err := r.exchangeOnConn(lookup, connection, name)
 	if err != nil {
 		_ = connection.Close()
 		return nil, err

@@ -113,8 +113,3 @@ func outboundDialContext(counts *denialCounters) func(context.Context, string, s
 		return connection, err
 	}
 }
-
-func outboundDial(ctx context.Context, counts *denialCounters) func(string, string) (net.Conn, error) {
-	dial := outboundDialContext(counts)
-	return func(network, address string) (net.Conn, error) { return dial(ctx, network, address) }
-}

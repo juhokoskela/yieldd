@@ -135,16 +135,8 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 	dial := func(network, address string) (net.Conn, error) {
 		return dialCtx(ctx, network, address)
 	}
-	validateResolver := func() error {
-		err := checkHostAddress(publicResolverAddr, hostAddresses)
-		var denied *deniedDestination
-		if errors.As(err, &denied) {
-			counts.record(denied.reason, []byte("tcp "+publicResolver))
-		}
-		return err
-	}
-	resolver := newRelayDNS(ctx, dial, counts, validateResolver)
-	network, err := newRelayNetworkWithDNS(dial, resolver)
+	resolver := newRelayDNS(ctx, dial, counts)
+	network, err := newRelayNetwork(dial, resolver)
 	if err != nil {
 		return err
 	}
@@ -187,11 +179,7 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 	return network.AcceptVfkit(ctx, filteredConn{peer, counts})
 }
 
-func newRelayNetwork(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters) (*virtualnetwork.VirtualNetwork, error) {
-	return newRelayNetworkWithDNS(dial, publicDNS(ctx, dial, counts))
-}
-
-func newRelayNetworkWithDNS(dial func(string, string) (net.Conn, error), dnsHandler dns.Handler) (*virtualnetwork.VirtualNetwork, error) {
+func newRelayNetwork(dial func(string, string) (net.Conn, error), dnsHandler dns.Handler) (*virtualnetwork.VirtualNetwork, error) {
 	return virtualnetwork.New(&types.Configuration{
 		MTU: 1500, Subnet: "192.168.127.0/24", GatewayIP: gatewayIP,
 		GatewayMacAddress: gatewayMAC, DHCPStaticLeases: map[string]string{guestIP: guestMAC},
