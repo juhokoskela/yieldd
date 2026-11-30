@@ -560,14 +560,14 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
         return try lock.withLock { () throws -> AgentControlSnapshot in
             let now = currentDate()
+            let wasMeetingModeBeforeExpiry = meetingMode
+            if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
+                stateChanged = true
+            }
             let originalPause = paused
             let originalBatteryPolicy = pauseOnBattery
             defer {
                 if paused != originalPause || pauseOnBattery != originalBatteryPolicy { stateChanged = true }
-            }
-            let wasMeetingModeBeforeExpiry = meetingMode
-            if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
-                stateChanged = true
             }
             switch parsed.action {
             case "pause":
