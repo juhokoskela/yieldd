@@ -464,7 +464,16 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 workers[worker]?.jobStartedAt = currentDate()
             }
             notifyStateChanged()
-        case .listenerExited, .interrupted, .capacityReleased: update(worker: worker, phase: .cleaningUp)
+        case let .interrupted(id, reason):
+            lock.withLock {
+                guard workers[worker]?.runner == id.value, let interruption = AgentRunnerInterruption.Reason(reason) else { return }
+                let url = workers[worker]?.githubRunURL
+                workers[worker]?.lastInterruption = AgentRunnerInterruption(runner: id.value,
+                    reason: interruption, occurredAt: currentDate(), runURL: url)
+                workers[worker]?.phase = .cleaningUp
+            }
+            notifyStateChanged()
+        case .listenerExited, .capacityReleased: update(worker: worker, phase: .cleaningUp)
         case let .executionStopped(_, reason):
             lock.withLock {
                 lastError = AgentReportedError(message: reason, occurredAt: currentDate())
@@ -523,6 +532,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         lock.withLock {
             assignments.remove(worker)
             workers[worker]?.phase = .idle
+            workers[worker]?.finishingForMeeting = nil
             workers[worker]?.runner = nil
             workers[worker]?.quotaWarning = nil
             workers[worker]?.repository = nil
@@ -560,7 +570,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
         return try lock.withLock { () throws -> AgentControlSnapshot in
             let now = currentDate()
-            let wasMeetingModeBeforeExpiry = meetingMode
             if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true
             }
@@ -606,7 +615,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 }
                 workers[worker]?.reclaiming = true
                 if let handler = sleepCoordinator.handler(for: worker) {
-                    abortActions.append { _ = handler.abort(.reclaimed, runner) }
+                    abortActions.append { _ = handler.abort(.operatorAborted, runner) }
                 }
             case "meeting-mode":
                 guard parsed.enabled != nil || parsed.cpus != nil else {
@@ -619,7 +628,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 } else {
                     nextCPUs = meetingModeCPUs
                 }
-                let wasMeetingMode = wasMeetingModeBeforeExpiry
+                let wasMeetingMode = meetingMode
                 let nextEnabled: Bool
                 let nextUntil: Date?
                 if let requestedEnabled = parsed.enabled {
@@ -654,6 +663,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 )
                 // Persist before mutating in-memory state so a failed write never diverges.
                 try savePolicyUnlocked(nextPolicy)
+                if nextEnabled != wasMeetingMode {
+                    for id in assignments { workers[id]?.finishingForMeeting = nextEnabled ? true : nil }
+                }
                 meetingMode = nextEnabled
                 meetingModeUntil = nextUntil
                 meetingModeCPUs = nextCPUs
@@ -813,6 +825,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
         if let until = meetingModeUntil, now >= until {
             meetingMode = false
+            for id in assignments { workers[id]?.finishingForMeeting = nil }
             meetingModeUntil = nil
             thermalCappedToTwo = false
             thermalHoldDownUntil = nil

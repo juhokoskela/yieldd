@@ -13,17 +13,46 @@ final class CompanionModel {
     private(set) var rejectedChange: String?
     private(set) var changing = false
     private(set) var checking = true
+    private(set) var recordedFailure: AgentReportedError?
+    var receivesNotifications = false
+    var historyChanged: (() -> Void)?
+    private let defaults: UserDefaults
+    private var dismissedFailure: Date?
+    var visibleFailure: AgentReportedError? {
+        guard let recordedFailure, dismissedFailure != recordedFailure.occurredAt else { return nil }
+        return recordedFailure
+    }
+
+    func dismissFailure() {
+        dismissedFailure = recordedFailure?.occurredAt
+        defaults.set(dismissedFailure, forKey: "dismissedAgentFailureDate")
+        historyChanged?()
+    }
+
     private var revision = 0
     private var refreshing = false
     private var pendingRefresh = false
     private let request: @Sendable (String) throws -> AgentControlSnapshot
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
 
-    init(request: @escaping @Sendable (String) throws -> AgentControlSnapshot = {
-        try requestAgentControl($0, timeout: 3)
-    }, loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = CompanionModel.defaultDiagnostics) {
+    private let loadRecordedFailure: @Sendable () -> AgentReportedError?
+
+    convenience init() {
+        self.init(request: { try requestAgentControl($0, timeout: 3) },
+                  loadDiagnostics: Self.defaultDiagnostics,
+                  loadRecordedFailure: { try? AgentFailureStore(directory: yielddApplicationSupportDirectory()).load() })
+    }
+
+    init(request: @escaping @Sendable (String) throws -> AgentControlSnapshot,
+         loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = { nil },
+         loadRecordedFailure: @escaping @Sendable () -> AgentReportedError? = { nil },
+         defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        dismissedFailure = defaults.object(forKey: "dismissedAgentFailureDate") as? Date
         self.request = request
         self.loadDiagnostics = loadDiagnostics
+        self.loadRecordedFailure = loadRecordedFailure
     }
 
     private nonisolated static func defaultDiagnostics() -> AgentStatusReport? {
@@ -54,6 +83,7 @@ final class CompanionModel {
         revision += 1
         let current = revision
         var resultMessage: String?
+        var needsOfflineDiagnostics = false
         do {
             let value: AgentControlSnapshot = try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async { [request] in
@@ -63,23 +93,27 @@ final class CompanionModel {
             if current == revision {
                 if !refresh { rejectedChange = nil }
                 error = rejectedChange
+                let changedInstance = snapshot == nil || snapshot?.instanceID != value.instanceID
                 unavailableReport = nil
-                snapshot = value
+                if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
                 checking = false
-            }
-        } catch {
-            var report: AgentStatusReport?
-            if refresh && current == revision {
-                report = await withCheckedContinuation { continuation in
-                    DispatchQueue.global(qos: .utility).async { [loadDiagnostics] in
-                        continuation.resume(returning: loadDiagnostics())
+                if changedInstance {
+                    historyTask?.cancel()
+                    historyTask = Task { [weak self, loadRecordedFailure] in
+                        let failure = await Task.detached(priority: .utility, operation: loadRecordedFailure).value
+                        guard !Task.isCancelled, let self, let snapshot = self.snapshot,
+                              snapshot.instanceID == value.instanceID, recordedFailure != failure else { return }
+                        recordedFailure = failure
+                        historyChanged?()
                     }
                 }
             }
+        } catch {
             if current == revision {
                 if refresh {
                     snapshot = nil
-                    unavailableReport = report
+                    historyTask?.cancel()
+                    needsOfflineDiagnostics = true
                 }
                 let message = describeError(error)
                 if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
@@ -93,7 +127,23 @@ final class CompanionModel {
             pendingRefresh = false
             await update("status")
         }
+        if needsOfflineDiagnostics && current == revision {
+            let report = await diagnostics()
+            if current == revision {
+                unavailableReport = report
+                recordedFailure = report?.lastFailure
+                historyChanged?()
+            }
+        }
         return resultMessage
+    }
+
+    private func diagnostics() async -> AgentStatusReport? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [loadDiagnostics] in
+                continuation.resume(returning: loadDiagnostics())
+            }
+        }
     }
 
     func dismissRejection() {
@@ -104,7 +154,7 @@ final class CompanionModel {
     var runningCount: Int { snapshot?.workers.count(where: { $0.phase == .running }) ?? 0 }
 
     var idleRefreshInterval: Duration {
-        guard let snapshot else { return .seconds(60) }
+        guard !receivesNotifications, let snapshot else { return .seconds(60) }
         return snapshot.activeAssignments > 0 ? .seconds(5) : .seconds(30)
     }
 
@@ -146,6 +196,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private var logWindow: NSWindowController?
     private var polling: Task<Void, Never>?
     private var stateChangeToken: Int32?
+    private var menuTimer: Timer?
     private weak var openMenu: NSMenu?
     private var lastIconSymbol: String?
 
@@ -157,6 +208,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.delegate = self
         statusItem.menu = menu
         item = statusItem
+        model.historyChanged = { [weak self] in
+            if let self, let menu = openMenu { menuNeedsUpdate(menu) }
+        }
         updateIcon()
 
         let main = NSMenu()
@@ -180,9 +234,15 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 await self?.refreshPresentation()
             }
         }) == NOTIFY_STATUS_OK {
+            model.receivesNotifications = true
             stateChangeToken = token
         }
 
+        restartPolling()
+    }
+
+    private func restartPolling() {
+        polling?.cancel()
         polling = Task {
             while !Task.isCancelled {
                 await refreshPresentation()
@@ -237,10 +297,19 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func menuWillOpen(_ menu: NSMenu) {
         openMenu = menu
-        Task { await refreshPresentation() }
+        menuTimer?.invalidate()
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self, let menu = self.openMenu, self.model.runningCount > 0 { self.menuNeedsUpdate(menu) }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        menuTimer = timer
+        restartPolling()
     }
 
-    func menuDidClose(_ menu: NSMenu) { openMenu = nil }
+    func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
+
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -292,6 +361,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     if showPhase { activity.append(phase) }
                     if let connection { activity.append(connection) }
                 }
+                if snapshot.meetingMode == true && worker.finishingForMeeting == true { activity.append("Finishing in Meeting Mode") }
                 if let repository = worker.repository { activity.append(repository) }
                 if worker.quotaWarning != nil { activity.append("CPU quota unconfirmed") }
                 row.subtitle = activity.joined(separator: " · ")
@@ -299,7 +369,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 let details = NSMenu()
                 details.autoenablesItems = false
                 let contact = worker.lastContactAt.map { "Last contact " + $0.formatted(.relative(presentation: .named)) }
-                for line in [worker.runner, contact, worker.slotFault, worker.quotaWarning].compactMap({ $0 }) {
+                for line in [worker.runner, contact, worker.slotFault, worker.quotaWarning, worker.lastInterruption?.summary].compactMap({ $0 }) {
                     let info = NSMenuItem(title: line, action: nil, keyEquivalent: "")
                     info.isEnabled = false
                     details.addItem(info)
@@ -310,6 +380,11 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     openRun.representedObject = runURL
                     details.addItem(openRun)
                 }
+                if let stopURL = worker.lastInterruption?.runURL, stopURL != worker.githubRunURL {
+                    let item = command("Open Interrupted Run…", #selector(openURL(_:)))
+                    item.representedObject = stopURL
+                    details.addItem(item)
+                }
                 if let runner = worker.runner, worker.canStop {
                     let abort = command(worker.phase == .running ? "Abort Job" : "Stop Runner", #selector(abortWorkerJob(_:)))
                     abort.subtitle = "Stops this runner without pausing yieldd"
@@ -318,7 +393,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     details.addItem(abort)
                 }
                 let copy = command("Copy Runner Details", #selector(copyText(_:)))
-                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact, worker.slotFault, worker.quotaWarning]
+                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact, worker.slotFault, worker.quotaWarning, worker.lastInterruption?.summary, worker.lastInterruption?.runURL?.absoluteString]
                     .compactMap { $0 }.joined(separator: "\n")
                 details.addItem(copy)
                 row.submenu = details
@@ -363,10 +438,11 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let inMeeting = snapshot.meetingMode == true
             let meetingItem = NSMenuItem(title: inMeeting ? "Meeting Mode (On)" : "Meeting Mode", action: nil, keyEquivalent: "")
             let cpus = snapshot.meetingModeCPUs ?? HostHardwareProfile.current.defaultMeetingModeCPUs
+            let finishing = snapshot.workers.filter { $0.finishingForMeeting == true || ($0.platform == .macOS && $0.runner != nil) }
             if inMeeting {
                 var details = ["1 Linux slot (target \(cpus) vCPUs), AC required"]
-                if snapshot.activeAssignments > 1 || snapshot.workers.contains(where: { $0.platform == .macOS && $0.runner != nil }) {
-                    details.append("\(snapshot.activeAssignments) finishing")
+                if !finishing.isEmpty {
+                    details.append("Finishing: " + finishing.map(\.id).joined(separator: ", "))
                 }
                 if let until = snapshot.meetingModeUntil { details.append("until " + until.formatted(date: .omitted, time: .shortened)) }
                 meetingItem.subtitle = details.joined(separator: " · ")
@@ -376,6 +452,13 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let meetingMenu = NSMenu()
             meetingMenu.autoenablesItems = false
             if inMeeting {
+                for worker in finishing where worker.canStop {
+                    guard let runner = worker.runner else { continue }
+                    let stop = command("Stop Runner on " + worker.id, #selector(abortWorkerJob(_:)))
+                    stop.representedObject = AbortJobTarget(worker: worker.id, runner: runner)
+                    stop.isEnabled = !model.changing
+                    meetingMenu.addItem(stop)
+                }
                 let off = command("Turn Off Meeting Mode", #selector(disableMeetingMode))
                 off.isEnabled = !model.changing
                 meetingMenu.addItem(off)
@@ -393,14 +476,6 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             meetingItem.submenu = meetingMenu
             menu.addItem(meetingItem)
         } else if !model.checking {
-            if let failure = model.unavailableReport?.lastFailure {
-                let copy = command("Copy Last Startup Failure", #selector(copyText(_:)))
-                let preview = failure.message.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                copy.subtitle = preview.count > 64 ? String(preview.prefix(63)) + "…" : preview
-                copy.toolTip = failure.message
-                copy.representedObject = failure.message
-                menu.addItem(copy)
-            }
             menu.addItem(command("Check Again", #selector(refresh)))
         }
         menu.addItem(.separator())
@@ -412,6 +487,13 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             copy.representedObject = error.message
             menu.addItem(copy)
         }
+        if let failure = model.visibleFailure {
+            let copy = command("Copy Recorded Agent Failure", #selector(copyText(_:)))
+            copy.subtitle = failure.occurredAt.formatted()
+            copy.toolTip = failure.message
+            copy.representedObject = failure.message
+            menu.addItem(copy)
+        }
         menu.addItem(command("Show Agent Log", #selector(showAgentLog)))
         menu.addItem(.separator())
         menu.addItem(command("Settings…", #selector(showSettings), key: ","))
@@ -421,18 +503,12 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @discardableResult
     private func refreshPresentation(_ command: String = "status") async -> String? {
         let previous = model.snapshot
-        let previousFailure = model.unavailableReport?.lastFailure
+        let previousFailure = model.visibleFailure
         let admission = model.admission
         let error = await model.update(command)
         updateIcon()
         if let menu = openMenu {
-            let current = model.snapshot
-            let snapshotChanged = switch (previous, current) {
-            case (nil, nil): false
-            case let (lhs?, rhs?): rhs.hasVisibleChanges(from: lhs)
-            default: true
-            }
-            if admission != model.admission || snapshotChanged || previousFailure != model.unavailableReport?.lastFailure {
+            if admission != model.admission || previous != model.snapshot || previousFailure != model.visibleFailure {
                 menuNeedsUpdate(menu)
             }
         }
@@ -515,7 +591,6 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc func showSettings() {
-        Task { await refreshPresentation() }
         presentSettings()
     }
 
@@ -542,6 +617,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         NSApp.activate()
         settings?.showWindow(nil)
         settings?.window?.makeKeyAndOrderFront(nil)
+        restartPolling()
     }
 }
 

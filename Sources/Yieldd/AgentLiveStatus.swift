@@ -43,6 +43,34 @@ struct AgentReportedError: Codable, Equatable, Sendable {
     }
 }
 
+struct AgentRunnerInterruption: Codable, Equatable, Sendable {
+    enum Reason: String, Codable, Sendable {
+        case reclaim, sleep, operatorAbort
+
+        init?(_ error: ConnectedExecutionError) {
+            switch error {
+            case .reclaimed: self = .reclaim
+            case .sleepInterrupted: self = .sleep
+            case .operatorAborted: self = .operatorAbort
+            case .expired, .revoked: return nil
+            }
+        }
+    }
+    let runner: String
+    let reason: Reason
+    let occurredAt: Date
+    let runURL: URL?
+
+    var summary: String {
+        let cause = switch reason {
+        case .sleep: "system sleep"
+        case .reclaim: "local reclaim"
+        case .operatorAbort: "an operator request"
+        }
+        return "Stopped \(runner) for \(cause) at \(occurredAt.ISO8601Format())."
+    }
+}
+
 struct AgentWorkerStatus: Codable, Equatable, Sendable {
     let id: String
     let platform: RunnerPlatform
@@ -57,6 +85,8 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
     var reclaiming: Bool?
     var slotFault: String?
     var quotaWarning: String?
+    var lastInterruption: AgentRunnerInterruption?
+    var finishingForMeeting: Bool?
 
     var canStop: Bool {
         runner != nil && reclaiming != true && [.provisioning, .waitingForJob, .running].contains(phase)
@@ -119,7 +149,8 @@ func connectedAgentStatus(registration: AgentRegistrationState, directory: URL,
         return AgentStatusReport(registration: registration, configuration: nil, live: nil, unavailableReason: nil, lastFailure: nil)
     }
     do {
-        return AgentStatusReport(registration: registration, configuration: configuration, live: try request(), unavailableReason: nil, lastFailure: nil)
+        return AgentStatusReport(registration: registration, configuration: configuration, live: try request(), unavailableReason: nil,
+            lastFailure: try? AgentFailureStore(directory: directory).load())
     } catch {
         return AgentStatusReport(registration: registration, configuration: configuration, live: nil, unavailableReason: describeError(error),
             lastFailure: try? AgentFailureStore(directory: directory).load())
@@ -142,6 +173,7 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         return lines.joined(separator: "\n")
     }
     lines.append("Service: \(status.phase.rawValue), \(status.admissionSummary)")
+    if status.meetingMode != nil { lines.append(status.meetingModeSummary) }
     if let server = status.server { lines.append("Coordinator: \(server)") }
     if let deviceID = status.deviceID { lines.append("Device: \(deviceID)") }
     lines.append("Active assignments or cleanup: \(status.activeAssignments)")
@@ -168,12 +200,24 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         if let fault = worker.slotFault { line += ", \(fault)" }
         if let warning = worker.quotaWarning { line += ", \(warning)" }
         lines.append(line)
+        if let stop = worker.lastInterruption { lines.append(stop.summary + (stop.runURL.map { " " + $0.absoluteString } ?? "")) }
+    }
+    if let failure = report.lastFailure {
+        lines.append("Last recorded failure (\(failure.occurredAt.formatted(.iso8601))): \(failure.message)")
     }
     if let error = status.lastError { lines.append("Last error (\(error.occurredAt.formatted(.iso8601))): \(error.message)") }
     return lines.joined(separator: "\n")
 }
 
 extension AgentControlSnapshot {
+    var meetingModeSummary: String {
+        guard meetingMode == true else { return "Meeting Mode is off." }
+        var message = "Meeting Mode is on"
+        if let meetingModeCPUs { message += " (target \(meetingModeCPUs) vCPUs)" }
+        if let meetingModeUntil { message += " until " + meetingModeUntil.ISO8601Format() }
+        return message + "."
+    }
+
     var admissionSummary: String {
         var reasons = (admissionReasons ?? []).compactMap { reason -> String? in
             switch reason {

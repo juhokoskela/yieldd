@@ -193,3 +193,17 @@ This is an explicit operator assertion that GitHub registration cleanup is compl
 Local tests cover authenticated HTTP, response bounds, redirect refusal, signal cancellation, offer expiry and decline, duplicate acceptance, persisted recovery phases, credential handling, cleanup failures, and renewable execution authorization. Tests also exercise overlapping simulated guests, mixed-platform memory contention, independent worker journals, and recovery of slots no longer enabled. CI runs the Swift HTTP client against the Go router with fake GitHub responses across two platforms, repositories, and worker slots. Earlier live testing confirmed Linux and macOS execution, one simultaneous slot per platform, and capacity-triggered fallback. The new same-platform concurrency still needs live acceptance with actual guests; these fixtures do not establish that boundary.
 
 See [runner boundaries](runner-boundaries.md) for the controls implemented here and the host network, storage, and coordinator-trust risks that remain.
+
+### Headless agent controls
+
+Run `yieldd agent status` to find the worker ID and full runner name. These commands use the same controls as the menu bar companion.
+
+```sh
+yieldd agent meeting-mode on --minutes 30 --cpus 2
+yieldd agent meeting-mode off
+yieldd agent battery pause
+yieldd agent battery allow
+yieldd agent abort-job linux-0 yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef
+```
+
+Replace the example runner name with the full name from the status row. If that worker has moved to another job, the agent rejects the stop. The last interruption on each worker includes its time and the GitHub run link when the coordinator supplied a run ID. Recorded failures retain their original timestamp after a successful restart.

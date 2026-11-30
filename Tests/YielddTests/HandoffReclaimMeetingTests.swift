@@ -179,7 +179,7 @@ func reclaimPausesAndAbortsAllWhileAbortJobTargetsExactRunnerWithoutPausing() th
     let afterAbort = try control.request(validAbort)
     #expect(!afterAbort.paused)
     #expect(done.wait(timeout: .now() + 2) == .success)
-    #expect(aborted.withLock { $0.last?.0 == .reclaimed && $0.last?.1 == testOfferLinux.runner })
+    #expect(aborted.withLock { $0.last?.0 == .operatorAborted && $0.last?.1 == testOfferLinux.runner })
 
     // Global reclaim pauses durably and aborts active jobs.
     let afterReclaim = try control.request("reclaim")
@@ -282,13 +282,25 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
         unavailableReason: "unavailable",
         lastFailure: AgentReportedError(message: "Keychain locked")
     )
-    let offlineModel = CompanionModel(
-        request: { _ in throw AgentControlError.unavailable },
-        loadDiagnostics: { report }
-    )
-    await offlineModel.update()
-    #expect(offlineModel.admission == "Approval required in Login Items")
-    #expect(offlineModel.unavailableReport?.lastFailure?.message == "Keychain locked")
+    let suite = "dev.yieldd.tests.history." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    func offlineModel(_ report: AgentStatusReport) -> CompanionModel {
+        CompanionModel(request: { _ in throw AgentControlError.unavailable },
+                       loadDiagnostics: { report }, defaults: defaults)
+    }
+    let offline = offlineModel(report)
+    await offline.update()
+    #expect(offline.admission == "Approval required in Login Items")
+    #expect(offline.visibleFailure?.message == "Keychain locked")
+    offline.dismissFailure()
+    let relaunched = offlineModel(report)
+    await relaunched.update()
+    #expect(relaunched.visibleFailure == nil)
+    let newer = offlineModel(AgentStatusReport(registration: .enabled, configuration: nil, live: nil,
+        unavailableReason: "unavailable", lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
+    await newer.update()
+    #expect(newer.visibleFailure?.message == "New failure")
 
     let control = ConnectedAgentControl(directory: directory, powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
     control.markReady()
@@ -298,8 +310,20 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
     control.recordWorkflowRun(worker: "linux-0", runID: 777)
     control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: testOfferLinux.runner)))
 
-    let onlineModel = CompanionModel(request: { try control.request($0) }, loadDiagnostics: { nil })
+    let releaseHistory = DispatchSemaphore(value: 0)
+    let onlineModel = CompanionModel(request: { try control.request($0) }, loadRecordedFailure: {
+        _ = releaseHistory.wait(timeout: .now() + 3)
+        return report.lastFailure
+    })
     await onlineModel.update()
+    #expect(onlineModel.snapshot?.instanceID == control.snapshot.instanceID)
+    #expect(onlineModel.visibleFailure == nil)
+    releaseHistory.signal()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while onlineModel.visibleFailure == nil && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(onlineModel.visibleFailure == report.lastFailure)
     let delegate = CompanionDelegate(model: onlineModel)
     let menu = NSMenu()
     delegate.menuNeedsUpdate(menu)
@@ -309,6 +333,15 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
     let submenu = try #require(workerRow.submenu)
     #expect(submenu.item(withTitle: "Open GitHub Run…") != nil)
     #expect(submenu.item(withTitle: "Abort Job") != nil)
+    control.session(worker: "linux-0", state: .interrupted(RunnerID(value: testOfferLinux.runner), reason: .operatorAborted))
+    control.finishAssignment(worker: "linux-0")
+    await onlineModel.update()
+    delegate.menuNeedsUpdate(menu)
+    let idleMenu = try #require(menu.item(withTitle: "Linux")?.submenu)
+    let copied = try #require(idleMenu.item(withTitle: "Copy Runner Details")?.representedObject as? String)
+    #expect(copied.contains(testOfferLinux.runner))
+    #expect(copied.contains("an operator request"))
+    #expect(copied.contains("/actions/runs/777"))
 }
 
 @Test
@@ -368,22 +401,52 @@ func darkWakeCapabilitiesClassifierAndMonitorStopSafety() {
 @Test
 func agentPowerSourceRefreshesAfterTTLExpiry() {
     let now = Mutex<TimeInterval>(100)
-    let draining = Mutex(false)
+    let onBattery = Mutex(false)
     let source = AgentPowerSource(
         notifications: ["dev.yieldd.test.power.\(UUID().uuidString)"],
         refreshTTL: 10,
         observeLowPowerMode: false,
         currentTime: { now.withLock { $0 } },
         readStatus: {
-            HostPowerStatus(source: .ac, batteryPercent: 90, lowPowerMode: false, drainingOnAC: draining.withLock { $0 })
+            HostPowerStatus(source: onBattery.withLock { $0 } ? .battery : .ac, batteryPercent: 90, lowPowerMode: false, drainingOnAC: false)
         }
     )
-    #expect(!source.status().drainingOnAC)
-    draining.withLock { $0 = true }
+    #expect(source.status().source == .ac)
+    onBattery.withLock { $0 = true }
     now.withLock { $0 = 105 }
-    #expect(!source.status().drainingOnAC) // Still within 10s TTL
+    #expect(source.status().source == .ac) // Still within 10s TTL
     now.withLock { $0 = 110 }
-    #expect(source.status().drainingOnAC)  // Refreshed on TTL expiry
+    #expect(source.status().source == .battery)  // Refreshed on TTL expiry
+}
+
+@Test
+func admissionWaitsForPowerChangeAlreadyBeingSampled() throws {
+    let name = "dev.yieldd.test.power." + UUID().uuidString
+    let reads = Mutex(0)
+    let sampling = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    let result = Mutex<HostPowerSource?>(nil)
+    let source = AgentPowerSource(notifications: [name], readStatus: {
+        let first = reads.withLock { $0 += 1; return $0 == 1 }
+        if !first {
+            sampling.signal()
+            _ = release.wait(timeout: .now() + 3)
+        }
+        return HostPowerStatus(source: first ? .ac : .battery, batteryPercent: 80,
+                               lowPowerMode: false, drainingOnAC: false)
+    })
+    try #require(notify_post(name) == NOTIFY_STATUS_OK)
+    try #require(sampling.wait(timeout: .now() + 2) == .success)
+    DispatchQueue.global().async {
+        let power = source.status().source
+        result.withLock { $0 = power }
+        finished.signal()
+    }
+    #expect(finished.wait(timeout: .now() + 0.05) == .timedOut)
+    release.signal()
+    try #require(finished.wait(timeout: .now() + 2) == .success)
+    #expect(result.withLock { $0 } == .battery)
 }
 
 @Test
@@ -1110,6 +1173,7 @@ func throwingRequestAfterMeetingModeExpiryStillDispatchesQuotaRestore() throws {
     #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last } == 2)
 
+    #expect(control.snapshot.workers.first?.finishingForMeeting == true)
     // Expire meetingModeUntil, then hit a throwing request (stale abort-job).
     now.withLock { $0 = $0.addingTimeInterval(61) }
     let staleAbort = try AgentControlRequest(action: "abort-job", worker: "linux-0", runner: testOfferLinuxSecond.runner).encodedCommand()
@@ -1118,6 +1182,12 @@ func throwingRequestAfterMeetingModeExpiryStillDispatchesQuotaRestore() throws {
     // The 4-vCPU restore triggered by expiry must still have been dispatched!
     #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last } == 4)
+    #expect(control.snapshot.workers.first?.finishingForMeeting == nil)
+    _ = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 60, enabled: true).encodedCommand())
+    now.withLock { $0 = $0.addingTimeInterval(61) }
+    let renewed = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: true).encodedCommand())
+    #expect(renewed.workers.first?.finishingForMeeting == true)
+
 }
 
 @Test
@@ -1375,7 +1445,8 @@ func companionGuardsStaleRefreshErrorsHidesBatteryToggleInMeetingModeAndDetectsT
             }
         }
     }
-    _ = await raceModel.update("resume")
+    _ = await raceModel.update("status")
+    #expect(raceModel.snapshot != nil)
     releaseDiag.signal()
     _ = await refreshTask.value
     #expect(raceModel.snapshot != nil)

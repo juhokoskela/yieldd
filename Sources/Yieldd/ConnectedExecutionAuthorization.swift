@@ -176,14 +176,15 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
 }
 
 enum ConnectedExecutionError: Error, Equatable, LocalizedError {
-    case expired, revoked, reclaimed, sleepInterrupted
+    case expired, revoked, reclaimed, operatorAborted, sleepInterrupted
 
-    var isOwnerInterruption: Bool { self == .reclaimed || self == .sleepInterrupted }
+    var isOwnerInterruption: Bool { self == .operatorAborted || self == .reclaimed || self == .sleepInterrupted }
 
     var errorDescription: String? {
         switch self {
         case .expired: "No execution authorization was renewed before the offline grace expired."
         case .revoked: "The coordinator ended execution authorization."
+        case .operatorAborted: "The operator stopped this runner."
         case .reclaimed: "Stopped locally because the Mac owner reclaimed compute."
         case .sleepInterrupted: "Stopped locally because the Mac entered system sleep."
         }

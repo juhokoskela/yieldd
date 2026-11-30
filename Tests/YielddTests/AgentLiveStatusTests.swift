@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import Synchronization
 @testable import Yieldd
 
 @Test
@@ -139,4 +140,57 @@ func unenrolledMacReportsRegistrationWithoutContactingXPC() throws {
     }
     #expect(report.configuration == nil && report.live == nil && report.unavailableReason == nil)
     #expect(renderAgentStatus(report) == "Agent is not enrolled.")
+}
+
+@Test
+func transientACDischargeResetsOnRecoveryOrMissingSamples() {
+    let discharge = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: true)
+    let recovered = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: false)
+    var observation = ACDischargeObservation()
+    #expect(!observation.observe(discharge, at: 0).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 10).drainingOnAC)
+    #expect(observation.observe(discharge, at: 20).drainingOnAC)
+    #expect(!observation.observe(recovered, at: 21).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 22).drainingOnAC)
+    #expect(!observation.observe(.unknown, at: 23).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 50).drainingOnAC)
+    #expect(!observation.observe(discharge, at: 100).drainingOnAC)
+}
+
+@Test(arguments: [75, nil] as [Int?])
+func dischargeSamplingPublishesWithoutStatusPolls(percent: Int?) throws {
+    let now = Mutex<TimeInterval>(0)
+    let draining = Mutex(percent == nil)
+    let sampledDrain = DispatchSemaphore(value: 0)
+    let changed = DispatchSemaphore(value: 0)
+    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02,
+        currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() },
+        readStatus: {
+            let active = draining.withLock { $0 }
+            if active { sampledDrain.signal() }
+            return HostPowerStatus(source: .ac, batteryPercent: percent, lowPowerMode: false, drainingOnAC: active)
+        })
+    draining.withLock { $0 = true }
+    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
+    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
+    now.withLock { $0 = 20 }
+    #expect(changed.wait(timeout: .now() + 2) == .success)
+    #expect(source.status().drainingOnAC)
+    #expect(changed.wait(timeout: .now() + 0.05) == .timedOut)
+}
+
+
+@Test
+func meetingModeConfirmationSurvivesManualPause() throws {
+    let directory = try liveStatusDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let control = ConnectedAgentControl(directory: directory)
+    _ = try control.request("pause")
+    let enabled = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 600, enabled: true, cpus: 2).encodedCommand())
+    #expect(enabled.paused)
+    #expect(enabled.meetingModeSummary.contains("target 2 vCPUs"))
+    #expect(enabled.meetingModeSummary.contains("until"))
+    let disabled = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: false).encodedCommand())
+    #expect(disabled.paused)
+    #expect(disabled.meetingModeSummary == "Meeting Mode is off.")
 }

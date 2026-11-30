@@ -15,6 +15,9 @@ struct AgentCommand: ParsableCommand {
             AgentPauseCommand.self,
             AgentReclaimCommand.self,
             AgentResumeCommand.self,
+            AgentMeetingModeCommand.self,
+            AgentAbortJobCommand.self,
+            AgentBatteryCommand.self,
             AgentDrainCommand.self,
             AgentUninstallCommand.self,
             AgentRunCommand.self,
@@ -115,4 +118,51 @@ extension RunnerServiceOutput {
         warning: { agentLogger.warning("\($0, privacy: .public)") },
         error: { agentLogger.error("\($0, privacy: .public)") }
     )
+}
+
+struct AgentMeetingModeCommand: ParsableCommand {
+    enum Mode: String, ExpressibleByArgument { case on, off }
+    static let configuration = CommandConfiguration(commandName: "meeting-mode", abstract: "Set Meeting Mode on this Mac.")
+    @Argument(help: "Turn Meeting Mode on or off.") var mode: Mode
+    @Option(help: "End Meeting Mode after this many minutes.") var minutes: Int?
+    @Option(help: "Linux CPU target (2 or 4 vCPUs).") var cpus: Int?
+
+    func validate() throws {
+        if let minutes, mode != .on || !(1...10_080).contains(minutes) {
+            throw ValidationError("Use --minutes with on and choose 1 to 10080 minutes.")
+        }
+        if let cpus, cpus != 2 && cpus != 4 { throw ValidationError("Choose 2 or 4 vCPUs.") }
+    }
+
+    func run() throws {
+        try requireInstalledConnectedAgent()
+        let request = AgentControlRequest(action: "meeting-mode", durationSeconds: minutes.map { Double($0) * 60 },
+                                         enabled: mode == .on, cpus: cpus)
+        print(try requestAgentControl(request.encodedCommand()).meetingModeSummary)
+    }
+}
+
+struct AgentAbortJobCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "abort-job", abstract: "Stop the named runner on one worker.")
+    @Argument(help: "Worker ID from agent status.") var worker: String
+    @Argument(help: "Full runner name from the same status row.") var runner: String
+
+    func run() throws {
+        try requireInstalledConnectedAgent()
+        let request = AgentControlRequest(action: "abort-job", worker: worker, runner: runner)
+        _ = try requestAgentControl(request.encodedCommand())
+        print("Stop requested for \(runner) on \(worker).")
+    }
+}
+
+struct AgentBatteryCommand: ParsableCommand {
+    enum Policy: String, ExpressibleByArgument { case pause, allow }
+    static let configuration = CommandConfiguration(commandName: "battery", abstract: "Set whether new jobs may start on battery power.")
+    @Argument(help: "Pause admissions on battery, or allow them subject to other host policies.") var policy: Policy
+
+    func run() throws {
+        try requireInstalledConnectedAgent()
+        let state = try requestAgentControl(policy == .pause ? "pause-on-battery" : "allow-on-battery")
+        print(state.pauseOnBattery == true ? "New jobs pause on battery." : "New jobs are allowed on battery.")
+    }
 }
