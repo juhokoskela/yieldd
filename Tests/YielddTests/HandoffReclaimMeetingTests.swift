@@ -296,7 +296,8 @@ func startupOwnershipLockPreventsDestroyingAnotherProcessGuest() throws {
                 resolveContainer: {
                     containerResolved.withLock { $0 = true }
                     return URL(fileURLWithPath: "/usr/bin/true")
-                }
+                },
+                requireSupportedHost: {}
             )
         }
     }

@@ -72,9 +72,10 @@ func runConnectedService(
     server serverURL: URL, deviceID: String, loadToken: () throws -> String, platforms: [RunnerPlatform], template: URL?,
     confirmation: String? = nil, stop: RunnerPoolStop, stateDirectory: URL? = nil,
     resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
-    output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil
+    output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil,
+    requireSupportedHost: () throws -> Void = MacOSVirtualMachineLifecycle.requireSupportedHost
 ) throws {
-    try MacOSVirtualMachineLifecycle.requireSupportedHost()
+    try requireSupportedHost()
     try withRunnerOwnership(in: stateDirectory, connected: true) { leaseStore in
         if let installed = try ConnectedAgentStore(directory: leaseStore.directory).load() {
             try installed.requireIdentity(server: serverURL, deviceID: deviceID)
