@@ -41,7 +41,7 @@ import Testing
         let executable = try fixture.script("printf '%s\\n' '\(fixture.ready)'\nexec /bin/cat")
         let relay = try RunnerNetworkRelay.start(executableURL: executable, directory: fixture.directory)
         try FileManager.default.removeItem(at: fixture.directory)
-        try relay.stop()
+        try relay.stop(deadline: .distantFuture)
         try relay.stop()
         try fixture.requireExited()
     }

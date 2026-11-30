@@ -4,8 +4,7 @@ import Foundation
 private final class RelayStopSignal: @unchecked Sendable {
     private let condition = NSCondition()
     private var exited = false
-    private var activeStops = 0
-    private var stopDeadline: DispatchTime?
+    private var stopDeadlines: [DispatchTime] = []
 
     func signalExited() {
         condition.lock()
@@ -16,26 +15,18 @@ private final class RelayStopSignal: @unchecked Sendable {
 
     func enterStop(deadline: DispatchTime?) {
         condition.lock()
-        activeStops += 1
         if let deadline {
-            if let existing = stopDeadline {
-                if deadline < existing {
-                    stopDeadline = deadline
-                    condition.broadcast()
-                }
-            } else {
-                stopDeadline = deadline
-                condition.broadcast()
-            }
+            stopDeadlines.append(deadline)
+            condition.broadcast()
         }
         condition.unlock()
     }
 
-    func leaveStop() {
+    func leaveStop(deadline: DispatchTime?) {
         condition.lock()
-        activeStops -= 1
-        if activeStops == 0 {
-            stopDeadline = nil
+        if let deadline, let index = stopDeadlines.firstIndex(of: deadline) {
+            stopDeadlines.remove(at: index)
+            condition.broadcast()
         }
         condition.unlock()
     }
@@ -47,7 +38,7 @@ private final class RelayStopSignal: @unchecked Sendable {
         while !exited {
             let now = DispatchTime.now()
             let stageLimit: DispatchTime
-            if let deadline = stopDeadline {
+            if let deadline = stopDeadlines.min() {
                 if let fraction = stageFraction {
                     let budget = max(0, Self.seconds(from: stageStart, to: deadline)) * fraction
                     stageLimit = min(stageStart + min(defaultSeconds, budget), deadline)
@@ -64,7 +55,8 @@ private final class RelayStopSignal: @unchecked Sendable {
     }
 
     private static func seconds(from start: DispatchTime, to end: DispatchTime) -> TimeInterval {
-        Double(Int64(bitPattern: end.uptimeNanoseconds) - Int64(bitPattern: start.uptimeNanoseconds)) / 1_000_000_000
+        guard end > start else { return 0 }
+        return Double(end.uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000_000
     }
 }
 
@@ -188,10 +180,10 @@ final class RunnerNetworkRelay: @unchecked Sendable {
     func stop(deadline: DispatchTime? = nil) throws {
         // Tighten any in-flight stop's deadline before waiting on lock so a sleep
         // callback can immediately shorten an ordinary teardown's wait stages, and
-        // reset the shared deadline once all concurrent stop callers have exited.
+        // remove that caller's deadline before the next teardown takes the lock.
         stopSignal.enterStop(deadline: deadline)
-        defer { stopSignal.leaveStop() }
         try lock.withLock {
+            defer { stopSignal.leaveStop(deadline: deadline) }
             guard !removed else { return }
             try? lifetime.fileHandleForWriting.close()
             if launched, process.isRunning {
