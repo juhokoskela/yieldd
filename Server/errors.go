@@ -22,6 +22,9 @@ func transientCause(err error) bool {
 	if _, ok := err.(net.Error); ok {
 		return true
 	}
+	if _, ok := err.(*rateLimitError); ok {
+		return true
+	}
 	api, ok := err.(*apiError)
 	return ok && (api.status == 429 || api.status >= 500)
 }

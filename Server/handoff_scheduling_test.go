@@ -141,7 +141,7 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 			go func() {
 				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 				defer cancel()
-				renewed <- loop.submit(ctx, loop.leaseEvents, func(ctx context.Context) error {
+				renewed <- loop.invokeLeaseEvent(ctx, func(ctx context.Context) error {
 					auth, err := c.renewDevice(ctx, issued[name])
 					if err == nil && !auth.Continue {
 						return fmt.Errorf("renewal denied")
@@ -179,7 +179,6 @@ func TestDesiredCountGetsFullBudgetAfterSlowRenewals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.fenceAttempted = true
 		w.assignedJobs = slots + 1
 		scaled := make(chan error, 1)
 		go func() {
@@ -393,7 +392,10 @@ func TestReturningSlotRefreshesDemandAfterWait(t *testing.T) {
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.state.Leases) != 0 || w.demandCalls != 2 {
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.state.Leases) != 0 || w.demandCalls != 3 {
 		t.Fatal("returning capacity used stale demand")
 	}
 }
@@ -537,7 +539,7 @@ func TestRenewalGetsTurnBetweenSuccessfulFencePlacements(t *testing.T) {
 		go func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
-			renewed <- loop.submit(ctx, loop.leaseEvents, func(ctx context.Context) error {
+			renewed <- loop.invokeLeaseEvent(ctx, func(ctx context.Context) error {
 				auth, err := c.renewDevice(ctx, issued[names[2]])
 				if err == nil && !auth.Continue {
 					err = fmt.Errorf("renewal denied")
@@ -757,4 +759,104 @@ func TestRateLimitedDispatchAllowsHostedRetry(t *testing.T) {
 	if c.hostedDisabled || !c.hostedBackoffActive() || len(c.state.Leases) != 0 {
 		t.Fatal("expected a cleaned registration and a temporary cooldown")
 	}
+}
+
+func TestSelectedAcceptanceRunsBeforeLaterLeaseEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _ := concurrentFixture(t, 1)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		request := requestFor(c.device.pollNow(0))
+		loop := newCoordinatorLoop(t.Context(), c)
+		accepted := make(chan error, 1)
+		go func() {
+			accepted <- loop.invoke(t.Context(), func(ctx context.Context) error { _, err := c.acceptDevice(ctx, request); return err })
+		}()
+		call := <-loop.calls
+		finished := make(chan error, 1)
+		go func() {
+			finished <- loop.invokeLeaseEvent(t.Context(), func(context.Context) error { time.Sleep(2 * offerLifetime); return nil })
+		}()
+		synctest.Wait()
+		if err := loop.runOrdinaryCall(call); err != nil {
+			t.Fatal(err)
+		}
+		err := <-accepted
+		select {
+		case queued := <-loop.leaseEvents:
+			_ = loop.runCall(queued)
+		default:
+		}
+		<-finished
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCooldownCrossedDuringHostedReadRequiresFreshDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := multipleFallbackFixture(t, 2)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		w.assignedJobs = 1
+		c.refreshDemand = false
+		c.hostedBackoffUntil = time.Now().Add(time.Second)
+		c.bootstrap = bootstrapLookup{w, func(ctx context.Context, id int64) (*workflowRun, error) {
+			time.Sleep(2 * time.Second)
+			return w.getRun(ctx, id)
+		}}
+		for range 2 {
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if w.dispatched != 1 || w.demandCalls == 0 {
+			t.Fatalf("dispatches=%d demand reads=%d", w.dispatched, w.demandCalls)
+		}
+	})
+}
+
+func TestFirstFenceObservesAlreadyQueuedJobStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 2)
+		sibling := issueLocal(t, c, 1, 2)
+		lease := c.state.Leases[first.Runner]
+		lease.Local.Expires = time.Now().Add(-time.Second)
+		w.busy = false
+		w.assignedJobs = 2
+		loop := newCoordinatorLoop(t.Context(), c)
+		loop.demandObserved, loop.desiredCount = true, 2
+		events := make(chan error, 2)
+		go func() {
+			events <- loop.invokeLeaseEvent(t.Context(), func(ctx context.Context) error {
+				_, err := c.renewDevice(ctx, sibling)
+				return err
+			})
+		}()
+		synctest.Wait()
+		go func() {
+			events <- loop.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerID: lease.RunnerID, RunnerName: first.Runner})
+		}()
+		synctest.Wait()
+		if err := loop.redrive(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case queued := <-loop.leaseEvents:
+			_ = loop.runCall(queued)
+		default:
+		}
+		for range 2 {
+			if err := <-events; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.state.Leases[first.Runner].Local.Fenced || w.dispatched != 0 {
+			t.Fatal("started runner was replaced")
+		}
+	})
 }

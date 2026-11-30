@@ -342,11 +342,11 @@ func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, re
 	if loop == nil {
 		return &deviceError{status: http.StatusConflict, message: "coordinator queue identity does not match; retain local recovery state"}
 	}
-	calls := loop.calls
+	invoke := loop.invoke
 	if renewal {
-		calls = loop.leaseEvents
+		invoke = loop.invokeLeaseEvent
 	}
-	err := loop.submit(ctx, calls, func(ctx context.Context) error { return run(ctx, loop.worker) })
+	err := invoke(ctx, func(ctx context.Context) error { return run(ctx, loop.worker) })
 	var rejection *deviceError
 	if err != nil && !onlyCancellation(err) && !errors.As(err, &rejection) {
 		loop.worker.logger.Error("Device request failed", "error", err)

@@ -17,9 +17,10 @@ import (
 const cleanupRetryDelay = 5 * time.Second
 
 type coordinatorCall struct {
-	ctx    context.Context
-	run    func(context.Context) error
-	result chan error
+	placement bool
+	ctx       context.Context
+	run       func(context.Context) error
+	result    chan error
 }
 
 // One event loop owns all coordinator state, including writes that span remote API calls.
@@ -60,8 +61,8 @@ func (s *coordinatorLoop) run() error {
 		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
 			deadline = s.worker.verificationRetryAt
 		}
-		if !s.worker.hostedBackoffUntil.IsZero() && (deadline.IsZero() || s.worker.hostedBackoffUntil.Before(deadline)) {
-			deadline = s.worker.hostedBackoffUntil
+		if until := s.worker.hostedRetryAt(); !until.IsZero() && (deadline.IsZero() || until.Before(deadline)) {
+			deadline = until
 		}
 		protectDevices := s.protectColdDevices()
 		observeStartup := s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable
@@ -159,7 +160,7 @@ func (s *coordinatorLoop) run() error {
 
 func (s *coordinatorLoop) runOrdinaryCall(call coordinatorCall) error {
 	// Lease events run on their own budgets before the listener callback starts its turn.
-	if call.ctx.Err() == nil && s.ctx.Err() == nil {
+	if call.placement && call.ctx.Err() == nil && s.ctx.Err() == nil {
 		if err := s.yieldToLeaseEvents(); err != nil {
 			call.result <- err
 			return err
@@ -193,12 +194,8 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 }
 
 func (s *coordinatorLoop) yieldToLeaseEvents() error {
-	limit := 1
-	if s.worker.fenceAttempted {
-		limit = maximumAssignments
-	}
 	// Bound each batch by the slot limit so fencing progresses under renewal load.
-	for range limit {
+	for range maximumAssignments {
 		select {
 		case call := <-s.leaseEvents:
 			if err := s.runCall(call); err != nil {
@@ -255,14 +252,18 @@ func (s *coordinatorLoop) redrive() error {
 }
 
 func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) error) error {
-	return s.submit(ctx, s.calls, run)
+	return s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run})
 }
 
-func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCall, run func(context.Context) error) error {
-	call := coordinatorCall{ctx: ctx, run: run, result: make(chan error, 1)}
+func (s *coordinatorLoop) invokeLeaseEvent(ctx context.Context, run func(context.Context) error) error {
+	return s.enqueue(s.leaseEvents, coordinatorCall{ctx: ctx, run: run})
+}
+
+func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinatorCall) error {
+	call.result = make(chan error, 1)
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-call.ctx.Done():
+		return call.ctx.Err()
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	case calls <- call:
@@ -280,7 +281,7 @@ func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count in
 		actual, err = s.worker.HandleDesiredRunnerCount(ctx, count)
 		return err
 	}
-	err := s.invoke(ctx, run)
+	err := s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run, placement: true})
 	if err != nil {
 		return actual, &callbackError{err}
 	}
@@ -296,14 +297,14 @@ func (s *coordinatorLoop) suspendProvisioning() error {
 }
 
 func (s *coordinatorLoop) HandleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
-	err := s.submit(ctx, s.leaseEvents, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
+	err := s.invokeLeaseEvent(ctx, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
 	if err != nil {
 		return &callbackError{err}
 	}
 	return nil
 }
 func (s *coordinatorLoop) HandleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
-	err := s.submit(ctx, s.leaseEvents, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
+	err := s.invokeLeaseEvent(ctx, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
 	if err != nil {
 		return &callbackError{err}
 	}

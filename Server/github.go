@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/nacl/box"
@@ -28,6 +30,46 @@ type workflowRun struct {
 }
 
 type apiError struct{ status int }
+
+type rateLimitError struct {
+	*apiError
+	retryAt time.Time
+}
+
+func (e *rateLimitError) Unwrap() error { return e.apiError }
+
+func githubResponseError(response *http.Response) error {
+	failure := &apiError{response.StatusCode}
+	if failure.status != http.StatusForbidden && failure.status != http.StatusTooManyRequests {
+		return failure
+	}
+	now := time.Now()
+	var until time.Time
+	retry, parseErr := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 31)
+	if parseErr == nil {
+		until = now.Add(time.Duration(retry) * time.Second)
+	}
+	exhausted := response.Header.Get("X-RateLimit-Remaining") == "0"
+	if exhausted {
+		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && time.Unix(reset, 0).After(until) {
+			until = time.Unix(reset, 0)
+		}
+	}
+	if failure.status == http.StatusForbidden && !exhausted && until.IsZero() {
+		var body struct{ Message string }
+		if json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&body) != nil {
+			return failure
+		}
+		message := strings.ToLower(body.Message)
+		if !strings.Contains(message, "secondary rate limit") && !strings.Contains(message, "api rate limit exceeded") {
+			return failure
+		}
+	}
+	if until.IsZero() {
+		until = now.Add(time.Minute)
+	}
+	return &rateLimitError{failure, until}
+}
 
 type missingWorkflowRun struct{ id int64 }
 
@@ -95,7 +137,7 @@ func (g *githubAPI) request(ctx context.Context, method, path string, body, outp
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &apiError{response.StatusCode}
+		return githubResponseError(response)
 	}
 	if output == nil {
 		return nil

@@ -67,6 +67,7 @@ type coordinator struct {
 	cleanupRetry           map[string]leaseRetry
 	fenceDelay             map[string]time.Duration
 	hostedBackoffUntil     time.Time
+	hostedRateLimitUntil   time.Time
 	hostedBackoffDelay     time.Duration
 	lastHostedFailure      time.Time
 	hostedDisabled         bool
@@ -163,6 +164,7 @@ func (c *coordinator) hostedBlocked() bool {
 			return true
 		}
 	}
+	// Only a new reconciliation consumes the cooldown and confirms current demand.
 	return c.hostedDisabled || c.hostedBackoffActive() || c.fallbackFull()
 }
 
@@ -180,8 +182,15 @@ func (c *coordinator) waitForPlacement(countsAgree bool) bool {
 	return true
 }
 
+func (c *coordinator) hostedRetryAt() time.Time {
+	if c.hostedRateLimitUntil.After(c.hostedBackoffUntil) {
+		return c.hostedRateLimitUntil
+	}
+	return c.hostedBackoffUntil
+}
+
 func (c *coordinator) hostedBackoffActive() bool {
-	return time.Now().Before(c.hostedBackoffUntil)
+	return !c.hostedRetryAt().IsZero()
 }
 
 type leaseRetry struct {
@@ -392,7 +401,8 @@ func (c *coordinator) HandleDesiredRunnerCount(ctx context.Context, count int) (
 }
 
 func (c *coordinator) expireHostedBackoff() {
-	if !c.hostedBackoffUntil.IsZero() && !time.Now().Before(c.hostedBackoffUntil) {
+	if until := c.hostedRetryAt(); !until.IsZero() && !time.Now().Before(until) {
+		c.hostedRateLimitUntil = time.Time{}
 		c.refreshDemand = true
 		c.hostedBackoffUntil = time.Time{}
 	}
@@ -632,7 +642,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	countsAgree := count == listenerCount
 	count = min(count, maximumAssignments)
 	if count <= c.supplyCount() {
-		c.refreshOnPlacement = false
+		c.refreshOnPlacement = !countsAgree
 		// The listener can repeat a stale positive count on every empty poll.
 		if count > 0 && countsAgree {
 			c.refreshDemand = false
@@ -662,7 +672,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		count = min(refreshed, maximumAssignments)
 		if count <= c.supplyCount() {
-			c.refreshOnPlacement = false
+			c.refreshOnPlacement = refreshed != listenerCount
 			c.device.forget(c.state.Owner)
 			return nil
 		}
@@ -964,7 +974,13 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 		if dispatchRejected(err) {
 			if a.state.Config.DeviceID != "" {
 				conclusion := "rejected"
-				if hasHTTPStatus(err, http.StatusTooManyRequests) {
+				var limited *rateLimitError
+				if errors.As(err, &limited) {
+					conclusion = "rate_limited"
+					if limited.retryAt.After(a.hostedRateLimitUntil) {
+						a.hostedRateLimitUntil = limited.retryAt
+					}
+				} else if hasHTTPStatus(err, http.StatusTooManyRequests) {
 					conclusion = "rate_limited"
 				}
 				if saveErr := a.beginCleanup(conclusion); saveErr != nil {
@@ -1147,8 +1163,11 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 			now := time.Now()
 			a.lastHostedFailure = now
 			a.hostedBackoffDelay = min(max(cleanupRetryDelay, a.hostedBackoffDelay*2), hostedMaximumBackoffDelay)
+			if l.Conclusion == "rate_limited" {
+				a.hostedBackoffDelay = max(a.hostedBackoffDelay, time.Minute)
+			}
 			a.hostedBackoffUntil = now.Add(a.hostedBackoffDelay)
-			a.logger.Warn("Bootstrap concluded unsuccessfully; backing off hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion, "retry_delay", a.hostedBackoffDelay)
+			a.logger.Warn("Bootstrap concluded unsuccessfully; backing off hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion, "retry_delay", time.Until(a.hostedRetryAt()))
 		}
 	}
 	return true, nil
