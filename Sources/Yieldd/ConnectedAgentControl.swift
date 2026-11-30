@@ -558,10 +558,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
             notifyStateChanged()
         case let .interrupted(id, reason):
             lock.withLock {
-                guard workers[worker]?.runner == id.value else { return }
+                guard workers[worker]?.runner == id.value, let interruption = AgentRunnerInterruption.Reason(reason) else { return }
                 let url = workers[worker]?.githubRunURL
                 workers[worker]?.lastInterruption = AgentRunnerInterruption(runner: id.value,
-                    reason: reason == .operatorAborted ? .operatorAbort : (reason == .sleepInterrupted ? .sleep : .reclaim), occurredAt: currentDate(), runURL: url)
+                    reason: interruption, occurredAt: currentDate(), runURL: url)
                 workers[worker]?.phase = .cleaningUp
             }
             notifyStateChanged()

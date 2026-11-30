@@ -138,7 +138,7 @@ struct AgentMeetingModeCommand: ParsableCommand {
         try requireInstalledConnectedAgent()
         let request = AgentControlRequest(action: "meeting-mode", durationSeconds: minutes.map { Double($0) * 60 },
                                          enabled: mode == .on, cpus: cpus)
-        print(try requestAgentControl(request.encodedCommand()).admissionSummary)
+        print(try requestAgentControl(request.encodedCommand()).meetingModeSummary)
     }
 }
 

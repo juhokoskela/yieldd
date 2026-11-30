@@ -29,8 +29,11 @@ final class AgentPowerSource: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "dev.yieldd.agent.power")
     private let publication = DispatchQueue(label: "dev.yieldd.agent.power.changes")
-    private var cached = HostPowerStatus.unknown
-    private var updatedAt: TimeInterval?
+    private struct Reading {
+        let power: HostPowerStatus
+        let time: TimeInterval
+    }
+    private let cache = OSAllocatedUnfairLock<Reading?>(initialState: nil)
     private var discharge = ACDischargeObservation()
     private var sampler: DispatchSourceTimer?
     private var tokens: [Int32] = []
@@ -68,24 +71,25 @@ final class AgentPowerSource: @unchecked Sendable {
         queue.sync {
             for name in notifications {
                 var token: Int32 = 0
-                if notify_register_dispatch(name, &token, queue, { [weak self] _ in self?.sample() }) == NOTIFY_STATUS_OK {
+                if notify_register_dispatch(name, &token, queue, { [weak self] _ in _ = self?.sample() }) == NOTIFY_STATUS_OK {
                     tokens.append(token)
                 }
             }
-            sample()
+            _ = sample()
         }
     }
 
-    private func sample() {
+    @discardableResult
+    private func sample() -> HostPowerStatus {
         let raw = readStatus()
         let now = currentTime()
         let next = sampleDischarge ? discharge.observe(raw, at: now) : raw
-        if sampleDischarge && raw.source == .ac && raw.drainingOnAC {
+        if sampleDischarge && raw.source == .ac && raw.batteryPercent != nil {
             if sampler == nil {
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 let interval = refreshTTL ?? 10
-                timer.schedule(deadline: .now() + interval, repeating: interval)
-                timer.setEventHandler { [weak self] in self?.sample() }
+                timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(Int(min(1, interval / 10) * 1000)))
+                timer.setEventHandler { [weak self] in _ = self?.sample() }
                 sampler = timer
                 timer.resume()
             }
@@ -93,18 +97,23 @@ final class AgentPowerSource: @unchecked Sendable {
             sampler?.cancel()
             sampler = nil
         }
-        let changed = updatedAt != nil && next != cached
-        updatedAt = now
-        cached = next
+        let changed = cache.withLock { previous in
+            defer { previous = Reading(power: next, time: now) }
+            return previous.map { $0.power != next } ?? false
+        }
         if changed { publication.async(execute: onStatusChange) }
+        return next
     }
 
     func status() -> HostPowerStatus {
-        let base = queue.sync {
-            if tokens.isEmpty || (refreshTTL.map { currentTime() - (updatedAt ?? -.infinity) >= $0 } ?? false) {
-                sample()
-            }
-            return cached
+        func fresh() -> HostPowerStatus? {
+            guard !tokens.isEmpty, let value = cache.withLock({ $0 }) else { return nil }
+            if let refreshTTL, currentTime() - value.time >= refreshTTL { return nil }
+            return value.power
+        }
+        let base = fresh() ?? queue.sync {
+            if let value = fresh() { return value }
+            return sample()
         }
         guard observeLowPowerMode else { return base }
         let liveLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled

@@ -44,7 +44,18 @@ struct AgentReportedError: Codable, Equatable, Sendable {
 }
 
 struct AgentRunnerInterruption: Codable, Equatable, Sendable {
-    enum Reason: String, Codable, Sendable { case reclaim, sleep, operatorAbort }
+    enum Reason: String, Codable, Sendable {
+        case reclaim, sleep, operatorAbort
+
+        init?(_ error: ConnectedExecutionError) {
+            switch error {
+            case .reclaimed: self = .reclaim
+            case .sleepInterrupted: self = .sleep
+            case .operatorAborted: self = .operatorAbort
+            case .expired, .revoked: return nil
+            }
+        }
+    }
     let runner: String
     let reason: Reason
     let occurredAt: Date
@@ -162,6 +173,7 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         return lines.joined(separator: "\n")
     }
     lines.append("Service: \(status.phase.rawValue), \(status.admissionSummary)")
+    if status.meetingMode != nil { lines.append(status.meetingModeSummary) }
     if let server = status.server { lines.append("Coordinator: \(server)") }
     if let deviceID = status.deviceID { lines.append("Device: \(deviceID)") }
     lines.append("Active assignments or cleanup: \(status.activeAssignments)")
@@ -198,6 +210,14 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
 }
 
 extension AgentControlSnapshot {
+    var meetingModeSummary: String {
+        guard meetingMode == true else { return "Meeting Mode is off." }
+        var message = "Meeting Mode is on"
+        if let meetingModeCPUs { message += " (target \(meetingModeCPUs) vCPUs)" }
+        if let meetingModeUntil { message += " until " + meetingModeUntil.ISO8601Format() }
+        return message + "."
+    }
+
     var admissionSummary: String {
         var reasons = (admissionReasons ?? []).compactMap { reason -> String? in
             switch reason {

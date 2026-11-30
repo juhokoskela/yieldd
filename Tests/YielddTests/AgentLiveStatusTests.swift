@@ -161,12 +161,37 @@ func transientACDischargeResetsOnRecoveryOrMissingSamples() {
 @Test
 func dischargeSamplingPublishesWithoutStatusPolls() throws {
     let now = Mutex<TimeInterval>(0)
+    let draining = Mutex(false)
+    let sampledDrain = DispatchSemaphore(value: 0)
     let changed = DispatchSemaphore(value: 0)
     let source = AgentPowerSource(notifications: [], refreshTTL: 0.02, sampleDischarge: true,
         currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() },
-        readStatus: { HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: true) })
+        readStatus: {
+            let active = draining.withLock { $0 }
+            if active { sampledDrain.signal() }
+            return HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: active)
+        })
+    draining.withLock { $0 = true }
+    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
+    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
     now.withLock { $0 = 20 }
     #expect(changed.wait(timeout: .now() + 2) == .success)
     #expect(source.status().drainingOnAC)
     #expect(changed.wait(timeout: .now() + 0.05) == .timedOut)
+}
+
+
+@Test
+func meetingModeConfirmationSurvivesManualPause() throws {
+    let directory = try liveStatusDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let control = ConnectedAgentControl(directory: directory)
+    _ = try control.request("pause")
+    let enabled = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 600, enabled: true, cpus: 2).encodedCommand())
+    #expect(enabled.paused)
+    #expect(enabled.meetingModeSummary.contains("target 2 vCPUs"))
+    #expect(enabled.meetingModeSummary.contains("until"))
+    let disabled = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: false).encodedCommand())
+    #expect(disabled.paused)
+    #expect(disabled.meetingModeSummary == "Meeting Mode is off.")
 }
