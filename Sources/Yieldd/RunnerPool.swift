@@ -105,6 +105,7 @@ final class RunnerPoolStop: @unchecked Sendable {
         precondition(interval.isFinite && interval >= 0)
         let deadline = continuousMonotonicSeconds() + interval
         let signal = RunnerWakeSignal()
+        // Register before checking eligibility so a concurrent transition wakes this wait.
         try withWakeSignal(signal) {
             while true {
                 try check()

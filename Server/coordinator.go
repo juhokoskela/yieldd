@@ -870,9 +870,11 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 	next := *l
 	next.RunnerID, next.DispatchIntent = generated.Runner.ID, true
 	if err := a.replace(&next); err != nil {
+		// Rename may have published intent before directory sync failed.
 		return errors.Join(err, a.beginCleanup(""))
 	}
 	if err := ctx.Err(); err != nil {
+		// The durable save can outlast the deadline; keep cleanup intent recorded.
 		return errors.Join(err, a.beginCleanup(""))
 	}
 	l = a.lease

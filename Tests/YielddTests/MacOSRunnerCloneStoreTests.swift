@@ -36,6 +36,15 @@ func cloneSweepRemovesOnlyUnleasedDirectoriesAndNeverFollowsSymlinks() throws {
     let f4 = try ProbeBundleFixture()
     try MacOSRunnerCloneStore(rootURL: f4.cloneRootURL).removeUnleased()
     #expect(!FileManager.default.fileExists(atPath: f4.cloneRootURL.path))
+
+    let f5 = try ProbeBundleFixture()
+    let legacyProbes = f5.rootURL.appendingPathComponent("macos-probes", isDirectory: true)
+    let abandonedProbe = legacyProbes.appendingPathComponent("yieldd-net-\(UUID().uuidString.lowercased()).bundle", isDirectory: true)
+    let sentinel = legacyProbes.appendingPathComponent("keep-sentinel.bundle", isDirectory: true)
+    try FileManager.default.createDirectory(at: abandonedProbe, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: sentinel, withIntermediateDirectories: true)
+    try MacOSRunnerCloneStore(rootURL: f5.cloneRootURL, legacyProbeRootURL: legacyProbes).removeUnleased()
+    #expect(!FileManager.default.fileExists(atPath: abandonedProbe.path) && FileManager.default.fileExists(atPath: sentinel.path))
 }
 
 @Test

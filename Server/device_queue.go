@@ -318,14 +318,6 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 	}
 }
 
-func (d *deviceRouter) invoke(ctx context.Context, request deviceRequest, run func(context.Context, *coordinator) error) error {
-	return d.invokeCall(ctx, request, false, run)
-}
-
-func (d *deviceRouter) invokeRenewal(ctx context.Context, request deviceRequest, run func(context.Context, *coordinator) error) error {
-	return d.invokeCall(ctx, request, true, run)
-}
-
 func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, renewal bool, run func(context.Context, *coordinator) error) error {
 	loop := d.loops[request.Owner]
 	if loop == nil {

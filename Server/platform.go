@@ -14,6 +14,7 @@ import (
 	"github.com/actions/scaleset/listener"
 )
 
+// The upstream listener deliberately strips cancellation while acknowledging messages and acquiring jobs.
 type shutdownAwareListenerClient struct {
 	listener.Client
 	lifetime context.Context

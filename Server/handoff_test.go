@@ -1090,7 +1090,7 @@ func TestFenceSchedulingFairnessAndPriority(t *testing.T) {
 			renewed := make(chan error, slots)
 			for _, req := range reqs {
 				go func() {
-					renewed <- router.invokeRenewal(t.Context(), req, func(ctx context.Context, worker *coordinator) error {
+					renewed <- router.invokeCall(t.Context(), req, true, func(ctx context.Context, worker *coordinator) error {
 						time.Sleep(15*time.Second + 250*time.Millisecond)
 						auth, err := worker.renewDevice(ctx, req)
 						if err == nil && !auth.Continue {
@@ -1127,7 +1127,7 @@ func TestFenceSchedulingFairnessAndPriority(t *testing.T) {
 			renewal := make(chan bool, 1)
 			go func() {
 				var auth *deviceAuthorization
-				err := router.invokeRenewal(t.Context(), req, func(ctx context.Context, c *coordinator) error {
+				err := router.invokeCall(t.Context(), req, true, func(ctx context.Context, c *coordinator) error {
 					var err error
 					auth, err = c.renewDevice(ctx, req)
 					return err

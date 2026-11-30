@@ -78,6 +78,15 @@ func storageQuotaStopsWritesButNotRecoveryJournal() throws {
     try clones.remove(id); #expect(!FileManager.default.fileExists(atPath: clone.path))
     try journal.clear(); #expect(try journal.load() == nil)
 
+    // Upgrade recovery sweeps abandoned legacy macos-probes bundles without touching unrelated files.
+    let legacyProbes = storage.volumeURL.appendingPathComponent("macos-probes", isDirectory: true)
+    let abandonedProbe = legacyProbes.appendingPathComponent("yieldd-net-\(UUID().uuidString.lowercased()).bundle", isDirectory: true)
+    let sentinel = legacyProbes.appendingPathComponent("unrelated.txt")
+    try FileManager.default.createDirectory(at: abandonedProbe, withIntermediateDirectories: true)
+    try Data("keep".utf8).write(to: sentinel)
+    try removeUnleasedRunnerFiles(in: leases.directory)
+    #expect(!FileManager.default.fileExists(atPath: abandonedProbe.path) && FileManager.default.fileExists(atPath: sentinel.path))
+
     _ = try run("/usr/bin/hdiutil", ["detach", base.path]); mounted = false
     #expect(throws: (any Error).self) { try MacOSRunnerCloneStore(stateDirectory: leases.directory).remove(id) }
     #expect(!FileManager.default.fileExists(atPath: volume.path))

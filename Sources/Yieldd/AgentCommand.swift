@@ -98,8 +98,9 @@ struct AgentMeetingModeCommand: ParsableCommand {
     @Option(help: "Linux CPU target (2 or 4 vCPUs).") var cpus: Int?
 
     func validate() throws {
-        if minutes != nil, mode != .on { throw ValidationError("Use --minutes with on and choose 1 to 10080 minutes.") }
-        try validateMinutesRange(minutes, message: "Use --minutes with on and choose 1 to 10080 minutes.")
+        if let minutes, mode != .on || !(1...10_080).contains(minutes) {
+            throw ValidationError("Use --minutes with on and choose 1 to 10080 minutes.")
+        }
         if let cpus, cpus != 2 && cpus != 4 { throw ValidationError("Choose 2 or 4 vCPUs.") }
     }
 

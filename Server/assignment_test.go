@@ -61,10 +61,10 @@ func TestConcurrentLocalAssignmentsAndCapacityBounds(t *testing.T) {
 				if slot == 0 {
 					first = req
 				}
-				noErr(t, router.invoke(t.Context(), req, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
+				noErr(t, router.invokeCall(t.Context(), req, false, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
 			}
 			synctest.Wait()
-			noErr(t, router.invoke(t.Context(), first, func(ctx context.Context, c *coordinator) error {
+			noErr(t, router.invokeCall(t.Context(), first, false, func(ctx context.Context, c *coordinator) error {
 				w.assignedJobs = 2
 				return c.completeDevice(ctx, first)
 			}))
@@ -280,7 +280,7 @@ func TestSlowFallbackLongPollsAndJournalValidation(t *testing.T) {
 			for slot := range 3 {
 				synctest.Wait()
 				req := requestFor(mustOffer(t, router.queue, slot))
-				noErr(t, router.invoke(t.Context(), req, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
+				noErr(t, router.invokeCall(t.Context(), req, false, func(ctx context.Context, c *coordinator) error { _, err := c.acceptDevice(ctx, req); return err }))
 			}
 			synctest.Wait()
 			must(t, len(c.state.Leases) == 3, "listener serialized demand", len(c.state.Leases))

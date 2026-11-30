@@ -11,6 +11,7 @@ struct ArchiveCacheVolume {
     func open() throws -> Store {
         let fm = FileManager.default
         let contents = Set(try fm.contentsOfDirectory(atPath: directory.path))
+        // The owner lock is inherited by hdiutil, so recovery cannot race an old create.
         if contents.contains("creating.sparseimage") {
             guard unlink(directory.appendingPathComponent("creating.sparseimage").path) == 0 else { throw lastPOSIXError() }
         }

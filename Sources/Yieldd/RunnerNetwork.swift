@@ -49,6 +49,7 @@ struct RunnerNetwork: RunnerNetworking {
     }
 }
 
+// Callers hold runner ownership; every directory check rejects replaced paths rather than following symlinks.
 struct RunnerNetworkDirectories {
     let rootURL: URL
     private static let keyBytes = 12

@@ -35,4 +35,4 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer Scripts/build-local-app
 
 The command boots a disposable clone and checks SSH, console login, the GUI domain, Xcode, an available compatible iOS runtime and iPhone device type, simulator boot, and screenshot capture. It does not require the newest runtime or device, or test simulator teardown. Fix a reported prerequisite in the template, shut it down, and repeat validation. Cleanup is attempted even after a timeout; if destruction fails, the command reports it and leaves the clone for recovery. Validation does not download or update Xcode or simulator runtimes.
 
-After validation passes, [verify a macOS workflow through the coordinator](../README.md#verify-an-enrolled-mac). Each job gets a fresh template clone.
+After validation passes, [verify a macOS workflow through the coordinator](../README.md#running-at-login--recovery). Each job gets a fresh template clone.

@@ -39,24 +39,47 @@ func removeUnleasedRunnerFiles(in directory: URL, ownershipDescriptor: Int32? = 
 
 struct MacOSRunnerCloneStore {
     let rootURL: URL
-    private let validateRoot: () throws -> Void
+    private let legacyProbeRootURL: URL?
+    private let validateRoot: (URL) throws -> Void
 
-    init(rootURL: URL) { self.rootURL = rootURL; validateRoot = {} }
+    init(rootURL: URL, legacyProbeRootURL: URL? = nil) {
+        self.rootURL = rootURL
+        self.legacyProbeRootURL = legacyProbeRootURL
+        validateRoot = { _ in }
+    }
 
     init(stateDirectory: URL, executor: any ProcessExecuting = ProcessExecutor()) throws {
         let storage = try RunnerStorage.required(in: stateDirectory)
         rootURL = storage.clonesURL
-        validateRoot = {
+        // Keep sweeping legacy macos-probes clones left by pre-retirement probe crashes on the shared quota volume.
+        legacyProbeRootURL = storage.volumeURL.appendingPathComponent("macos-probes", isDirectory: true)
+        validateRoot = { url in
             let current = try RunnerStorage.validated(in: stateDirectory, executor: executor)
             guard current == storage else { throw RunnerStorageError.volumeUnavailable(path: storage.volumePath) }
-            try current.validatePath(current.clonesURL)
+            try current.validatePath(url)
         }
     }
 
     func removeUnleased(checkCancellation: () throws -> Void = {}) throws {
-        guard try rootExists() else { return }
         var failures: [any Error] = []
-        for entry in try FileManager.default.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+        let roots = [rootURL] + (legacyProbeRootURL.map { [$0] } ?? [])
+        for root in roots {
+            try checkCancellation()
+            do { try removeUnleased(in: root, checkCancellation: checkCancellation) }
+            catch {
+                if isCancellation(error) { throw error }
+                if case let MacOSRunnerCloneStoreError.cleanupFailed(entries) = error { failures.append(contentsOf: entries) }
+                else { failures.append(error) }
+            }
+        }
+        if failures.count == 1, let cloneError = failures[0] as? MacOSRunnerCloneStoreError { throw cloneError }
+        if !failures.isEmpty { throw MacOSRunnerCloneStoreError.cleanupFailed(failures) }
+    }
+
+    private func removeUnleased(in root: URL, checkCancellation: () throws -> Void) throws {
+        guard try rootExists(at: root) else { return }
+        var failures: [any Error] = []
+        for entry in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
             try checkCancellation()
             guard ["creating", "bundle"].contains(entry.pathExtension),
                   RunnerID(value: entry.deletingPathExtension().lastPathComponent).isValid else { continue }
@@ -68,14 +91,14 @@ struct MacOSRunnerCloneStore {
         if !failures.isEmpty { throw MacOSRunnerCloneStoreError.cleanupFailed(failures) }
     }
 
-    private func rootExists() throws -> Bool {
-        try validateRoot()
+    private func rootExists(at url: URL) throws -> Bool {
+        try validateRoot(url)
         var status = stat()
-        guard Darwin.lstat(rootURL.path, &status) == 0 else {
+        guard Darwin.lstat(url.path, &status) == 0 else {
             if errno == ENOENT { return false }
             throw lastPOSIXError()
         }
-        guard status.st_mode & S_IFMT == S_IFDIR else { throw MacOSRunnerCloneStoreError.invalidRoot(rootURL.path) }
+        guard status.st_mode & S_IFMT == S_IFDIR else { throw MacOSRunnerCloneStoreError.invalidRoot(url.path) }
         return true
     }
 
@@ -84,7 +107,7 @@ struct MacOSRunnerCloneStore {
 
     func remove(_ id: RunnerID) throws {
         let urls = try [creatingURL(for: id), bundleURL(for: id)]
-        guard try rootExists() else { return }
+        guard try rootExists(at: rootURL) else { return }
         var failures: [any Error] = []
         for url in urls {
             do { try FileManager.default.removeItem(at: url) }

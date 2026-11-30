@@ -474,9 +474,18 @@ func TestLocalAuthorization(t *testing.T) {
 		mustAccept(t, c, req)
 		id := singleLease(c.state).RunnerID
 		mustJobCompleted(t, c, req.Runner, id, 0, "Succeeded")
-		// Legacy journals carrying retired job_succeeded must still load during interrupted upgrades.
+		// Legacy journals carrying retired job_succeeded must still load during interrupted upgrades,
+		// while unknown fields and non-boolean job_succeeded remain rejected.
 		raw, err := store.root.ReadFile("state.json")
 		noErr(t, err)
+		for _, bad := range []string{
+			strings.Replace(string(raw), `"job_completed":true`, `"job_completed":true,"unknown_field":true`, 1),
+			strings.Replace(string(raw), `"job_completed":true`, `"job_completed":true,"job_succeeded":"yes"`, 1),
+		} {
+			noErr(t, store.root.WriteFile("state.json", []byte(bad), 0o600))
+			_, err := store.load(c.state.Config)
+			must(t, err != nil, "strict localLease decoder accepted invalid journal")
+		}
 		patched := strings.Replace(string(raw), `"job_completed":true`, `"job_completed":true,"job_succeeded":true`, 1)
 		must(t, patched != string(raw), "missing job_completed field")
 		noErr(t, store.root.WriteFile("state.json", []byte(patched), 0o600))

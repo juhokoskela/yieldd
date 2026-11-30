@@ -328,11 +328,11 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		a.device.forget(a.state.Owner)
 		return false, nil
 	}
-	// An expired, unaccepted offer never carried credentials, so converting it to hosted provisioning is safe.
 	if demand <= a.possibleSupply()-1 {
 		a.refreshOnPlacement = true
 		return a.retireLease(ctx, "", true)
 	}
+	// An expired, unaccepted offer never carried credentials, so converting it to hosted provisioning is safe.
 	if err := a.saveLocal(nil); err != nil {
 		return false, err
 	}
