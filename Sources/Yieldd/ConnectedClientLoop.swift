@@ -53,6 +53,7 @@ func runConnectedClient(
     }
     try recoverWithRetry()
     var reportedBlocked = false
+    var cancelledPoll = false
     while true {
         try checkCancellation()
         do {
@@ -73,7 +74,17 @@ func runConnectedClient(
                 try wait(5)
                 continue
             }
-            guard let offer = try poll() else { try wait(1); continue }
+            let nextOffer: ConnectedOffer?
+            do {
+                nextOffer = try poll()
+            } catch ConnectedRunnerError.http(409, _, "one poll per worker slot") where cancelledPoll {
+                // The server may still be unwinding the poll we just cancelled.
+                cancelledPoll = false
+                try wait(0.2)
+                continue
+            }
+            cancelledPoll = false
+            guard let offer = nextOffer else { try wait(1); continue }
             // Polling advertises a snapshot, not a reservation. Another slot can win
             // capacity before an offer arrives; decline without accepting credentials.
             guard let reservation = try acquire() else {
@@ -91,6 +102,7 @@ func runConnectedClient(
             try run(offer, reservation.allocation, releaseCapacity)
             finishAssignment()
         } catch is PollEligibilityChanged {
+            cancelledPoll = true
             continue
         } catch {
             if case let RunnerSessionError.operationAndCleanupFailed(operation, cleanup) = error,

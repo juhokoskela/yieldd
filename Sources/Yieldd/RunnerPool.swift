@@ -38,9 +38,30 @@ struct RunnerPool: Sendable {
     }
 }
 
+// A single waiter needs one pending notification even when several producers signal it.
+final class RunnerWakeSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var pending = false
+
+    func signal() {
+        lock.withLock {
+            guard !pending else { return }
+            pending = true
+            semaphore.signal()
+        }
+    }
+
+    @discardableResult
+    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
+        let result = semaphore.wait(timeout: timeout)
+        if result == .success { lock.withLock { pending = false } }
+        return result
+    }
+}
+
 final class RunnerPoolStop: @unchecked Sendable {
-    private var generation: UInt64 = 0
-    private var pollSignals: [UUID: DispatchSemaphore] = [:]
+    private var waiters: [ObjectIdentifier: RunnerWakeSignal] = [:]
 
     private let condition = NSCondition()
     private let shutdownTimeout: TimeInterval?
@@ -80,7 +101,7 @@ final class RunnerPoolStop: @unchecked Sendable {
                 )
             }
             requested = true
-            for signal in pollSignals.values { signal.signal() }
+            for signal in waiters.values { signal.signal() }
             condition.broadcast()
             return true
         }
@@ -104,18 +125,16 @@ final class RunnerPoolStop: @unchecked Sendable {
         }
     }
 
-    func withPollSignal<T>(_ signal: DispatchSemaphore, perform: () throws -> T) rethrows -> T {
-        let key = UUID()
-        condition.withLock { pollSignals[key] = signal }
-        defer { _ = condition.withLock { pollSignals.removeValue(forKey: key) } }
+    func withWakeSignal<T>(_ signal: RunnerWakeSignal, perform: () throws -> T) rethrows -> T {
+        let key = ObjectIdentifier(signal)
+        condition.withLock { waiters[key] = signal }
+        defer { _ = condition.withLock { waiters.removeValue(forKey: key) } }
         return try perform()
     }
 
     func wake() {
         condition.withLock {
-            for signal in pollSignals.values { signal.signal() }
-            generation &+= 1
-            condition.broadcast()
+            for signal in waiters.values { signal.signal() }
         }
     }
 
@@ -126,19 +145,15 @@ final class RunnerPoolStop: @unchecked Sendable {
     func wait(for interval: TimeInterval, while shouldWait: () throws -> Bool) throws {
         precondition(interval.isFinite && interval >= 0)
         let deadline = continuousMonotonicSeconds() + interval
-        while true {
-            let observed = try condition.withLock {
-                if requested { throw CancellationError() }
-                return generation
-            }
-            guard try shouldWait() else { return }
-            let remaining = deadline - continuousMonotonicSeconds()
-            guard remaining > 0 else { return }
-            // Check the generation again after the predicate, so changes in between cannot be lost.
-            condition.withLock {
-                if !requested && observed == generation {
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: remaining))
-                }
+        let signal = RunnerWakeSignal()
+        // Register before checking eligibility so a concurrent transition wakes this wait.
+        try withWakeSignal(signal) {
+            while true {
+                try check()
+                guard try shouldWait() else { return }
+                let remaining = deadline - continuousMonotonicSeconds()
+                guard remaining > 0 else { return }
+                signal.wait(timeout: .now() + remaining)
             }
         }
     }

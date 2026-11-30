@@ -264,7 +264,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         meetingModeCPUs = configuredCPUs == 4 ? 4 : 2
         sleepCoordinator.setStateCallbacks(
             onWillSleep: { [weak self] in
-                self?.notifyStateChanged()
+                self?.notifyAdmissionChanged()
             },
             onDidWake: { [weak self] in
                 self?.reconcilePolicies(forceTimerReschedule: true, notifyAlways: true)

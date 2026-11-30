@@ -147,8 +147,17 @@ func runConnectedService(
         let cacheSocket = archiveService?.socketURL
         let sleepCoordinator = control?.sleepCoordinator ?? ConnectedSleepCoordinator()
         let powerMonitor = SystemPowerMonitor(
-            onWillSleep: { sleepCoordinator.handleSystemWillSleep(); stop.wake() },
-            onDidWake: { sleepCoordinator.handleSystemDidWake(); stop.wake() }
+            onWillSleep: {
+                sleepCoordinator.handleSystemWillSleep()
+                if control == nil { stop.wake() }
+            },
+            onDidWake: {
+                sleepCoordinator.handleSystemDidWake()
+                if control == nil {
+                    stop.wake()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + ConnectedSleepCoordinator.wakeHoldDownDuration) { [weak stop] in stop?.wake() }
+                }
+            }
         )
         guard powerMonitor.start() else {
             throw SystemPowerMonitorError.registrationFailed

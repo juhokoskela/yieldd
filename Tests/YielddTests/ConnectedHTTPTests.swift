@@ -14,7 +14,7 @@ func connectedHTTPUsesBearerAuthenticationAndWireIdentity(slot: Int) throws {
     let original = server.client
     let client = ConnectedHTTPClient(server: original.server, deviceID: original.deviceID, token: original.token,
                                      slot: slot, checkCancellation: {})
-    let offer = try #require(try client.poll())
+    let offer = try #require(try client.poll(stop: RunnerPoolStop()))
     #expect(offer.repository == "owner/repo")
     #expect(offer.slot == slot)
     let request = server.request
@@ -30,7 +30,7 @@ func connectedHTTPRejectsAnotherWorkersOfferBeforeSendingCredentialsOrCleanup() 
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
     defer { server.close() }
     let client = server.client
-    #expect(throws: ConnectedRunnerError.invalidOffer) { try client.poll() }
+    #expect(throws: ConnectedRunnerError.invalidOffer) { try client.poll(stop: RunnerPoolStop()) }
     let offer = try JSONDecoder().decode(ConnectedOffer.self, from: Data(body.utf8))
     for action in ["accept", "renew", "complete"] {
         #expect(throws: ConnectedRunnerError.invalidOffer) {
@@ -56,9 +56,9 @@ func connectedHTTPRoutesMacOSAndRejectsLinuxOffers(wrongPlatform: Bool) throws {
     let client = ConnectedHTTPClient(server: original.server, deviceID: original.deviceID,
         token: original.token, platform: .macOS, checkCancellation: {})
     if wrongPlatform {
-        #expect(throws: ConnectedRunnerError.invalidOffer) { try client.poll() }
+        #expect(throws: ConnectedRunnerError.invalidOffer) { try client.poll(stop: RunnerPoolStop()) }
     } else {
-        #expect(try client.poll()?.runnerPlatform == .macOS)
+        #expect(try client.poll(stop: RunnerPoolStop())?.runnerPlatform == .macOS)
     }
     #expect(server.request.contains("POST /v1/macos/poll HTTP/1.1"))
 }
@@ -69,7 +69,7 @@ func connectedHTTPRejectsRedirectsAndErrorsWithoutLeakingBodies(_ status: Int) t
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 \(status) Error\r\nLocation: http://127.0.0.1:1/stolen\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
     defer { server.close() }
     do {
-        _ = try server.client.poll()
+        _ = try server.client.poll(stop: RunnerPoolStop())
         Issue.record("Expected HTTP rejection")
     } catch {
         #expect(error as? ConnectedRunnerError == .http(status, request: "POST /v1/poll (linux ARM64 slot 0)"))
@@ -91,7 +91,7 @@ func connectedHTTPOmitsUnexpectedResponseBodies(_ body: String) throws {
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
     defer { server.close() }
     #expect(throws: ConnectedRunnerError.http(409, request: "POST /v1/poll (linux ARM64 slot 0)")) {
-        try server.client.poll()
+        try server.client.poll(stop: RunnerPoolStop())
     }
 }
 
@@ -109,7 +109,7 @@ func connectedHTTPErrorsIdentifyTheRequestAndCoordinatorReason(_ platform: Runne
         platform: platform == .linux ? "linux" : "macos", architecture: "arm64", slot: 2)
     do {
         switch action {
-        case "poll": _ = try client.poll()
+        case "poll": _ = try client.poll(stop: RunnerPoolStop())
         case "accept": _ = try client.accept(offer)
         case "decline": try client.decline(offer)
         case "complete": try client.complete(offer)
@@ -129,8 +129,8 @@ func connectedHTTPReusesTheClientForIndependentResponses() throws {
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
     defer { server.close() }
     let client = server.client
-    #expect(try client.poll() == nil)
-    #expect(try client.poll() == nil)
+    #expect(try client.poll(stop: RunnerPoolStop()) == nil)
+    #expect(try client.poll(stop: RunnerPoolStop()) == nil)
 }
 
 @Test
@@ -138,20 +138,18 @@ func connectedHTTPBoundsResponsesWithoutTrustingContentLength() throws {
     let body = String(repeating: "x", count: 2 * 1_024 * 1_024 + 1)
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\(body)")
     defer { server.close() }
-    #expect(throws: ConnectedRunnerError.responseTooLarge) { try server.client.poll() }
+    #expect(throws: ConnectedRunnerError.responseTooLarge) { try server.client.poll(stop: RunnerPoolStop()) }
 }
 
 @Test
 func connectedHTTPStopsLongPollOnCancellation() throws {
-    let server = try ConnectedHTTPFixture(response: nil)
+    let stop = RunnerPoolStop()
+    let server = try ConnectedHTTPFixture { _ in
+        stop.request()
+        return nil
+    }
     defer { server.close() }
-    var client = server.client
-    let deadline = ProcessInfo.processInfo.systemUptime + 5
-    client = ConnectedHTTPClient(server: client.server, deviceID: client.deviceID, token: client.token, checkCancellation: {
-        if !server.request.isEmpty { throw CancellationError() }
-        if ProcessInfo.processInfo.systemUptime >= deadline { throw TestFailure.runnerJob }
-    })
-    #expect(throws: CancellationError.self) { try client.poll() }
+    #expect(throws: CancellationError.self) { try server.client.poll(stop: stop) }
 }
 
 @Test(arguments: [RunnerPlatform.linux, .macOS], [0, 2, 15])
@@ -309,8 +307,8 @@ func connectedHTTPReportsLastContactAndFailureWithoutResponseBodies(status: Int)
             states.append(state)
             if let error { failures.append(error) }
         })
-    if status == 204 { _ = try client.poll() }
-    else { #expect(throws: ConnectedRunnerError.self) { try client.poll() } }
+    if status == 204 { _ = try client.poll(stop: RunnerPoolStop()) }
+    else { #expect(throws: ConnectedRunnerError.self) { try client.poll(stop: RunnerPoolStop()) } }
     #expect(states == [status == 204 || status == 410 ? .connected : status == 503 ? .retrying : .failed])
     #expect(!failures.joined().contains("private-token"))
     #expect(!failures.joined().contains("private-jit"))
@@ -400,7 +398,7 @@ func malformedCoordinatorResponseEndsAttemptWithoutDisablingSlot(action: String)
         runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo",
         platform: "linux", architecture: "arm64")
     #expect(throws: ConnectedRunnerError.invalidResponse) {
-        if action == "poll" { _ = try client.poll() }
+        if action == "poll" { _ = try client.poll(stop: RunnerPoolStop()) }
         else if action == "accept" { _ = try client.accept(offer) }
         else { _ = try client.renewWithMetadata(offer, checkDeadline: {}) }
     }
@@ -433,4 +431,31 @@ func heldPollWakesOnAdmissionChangeOrShutdown(shutdown: Bool) throws {
         #expect(throws: PollEligibilityChanged.self) { try client.poll(stop: stop) { eligible.withLock { $0 } } }
     }
     #expect(start.duration(to: .now) < .seconds(3))
+}
+
+
+@Test
+func ineligibleWorkerDoesNotSendPoll() throws {
+    let server = try ConnectedHTTPFixture(response: nil)
+    defer { server.close() }
+    #expect(throws: PollEligibilityChanged.self) { try server.client.poll(stop: RunnerPoolStop()) { false } }
+    #expect(server.request.isEmpty)
+}
+
+@Test
+func cancelledPollRetriesAnOverlappingRequestOnlyOnce() {
+    var attempts = 0
+    var recoveries = 0
+    var waits: [TimeInterval] = []
+    #expect(throws: CancellationError.self) {
+        try runConnectedClient(checkCancellation: {}, recover: { recoveries += 1 },
+            acquire: { nil }, release: { _ in }, poll: {
+                attempts += 1
+                if attempts == 1 { throw PollEligibilityChanged() }
+                if attempts < 4 { throw ConnectedRunnerError.http(409, request: "poll", reason: "one poll per worker slot") }
+                throw CancellationError()
+            }, decline: { _ in }, run: { _, _, _ in }, wait: { waits.append($0) }, retrying: { _ in })
+    }
+    #expect(waits == [0.2, 5])
+    #expect(recoveries == 2)
 }

@@ -124,7 +124,7 @@ yieldd agent drain
 yieldd agent resume
 ```
 
-`pause` stops new connected admissions and lets active assignments finish. A pause cancels outstanding polls. If an offer arrives during cancellation, the worker declines it before accepting credentials. Paused clients stop advertising capacity, and the coordinator's existing availability lease expires normally. Hosted fallback remains governed by coordinator policy.
+`pause` stops new connected admissions and lets active assignments finish. A pause cancels outstanding polls. If the worker has received an offer when admission closes, it declines the offer. An offer lost in transit expires after five seconds. Paused clients stop advertising capacity, and the coordinator's existing availability lease expires normally. Hosted fallback remains governed by coordinator policy.
 
 `drain` pauses and waits for all accepted work and cleanup to finish. It does not stop guests, revoke execution authorization, or unregister the agent. Cleanup retries keep the assignment active until they succeed. Cancelling the waiting command leaves the agent paused; an unavailable service, an agent restart, or another caller's resume fails the wait. Run it before replacing or uninstalling the agent when existing jobs should finish first. Uninstall itself still stops the process and performs recovery.
 

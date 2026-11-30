@@ -176,3 +176,12 @@ func admissionWakeBetweenPredicateAndSleepIsRetained() throws {
     #expect(calls == 2)
     #expect(start.duration(to: .now) < .seconds(2))
 }
+
+
+@Test
+func repeatedWakeupsLeaveOnePendingSignal() {
+    let signal = RunnerWakeSignal()
+    for _ in 0..<5 { signal.signal() }
+    #expect(signal.wait(timeout: .now()) == .success)
+    #expect(signal.wait(timeout: .now()) == .timedOut)
+}

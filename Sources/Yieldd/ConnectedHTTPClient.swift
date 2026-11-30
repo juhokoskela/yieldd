@@ -51,7 +51,7 @@ final class ConnectedHTTPClient {
         }
     }
 
-    func poll(stop: RunnerPoolStop? = nil, eligible: () -> Bool = { true }) throws -> ConnectedOffer? {
+    func poll(stop: RunnerPoolStop, eligible: () -> Bool = { true }) throws -> ConnectedOffer? {
         try request("poll", offer: nil, checkCancellation: checkCancellation, pollStop: stop, eligible: eligible) { status, data in
             if status == 204 { return nil }
             let offer = try JSONDecoder().decode(ConnectedOffer.self, from: data)
@@ -148,13 +148,18 @@ final class ConnectedHTTPClient {
         let task = session.dataTask(with: request)
         task.delegate = response
         defer { task.cancel() }
+        try pollStop?.check()
+        guard eligible() else { throw PollEligibilityChanged() }
         task.resume()
         if let pollStop {
-            try pollStop.withPollSignal(response.completed) {
+            try pollStop.withWakeSignal(response.completed) {
                 while !response.finished {
                     try pollStop.check()
                     try checkRequest()
-                    guard eligible() else { throw PollEligibilityChanged() }
+                    if !eligible() {
+                        if response.finished { break }
+                        throw PollEligibilityChanged()
+                    }
                     let fallback = DispatchTime.now() + 5
                     _ = response.completed.wait(timeout: min(maximumExecutionDeadline() ?? fallback, fallback))
                 }
@@ -200,7 +205,7 @@ final class ConnectedHTTPClient {
 
 // URLSession callbacks and the synchronous command share only lock-protected response state.
 private final class ConnectedHTTPResponse: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    let completed = DispatchSemaphore(value: 0)
+    let completed = RunnerWakeSignal()
     private let lock = NSLock()
     private var didFinish = false
     var finished: Bool { lock.withLock { didFinish } }

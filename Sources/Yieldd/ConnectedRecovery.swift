@@ -61,7 +61,14 @@ func recoverConnectedPlatforms(
                 case .macOS:
                     try removeMacOSRunnerFiles(id, in: directory, executor: executor, makeCloneStore: makeCloneStore)
                 case .linux:
-                    try linuxBackend().destroy(id)
+                    let reusingBackend = linux != nil
+                    do {
+                        try linuxBackend().destroy(id)
+                    } catch RunnerStorageError.containerUnavailable where reusingBackend {
+                        linux = nil
+                        try stop.check()
+                        try linuxBackend().destroy(id)
+                    }
                 }
             }
             staged.append((store, lease.offer))
