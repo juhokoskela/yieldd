@@ -389,18 +389,22 @@ func startupRecoveryRetriesHealthySlotDespiteIndependentFailure() throws {
     #expect(try ConnectedRunnerStore(directory: directory, platform: .macOS, slot: 1).load() == nil)
 }
 
-@Test(arguments: ["accept", "renew"])
+@Test(arguments: ["poll", "accept", "renew"])
 func malformedCoordinatorResponseEndsAttemptWithoutDisablingSlot(action: String) throws {
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{")
     defer { server.close() }
-    let client = server.client
+    let changes = Mutex<[AgentConnectionState]>([])
+    let client = ConnectedHTTPClient(server: server.client.server, deviceID: server.client.deviceID, token: server.token,
+        checkCancellation: {}, connectionChanged: { status, _ in changes.withLock { $0.append(status) } })
     let offer = try ConnectedOffer(owner: client.deviceID,
         runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo",
         platform: "linux", architecture: "arm64")
     #expect(throws: ConnectedRunnerError.invalidResponse) {
-        if action == "accept" { _ = try client.accept(offer) }
+        if action == "poll" { _ = try client.poll() }
+        else if action == "accept" { _ = try client.accept(offer) }
         else { _ = try client.renewWithMetadata(offer, checkDeadline: {}) }
     }
+    #expect(changes.withLock { $0 } == [.retrying])
     var faults = ConnectedSlotFailures()
     for _ in 0..<4 {
         let malformed = faults.shouldQuarantine(ConnectedRunnerError.invalidResponse, attemptingAssignment: true)
