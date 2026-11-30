@@ -512,8 +512,7 @@ func lateCombinedStartAndExitCannotCompleteAnExpiredAssignment() throws {
     var events: [RunnerSessionState] = []
     let runner = ConnectedRunner(backend: backend, store: fixture.store, server: "https://example.com/",
         deviceID: connectedOffer.owner, accept: { _ in try connectedJIT() }, complete: { _ in },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now },
-                             initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace),
+        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now }),
         wait: { _ in }, stateChanged: { events.append($0) }, currentTime: { now })
     backend.onStatus = { now = ConnectedExecutionAuthorization.preStartOfflineGrace }
     try runner.run(connectedOffer, memory: .full)

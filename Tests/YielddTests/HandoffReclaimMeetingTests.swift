@@ -33,7 +33,6 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
         },
         checkCancellation: {},
         currentTime: { now },
-        initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace,
         onWorkflowRunID: { id in observedRun.withLock { $0 = id } }
     )
     auth.start(testOfferLinux)
@@ -421,8 +420,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
     let auth = ConnectedExecutionAuthorization(
         renewWithMetadata: { _, _ in ConnectedAuthorizationRenewal(shouldContinue: true) },
         checkCancellation: {},
-        currentTime: { now },
-        initialOfflineGrace: 60
+        currentTime: { now }
     )
     auth.prepare(runner: testOfferLinux.runner)
     #expect(auth.abort(reason: .reclaimed, expectedRunner: testOfferLinux.runner))
@@ -435,8 +433,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
     let auth2 = ConnectedExecutionAuthorization(
         renewWithMetadata: { _, _ in throw ConnectedRunnerError.transport },
         checkCancellation: {},
-        currentTime: { now },
-        initialOfflineGrace: 60
+        currentTime: { now }
     )
     auth2.start(testOfferLinux) // lastAuthorizedAt = 100, deadline = 160
     now = 155

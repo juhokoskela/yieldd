@@ -20,7 +20,6 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
     private let renew: (ConnectedOffer, () throws -> Void) throws -> ConnectedAuthorizationRenewal
     private let checkCancellation: () throws -> Void
     private let currentTime: () -> TimeInterval
-    private let initialOfflineGrace: TimeInterval
     private let onWorkflowRunID: (Int64) -> Void
     private var generation: UInt64 = 0
     private var admittedRunner: String?
@@ -38,12 +37,10 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
     init(renewWithMetadata renew: @escaping (ConnectedOffer, () throws -> Void) throws -> ConnectedAuthorizationRenewal,
          checkCancellation: @escaping () throws -> Void,
          currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds,
-         initialOfflineGrace: TimeInterval = ConnectedExecutionAuthorization.preStartOfflineGrace,
          onWorkflowRunID: @escaping (Int64) -> Void = { _ in }) {
         self.renew = renew
         self.checkCancellation = checkCancellation
         self.currentTime = currentTime
-        self.initialOfflineGrace = initialOfflineGrace
         self.onWorkflowRunID = onWorkflowRunID
     }
 
@@ -73,7 +70,7 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
             jobStarted = false
             lastAuthorizedAt = now
             nextRenewal = now
-            deadline = now + initialOfflineGrace
+            deadline = now + Self.preStartOfflineGrace
         }
     }
 
@@ -143,7 +140,7 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
                     if let currentFailure = storedFailure { throw currentFailure }
                     // A delayed response must not extend the grace by its network latency.
                     lastAuthorizedAt = requestedAt
-                    let grace = jobStarted ? Self.offlineGrace : initialOfflineGrace
+                    let grace = jobStarted ? Self.offlineGrace : Self.preStartOfflineGrace
                     deadline = requestedAt + grace
                     nextRenewal = requestedAt + 30
                     if let runID = renewal.workflowRunID, runID > 0 { return runID }
