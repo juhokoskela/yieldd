@@ -60,6 +60,25 @@ func createBuildsMachineWaitsForDockerAndConfiguresMemory() throws {
     ])
 }
 
+@Test(arguments: [false, true])
+func linuxBackendCleansRegisteredRelayBeforeCreatingMachine(relayFailed: Bool) throws {
+    let executor = RecordingProcessExecutor(outcomes: [])
+    let network = BackendNetwork()
+    if relayFailed { network.relayFailure = TestFailure.cancelled }
+    let backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
+        stateDirectory: unconfiguredContainerStateDirectory, loadStorage: { nil }, network: network,
+        checkCancellation: {
+            if !relayFailed && !network.relays.isEmpty { throw TestFailure.cancelled }
+        })
+
+    #expect(throws: TestFailure.cancelled) { try backend.create(id: runnerID, memory: .full) }
+    let relay = try #require(network.relays.first)
+    #expect(!relay.isRunning)
+    backend.severNetwork(runnerID, deadline: .now())
+    #expect(relay.stops == 1)
+    #expect(executor.requests.isEmpty)
+}
+
 @Test
 func constructsExecCommandWithoutInterpretingArguments() throws {
     let outcomes: [Result<ProcessResult, any Error>] = [.success(processResult(stdout: "ok"))]

@@ -223,15 +223,45 @@ func macOSBackendRelayStartupFailureDoesNotBootOrRetainClone() throws {
     #expect(try fixture.cloneRootContents().isEmpty)
 }
 
+@Test(arguments: [false, true], [false, true])
+func macOSBackendChecksGuestBeforeConstructingAndStartingMachine(afterConstruction: Bool, relayFailed: Bool) throws {
+    let fixture = try ProbeBundleFixture()
+    defer { fixture.remove() }
+    let network = BackendNetwork()
+    if !afterConstruction && relayFailed { network.relayFailure = TestFailure.cancelled }
+    let machine = ProbeVirtualMachine()
+    var constructed = false
+    let backend = try makeBackend(fixture, executor: RecordingProcessExecutor(outcomes: []), network: network,
+        checkCancellation: {
+            if !relayFailed && (afterConstruction ? constructed : !network.relays.isEmpty) {
+                throw TestFailure.cancelled
+            }
+        }, makeMachine: { _, _, _ in
+            constructed = true
+            if relayFailed { network.relays.first?.failure = TestFailure.cancelled }
+            return machine
+        })
+
+    #expect(throws: TestFailure.cancelled) { try backend.create(id: macOSBackendID, memory: .full) }
+    #expect(constructed == afterConstruction)
+    #expect(machine.startCount == 0)
+    let relay = try #require(network.relays.first)
+    #expect(!relay.isRunning)
+    backend.severNetwork(macOSBackendID, deadline: .now())
+    #expect(relay.stops == 1)
+    #expect(try fixture.cloneRootContents().isEmpty)
+}
+
 @Test
 func macOSBackendChecksRelayWhileVMStartupIsPending() throws {
     let fixture = try ProbeBundleFixture()
     defer { fixture.remove() }
     let network = BackendNetwork()
-    network.relayFailure = TestFailure.runnerJob
     let machine = ProbeVirtualMachine(completesStart: false)
     let backend = try makeBackend(fixture,
-        executor: RecordingProcessExecutor(outcomes: []), network: network, bootTimeout: 0.1,
+        executor: RecordingProcessExecutor(outcomes: []), network: network,
+        checkCancellation: { if machine.startCount > 0 { network.relays.first?.failure = TestFailure.runnerJob } },
+        bootTimeout: 0.1,
         makeMachine: { _, _, _ in machine }
     )
     #expect(throws: TestFailure.runnerJob) { try backend.create(id: macOSBackendID, memory: .full) }

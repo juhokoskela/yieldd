@@ -81,7 +81,7 @@ enum ProcessExecutionError: Error {
     case inputWriteFailed(request: ProcessRequest, underlying: any Error)
     case outputReadFailed(request: ProcessRequest, stream: CapturedStream, underlying: any Error)
     case waitFailed(request: ProcessRequest, underlying: any Error)
-    case cancelled(request: ProcessRequest, result: ProcessResult, underlying: any Error)
+    case cancelled(request: ProcessRequest, result: ProcessResult?, underlying: any Error)
     case executionDeadlineExceeded(request: ProcessRequest, result: ProcessResult?)
     case timedOut(request: ProcessRequest, result: ProcessResult)
     case nonZeroExit(request: ProcessRequest, result: ProcessResult)
@@ -103,7 +103,7 @@ extension ProcessExecutionError: LocalizedError {
             processFailureDescription(
                 executableURL: request.executableURL,
                 reason: "was cancelled: \(underlying.localizedDescription)",
-                stderr: result.stderrText
+                stderr: result?.stderrText ?? ""
             )
         case let .executionDeadlineExceeded(request, result):
             if let result {
@@ -191,7 +191,10 @@ struct ProcessExecutor: ProcessExecuting {
     }
 
     func execute(_ request: ProcessRequest, checking: @escaping () throws -> Void) throws -> ProcessResult {
-        try checking()
+        if !request.cancellable {
+            try checking()
+            return try execute(request)
+        }
         var monitored = self
         monitored.checkCancellation = {
             try self.checkCancellation?()
@@ -212,6 +215,11 @@ struct ProcessExecutor: ProcessExecuting {
                 request: request,
                 result: nil
             )
+        }
+
+        if request.cancellable, let checkCancellation {
+            do { try checkCancellation() }
+            catch { throw ProcessExecutionError.cancelled(request: request, result: nil, underlying: error) }
         }
 
         let stdinPipe = request.standardInput.map { _ in Pipe() }

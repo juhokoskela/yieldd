@@ -41,6 +41,25 @@ func monitoredExecutionDoesNotRecheckAfterReturningSuccess() throws {
 }
 
 @Test
+func preSpawnCancellationPreservesCauseWithoutLaunching() throws {
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/nonexistent/yieldd-must-not-spawn"),
+                                 arguments: [])
+    let executor = ProcessExecutor(checkCancellation: { throw CancellationError() })
+    let error = try #require(#expect(throws: ProcessExecutionError.self) { try executor.execute(request) })
+    guard case let .cancelled(actualRequest, nil, underlying) = error else {
+        Issue.record("Expected cancellation before spawn")
+        return
+    }
+    #expect(actualRequest == request)
+    #expect(underlying is CancellationError)
+    #expect(isCancellation(error))
+
+    #expect(throws: TestFailure.runnerJob) {
+        try ProcessExecutor().execute(request, checking: { throw TestFailure.runnerJob })
+    }
+}
+
+@Test
 func monitoredProcessPreservesActualCancellation() throws {
     var checks = 0
     let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], timeout: 2)
@@ -405,7 +424,7 @@ func cancellationTerminatesProcessAndPreservesOutput() {
     do {
         _ = try executor.execute(request)
         Issue.record("Expected the process to be cancelled")
-    } catch let ProcessExecutionError.cancelled(actualRequest, result, underlying) {
+    } catch let ProcessExecutionError.cancelled(actualRequest, result?, underlying) {
         #expect(actualRequest == request)
         #expect(result.terminationReason == .uncaughtSignal)
         #expect(result.terminationStatus == SIGTERM)
@@ -475,7 +494,7 @@ func cancellationTerminatesTheOwnedProcessGroup() throws {
     do {
         _ = try executor.execute(request)
         Issue.record("Expected the process to be cancelled")
-    } catch let ProcessExecutionError.cancelled(_, result, underlying) {
+    } catch let ProcessExecutionError.cancelled(_, result?, underlying) {
         #expect(result.terminationReason == .uncaughtSignal)
         #expect(result.terminationStatus == SIGKILL)
         #expect(underlying as? TestFailure == .cancelled)
@@ -620,7 +639,7 @@ func exitedLeaderRemainsWaitableWhileDescendantHoldsOutput() throws {
     do {
         _ = try executor.execute(request)
         Issue.record("Expected cancellation during pipe drain")
-    } catch let ProcessExecutionError.cancelled(_, result, _) {
+    } catch let ProcessExecutionError.cancelled(_, result?, _) {
         #expect(result.terminationStatus == 7)
     }
     let pid = try #require(processIdentifierRecorded(at: pidURL))

@@ -119,16 +119,18 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                 let ssh = MacOSGuestSSH(templateURL: templateURL, socketURL: relay.sshSocketURL, executor: executor)
                 let guest = Guest(relay: relay, ssh: ssh)
                 stateLock.withLock { guests[id] = guest }
+                let checkGuest = {
+                    try self.checkCancellation()
+                    try relay.check()
+                }
+                try checkGuest()
                 let machine = try makeMachine(
                     clone.url,
                     MacOSVirtualMachineLifecycle.memoryBytes(for: memory),
                     relay.socketURL
                 )
                 stateLock.withLock { guest.phase = .booting(machine) }
-                let checkGuest = {
-                    try self.checkCancellation()
-                    try relay.check()
-                }
+                try checkGuest()
                 let completion = VirtualMachineCompletion<Void>()
                 machine.start(completion: completion.complete)
                 try completion.wait(
