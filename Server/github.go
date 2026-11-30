@@ -38,6 +38,8 @@ type rateLimitError struct {
 
 func (e *rateLimitError) Unwrap() error { return e.apiError }
 
+const maxRateLimitWait = time.Hour
+
 func githubResponseError(response *http.Response) error {
 	failure := &apiError{response.StatusCode}
 	if failure.status != http.StatusForbidden && failure.status != http.StatusTooManyRequests {
@@ -45,14 +47,17 @@ func githubResponseError(response *http.Response) error {
 	}
 	now := time.Now()
 	var until time.Time
-	retry, parseErr := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 31)
-	if parseErr == nil {
-		until = now.Add(time.Duration(retry) * time.Second)
+	retry, parseErr := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 64)
+	if parseErr == nil && retry > 0 {
+		until = now.Add(time.Duration(min(retry, uint64(maxRateLimitWait/time.Second))) * time.Second)
 	}
 	exhausted := response.Header.Get("X-RateLimit-Remaining") == "0"
 	if exhausted {
-		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && time.Unix(reset, 0).After(until) {
-			until = time.Unix(reset, 0)
+		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			deadline := time.Unix(min(reset, now.Add(maxRateLimitWait).Unix()), 0)
+			if deadline.After(until) {
+				until = deadline
+			}
 		}
 	}
 	if failure.status == http.StatusForbidden && !exhausted && until.IsZero() {

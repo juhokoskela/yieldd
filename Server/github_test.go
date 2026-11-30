@@ -442,6 +442,11 @@ func TestDispatchRateLimitResponses(t *testing.T) {
 		{"secondary", 403, nil, "You have exceeded a secondary rate limit.", time.Minute},
 		{"no headers", 429, nil, "", time.Minute},
 		{"retry-after", 429, map[string]string{"Retry-After": "150"}, "", 150 * time.Second},
+		{"zero forbidden", 403, map[string]string{"Retry-After": "0"}, "Permission denied", 0},
+		{"zero throttled", 429, map[string]string{"Retry-After": "0"}, "", time.Minute},
+		{"large delay", 403, map[string]string{"Retry-After": "999999999999"}, "", time.Hour},
+		{"unsigned max", 429, map[string]string{"Retry-After": "18446744073709551615"}, "", time.Hour},
+		{"far future reset", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9223372036854775807"}, "", time.Hour - time.Second},
 		{"permissions", 403, nil, "Resource not accessible by integration", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -459,7 +464,7 @@ func TestDispatchRateLimitResponses(t *testing.T) {
 				t.Fatalf("unexpected classification: %v", err)
 			}
 			if limited != nil {
-				if limited.retryAt.Before(before.Add(tc.minimum)) {
+				if limited.retryAt.After(time.Now().Add(maxRateLimitWait)) || limited.retryAt.Before(before.Add(tc.minimum)) {
 					t.Fatalf("early retry %v", limited.retryAt)
 				}
 				c, w, _ := concurrentFixture(t, 0)
