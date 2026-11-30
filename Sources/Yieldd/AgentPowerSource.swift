@@ -22,7 +22,7 @@ final class AgentPowerSource: @unchecked Sendable {
     static let statusDidChange = Notification.Name("dev.yieldd.agent.powerChanged")
     static let system = AgentPowerSource(
         notifications: [kIOPSNotifyPowerSource, kIOPSNotifyTimeRemaining],
-        observeLowPowerMode: true, sampleDischarge: true,
+        observeLowPowerMode: true,
         onStatusChange: { NotificationCenter.default.post(name: statusDidChange, object: nil) },
         readStatus: readSystemPowerStatus
     )
@@ -39,7 +39,6 @@ final class AgentPowerSource: @unchecked Sendable {
     private var tokens: [Int32] = []
     private let refreshTTL: TimeInterval?
     private let observeLowPowerMode: Bool
-    private let sampleDischarge: Bool
     private let currentTime: @Sendable () -> TimeInterval
     private let readStatus: @Sendable () -> HostPowerStatus
     private let onStatusChange: @Sendable () -> Void
@@ -58,7 +57,6 @@ final class AgentPowerSource: @unchecked Sendable {
     init(notifications: [String],
          refreshTTL: TimeInterval? = 10,
          observeLowPowerMode: Bool = false,
-         sampleDischarge: Bool = false,
          currentTime: @escaping @Sendable () -> TimeInterval = continuousMonotonicSeconds,
          onStatusChange: @escaping @Sendable () -> Void = {},
          readStatus: @escaping @Sendable () -> HostPowerStatus) {
@@ -66,7 +64,6 @@ final class AgentPowerSource: @unchecked Sendable {
         self.refreshTTL = refreshTTL
         self.observeLowPowerMode = observeLowPowerMode
         self.currentTime = currentTime
-        self.sampleDischarge = sampleDischarge
         self.onStatusChange = onStatusChange
         queue.sync {
             for name in notifications {
@@ -87,8 +84,8 @@ final class AgentPowerSource: @unchecked Sendable {
     private func sample() -> HostPowerStatus {
         let raw = readStatus()
         let now = currentTime()
-        let next = sampleDischarge ? discharge.observe(raw, at: now) : raw
-        if sampleDischarge && raw.source == .ac && (raw.batteryPercent != nil || raw.drainingOnAC) {
+        let next = discharge.observe(raw, at: now)
+        if raw.source == .ac && (raw.batteryPercent != nil || raw.drainingOnAC) {
             if sampler == nil {
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 let interval = refreshTTL ?? 10

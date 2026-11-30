@@ -404,22 +404,22 @@ func darkWakeCapabilitiesClassifierAndMonitorStopSafety() {
 @Test
 func agentPowerSourceRefreshesAfterTTLExpiry() {
     let now = Mutex<TimeInterval>(100)
-    let draining = Mutex(false)
+    let onBattery = Mutex(false)
     let source = AgentPowerSource(
         notifications: ["dev.yieldd.test.power.\(UUID().uuidString)"],
         refreshTTL: 10,
         observeLowPowerMode: false,
         currentTime: { now.withLock { $0 } },
         readStatus: {
-            HostPowerStatus(source: .ac, batteryPercent: 90, lowPowerMode: false, drainingOnAC: draining.withLock { $0 })
+            HostPowerStatus(source: onBattery.withLock { $0 } ? .battery : .ac, batteryPercent: 90, lowPowerMode: false, drainingOnAC: false)
         }
     )
-    #expect(!source.status().drainingOnAC)
-    draining.withLock { $0 = true }
+    #expect(source.status().source == .ac)
+    onBattery.withLock { $0 = true }
     now.withLock { $0 = 105 }
-    #expect(!source.status().drainingOnAC) // Still within 10s TTL
+    #expect(source.status().source == .ac) // Still within 10s TTL
     now.withLock { $0 = 110 }
-    #expect(source.status().drainingOnAC)  // Refreshed on TTL expiry
+    #expect(source.status().source == .battery)  // Refreshed on TTL expiry
 }
 
 @Test

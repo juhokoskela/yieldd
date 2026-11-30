@@ -164,7 +164,7 @@ func dischargeSamplingPublishesWithoutStatusPolls(percent: Int?) throws {
     let draining = Mutex(percent == nil)
     let sampledDrain = DispatchSemaphore(value: 0)
     let changed = DispatchSemaphore(value: 0)
-    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02, sampleDischarge: true,
+    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02,
         currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() },
         readStatus: {
             let active = draining.withLock { $0 }

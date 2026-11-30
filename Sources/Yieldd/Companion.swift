@@ -508,13 +508,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let error = await model.update(command)
         updateIcon()
         if let menu = openMenu {
-            let current = model.snapshot
-            let snapshotChanged = switch (previous, current) {
-            case (nil, nil): false
-            case let (lhs?, rhs?): rhs.hasVisibleChanges(from: lhs)
-            default: true
-            }
-            if admission != model.admission || snapshotChanged || previousFailure != model.visibleFailure {
+            if admission != model.admission || previous != model.snapshot || previousFailure != model.visibleFailure {
                 menuNeedsUpdate(menu)
             }
         }
