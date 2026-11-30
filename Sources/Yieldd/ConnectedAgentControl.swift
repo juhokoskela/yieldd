@@ -626,20 +626,16 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 try synchronizeRunnerState(batteryPolicyFile.deletingLastPathComponent())
             case "reclaim":
                 let until = parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } ?? (paused ? pausedUntil : nil)
-                var committed = false
-                defer {
-                    if committed {
-                        if !assignments.isEmpty { stateChanged = true }
-                        for id in assignments {
-                            workers[id]?.reclaiming = true
-                            let runner = workers[id]?.runner
-                            if let handler = sleepCoordinator.handler(for: id) {
-                                abortActions.append { _ = handler.abort(.reclaimed, runner) }
-                            }
+                try setManualPauseUnlocked(enabled: true, until: until) {
+                    if !assignments.isEmpty { stateChanged = true }
+                    for id in assignments {
+                        workers[id]?.reclaiming = true
+                        let runner = workers[id]?.runner
+                        if let handler = sleepCoordinator.handler(for: id) {
+                            abortActions.append { _ = handler.abort(.reclaimed, runner) }
                         }
                     }
                 }
-                try setManualPauseUnlocked(enabled: true, until: until, committed: &committed)
             case "abort-job":
                 guard let worker = parsed.worker, let runner = parsed.runner, !runner.isEmpty else {
                     throw AgentControlError.invalidRequest
@@ -695,18 +691,21 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     meetingModeUntil: nextUntil,
                     meetingModeCPUs: nextCPUs
                 )
-                // Persist before mutating in-memory state so a failed write never diverges.
-                try savePolicyUnlocked(nextPolicy)
-                if nextEnabled != wasMeetingMode {
-                    for id in assignments { workers[id]?.finishingForMeeting = nextEnabled ? true : nil }
-                }
-                meetingMode = nextEnabled
-                meetingModeUntil = nextUntil
-                meetingModeCPUs = nextCPUs
-                thermalCappedToTwo = nextThermalCapped
-                thermalHoldDownUntil = nextThermalHoldDown
-                if wasMeetingMode || nextEnabled {
-                    syncQuotas = true
+                // Commit live state as soon as rename publishes the policy on disk, so a
+                // post-rename directory-sync failure never leaves live state diverged from disk.
+                try savePolicyUnlocked(nextPolicy) {
+                    if nextEnabled != wasMeetingMode {
+                        for id in assignments { workers[id]?.finishingForMeeting = nextEnabled ? true : nil }
+                    }
+                    meetingMode = nextEnabled
+                    meetingModeUntil = nextUntil
+                    meetingModeCPUs = nextCPUs
+                    thermalCappedToTwo = nextThermalCapped
+                    thermalHoldDownUntil = nextThermalHoldDown
+                    if wasMeetingMode || nextEnabled {
+                        syncQuotas = true
+                    }
+                    stateChanged = true
                 }
             case "status": break
             default: throw AgentControlError.invalidRequest
@@ -763,7 +762,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
         let wallDeadline = [pauseExpiryRetryAt == nil ? pausedUntil : nil, meetingModeUntil].compactMap { $0 }.min()
         if force || wallDeadline != scheduledWallDeadline {
             scheduledWallDeadline = wallDeadline
-            let target = wallDeadline.map { DispatchWallTime.now() + max(0, $0.timeIntervalSince(currentDate())) }
+            let target = wallDeadline.map { deadline -> DispatchWallTime in
+                let delay = max(0.01, deadline.timeIntervalSince(currentDate()))
+                return DispatchWallTime.now() + delay
+            }
             wallTimer.schedule(wallDeadline: target ?? .distantFuture, leeway: .milliseconds(50))
         }
 
@@ -773,17 +775,25 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if !force, let deadline, let scheduledMonotonicDeadline, deadline > scheduledMonotonicDeadline,
            deadline - scheduledMonotonicDeadline < 15 { return }
         scheduledMonotonicDeadline = deadline
-        let target = deadline.map { DispatchTime.now() + max(0, $0 - currentMonotonicTime()) }
+        let target = deadline.map { deadline -> DispatchTime in
+            let delay = max(0.01, deadline - currentMonotonicTime())
+            return DispatchTime.now() + delay
+        }
         monotonicTimer.schedule(deadline: target ?? .distantFuture, leeway: .milliseconds(50))
     }
 
-    private func setManualPauseUnlocked(enabled: Bool, until: Date?) throws {
-        var committed = false
-        try setManualPauseUnlocked(enabled: enabled, until: until, committed: &committed)
-    }
-
-    private func setManualPauseUnlocked(enabled: Bool, until: Date?, committed: inout Bool) throws {
+    private func setManualPauseUnlocked(enabled: Bool, until: Date?, onCommit: () -> Void = {}) throws {
         if enabled {
+            var committed = false
+            func commit() {
+                guard !committed else { return }
+                if paused && pausedUntil == nil && until != nil { resumeGeneration += 1 }
+                paused = true
+                pausedUntil = until
+                pauseExpiryRetryAt = nil
+                committed = true
+                onCommit()
+            }
             // Persist timed-pause policy BEFORE creating the pause marker so a failed write
             // never leaves behind an indefinite pause marker on disk.
             if until != nil || FileManager.default.fileExists(atPath: policyFile.path) {
@@ -793,37 +803,19 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     meetingModeUntil: meetingModeUntil,
                     meetingModeCPUs: meetingModeCPUs
                 )
-                let encodedPolicy = try JSONEncoder().encode(nextPolicy)
-                var policyRenamed = false
-                do {
-                    try writePrivateRunnerFile(
-                        encodedPolicy,
-                        to: policyFile,
-                        synchronizeDirectory: synchronizePauseDirectory,
-                        onRenamed: { policyRenamed = true }
-                    )
-                } catch {
-                    // Only when rename actually published the new policy before directory sync
-                    // failed (and the pause marker already exists) should live state and reclaim
-                    // aborts align with disk. Pre-rename failures never commit or abort.
+                try savePolicyUnlocked(nextPolicy) {
+                    // Only when rename published the new policy and the pause marker already
+                    // exists should live state and reclaim aborts align with disk if sync fails.
                     var markerInfo = stat()
-                    if policyRenamed, paused, Darwin.lstat(pauseFile.path, &markerInfo) == 0 {
-                        if pausedUntil == nil && until != nil { resumeGeneration += 1 }
-                        pausedUntil = until
-                        pauseExpiryRetryAt = nil
-                        committed = true
+                    if paused, Darwin.lstat(pauseFile.path, &markerInfo) == 0 {
+                        commit()
                     }
-                    throw error
                 }
             }
             // Always ensure the pause marker exists (createMarker accepts EEXIST),
             // even if a previous resume unlinked it before a failed directory sync.
             try Self.createMarker(pauseFile)
-            if paused && pausedUntil == nil && until != nil { resumeGeneration += 1 }
-            paused = true
-            pausedUntil = until
-            pauseExpiryRetryAt = nil
-            committed = true
+            commit()
             try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
         } else {
             if paused {
@@ -951,14 +943,17 @@ final class ConnectedAgentControl: @unchecked Sendable {
         return blocking.contains { $0 != .reclaiming }
     }
 
-    private func savePolicyUnlocked(_ policy: AgentPersistedPolicy? = nil) throws {
+    private func savePolicyUnlocked(_ policy: AgentPersistedPolicy? = nil, onRenamed: () -> Void = {}) throws {
         let value = policy ?? AgentPersistedPolicy(
             pausedUntil: pausedUntil,
             meetingMode: meetingMode,
             meetingModeUntil: meetingModeUntil,
             meetingModeCPUs: meetingModeCPUs
         )
-        try writePrivateRunnerFile(JSONEncoder().encode(value), to: policyFile, synchronizeDirectory: synchronizePauseDirectory)
+        try writePrivateRunnerFile(JSONEncoder().encode(value), to: policyFile) { directory in
+            onRenamed()
+            try self.synchronizePauseDirectory(directory)
+        }
     }
 
     private static func loadPolicy(at url: URL) -> AgentPersistedPolicy? {

@@ -583,6 +583,88 @@ func timedReclaimSyncFailureWhileAlreadyPausedStillAbortsAndNotifies() throws {
 }
 
 @Test
+func meetingModePreRenameFailureLeavesLiveStateUntouched() throws {
+    let fixture = try AgentControlFixture()
+    defer {
+        _ = Darwin.chmod(fixture.directory.path, 0o700)
+        fixture.remove()
+    }
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
+    let workers = connectedWorkers(backends: [.linux(containerURL: fixture.directory)], memory: mem, report: { _, _ in })
+    let quotaSynced = Mutex(false)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        notificationName: nil)
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    try #require(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
+    control.sleepCoordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { _, _ in true }, severNetwork: { _ in },
+        applyCPUQuota: { _, _ in quotaSynced.withLock { $0 = true } }))
+
+    try #require(Darwin.chmod(fixture.directory.path, 0o500) == 0)
+    let command = try AgentControlRequest(action: "meeting-mode", durationSeconds: 1800, enabled: true, cpus: 2).encodedCommand()
+    #expect(throws: POSIXError.self) { try control.request(command) }
+    try #require(Darwin.chmod(fixture.directory.path, 0o700) == 0)
+
+    let snapshot = control.snapshot
+    #expect(snapshot.meetingMode == false)
+    #expect(snapshot.meetingModeUntil == nil)
+    #expect(!quotaSynced.withLock { $0 })
+    let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
+    #expect(worker.finishingForMeeting == nil)
+}
+
+@Test
+func meetingModePostRenameSyncFailureCommitsLiveStateQuotasAndNotification() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let notification = "dev.yieldd.test.meeting-sync." + UUID().uuidString
+    let notified = DispatchSemaphore(value: 0)
+    var token: Int32 = 0
+    try #require(notify_register_dispatch(notification, &token, DispatchQueue.global()) { _ in
+        notified.signal()
+    } == NOTIFY_STATUS_OK)
+    defer { notify_cancel(token) }
+
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
+    let workers = connectedWorkers(backends: [.linux(containerURL: fixture.directory)], memory: mem, report: { _, _ in })
+    let quotaApplied = DispatchSemaphore(value: 0)
+    let appliedCPUs = Mutex<Int?>(nil)
+    let failSync = Mutex(true)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        synchronizePauseDirectory: { directory in
+            if failSync.withLock({ $0 }) { throw POSIXError(.EIO) }
+            try synchronizeRunnerState(directory)
+        }, notificationName: notification)
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    try #require(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
+    control.sleepCoordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { _, _ in true }, severNetwork: { _ in },
+        applyCPUQuota: { _, resolve in
+            appliedCPUs.withLock { $0 = resolve() }
+            quotaApplied.signal()
+        }))
+    while notified.wait(timeout: .now()) == .success {}
+
+    let command = try AgentControlRequest(action: "meeting-mode", durationSeconds: 1800, enabled: true, cpus: 2).encodedCommand()
+    #expect(throws: POSIXError(.EIO)) { try control.request(command) }
+    #expect(notified.wait(timeout: .now() + 2) == .success)
+    #expect(quotaApplied.wait(timeout: .now() + 2) == .success)
+    #expect(appliedCPUs.withLock { $0 } == 2)
+
+    let snapshot = control.snapshot
+    let reopened = ConnectedAgentControl(directory: fixture.directory).snapshot
+    #expect(snapshot.meetingMode == true && reopened.meetingMode == true)
+    #expect(snapshot.meetingModeCPUs == 2 && reopened.meetingModeCPUs == 2)
+    #expect(snapshot.meetingModeUntil != nil && reopened.meetingModeUntil == snapshot.meetingModeUntil)
+    let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
+    #expect(worker.finishingForMeeting == true)
+}
+
+@Test
 func connectedControlRejectsMissingInstallationAndKeepsUnexpectedPauseMarkersSafe() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }

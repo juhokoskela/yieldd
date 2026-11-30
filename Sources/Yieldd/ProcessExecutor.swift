@@ -650,9 +650,43 @@ private enum ProcessWaitOutcome {
     case cancelled(any Error)
 }
 
-private struct SpawnedProcessExit: Sendable {
+struct SpawnedProcessExit: Sendable {
     let reason: Process.TerminationReason
     let status: Int32
+}
+
+func waitForProcessExit(of processIdentifier: pid_t, onWait: () -> Void = {}) throws -> SpawnedProcessExit {
+    // Leave the leader in the process table until group signalling and pipe cleanup finish.
+    var unexpectedDelay: TimeInterval = 0.005
+    while true {
+        onWait()
+        var info = siginfo_t()
+        if waitid(P_PID, id_t(processIdentifier), &info, WEXITED | WNOWAIT) == -1 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if info.si_pid == processIdentifier {
+            switch info.si_code {
+            case CLD_EXITED: return SpawnedProcessExit(reason: .exit, status: info.si_status)
+            case CLD_KILLED, CLD_DUMPED: return SpawnedProcessExit(reason: .uncaughtSignal, status: info.si_status)
+            case CLD_STOPPED:
+                // Darwin may report a stopped child even with only WEXITED requested.
+                // Consume only the stop notification (never WEXITED) so the next exit wait blocks.
+                var stopped = siginfo_t()
+                var stopResult: Int32 = -1
+                repeat {
+                    stopResult = waitid(P_PID, id_t(processIdentifier), &stopped, WSTOPPED | WNOHANG)
+                } while stopResult == -1 && errno == EINTR
+                if stopResult == 0, stopped.si_pid == processIdentifier {
+                    unexpectedDelay = 0.005
+                    continue
+                }
+            default: break
+            }
+        }
+        Thread.sleep(forTimeInterval: unexpectedDelay)
+        unexpectedDelay = min(unexpectedDelay * 2, 0.1)
+    }
 }
 
 private final class SpawnedProcess: @unchecked Sendable {
@@ -660,14 +694,13 @@ private final class SpawnedProcess: @unchecked Sendable {
 
     private let completion = DispatchGroup()
     private let lock = NSLock()
-    private var reaped = false
     private var storedResult: Result<SpawnedProcessExit, any Error>?
 
     init(processIdentifier: pid_t) {
         self.processIdentifier = processIdentifier
         completion.enter()
         Thread.detachNewThread { [self] in
-            let result = Result { try Self.wait(for: processIdentifier) }
+            let result = Result { try waitForProcessExit(of: processIdentifier) }
             lock.withLock {
                 storedResult = result
             }
@@ -694,32 +727,8 @@ private final class SpawnedProcess: @unchecked Sendable {
 
     func reap() {
         completion.wait()
-        lock.withLock {
-            guard !reaped else { return }
-            var status: Int32 = 0
-            while waitpid(processIdentifier, &status, 0) == -1 && errno == EINTR {}
-            reaped = true
-        }
-    }
-
-    private static func wait(for processIdentifier: pid_t) throws -> SpawnedProcessExit {
-        // Leave the leader in the process table until group signalling and pipe cleanup finish.
-        while true {
-            var info = siginfo_t()
-            if waitid(P_PID, id_t(processIdentifier), &info, WEXITED | WNOWAIT) == -1 {
-                if errno == EINTR { continue }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            if info.si_pid == processIdentifier {
-                switch info.si_code {
-                case CLD_EXITED: return SpawnedProcessExit(reason: .exit, status: info.si_status)
-                case CLD_KILLED, CLD_DUMPED: return SpawnedProcessExit(reason: .uncaughtSignal, status: info.si_status)
-                default: break
-                }
-            }
-            // Darwin may report a stopped child even with only WEXITED requested.
-            Thread.sleep(forTimeInterval: 0.005)
-        }
+        var status: Int32 = 0
+        while waitpid(processIdentifier, &status, 0) == -1 && errno == EINTR {}
     }
 }
 
@@ -764,7 +773,9 @@ private final class PipeReader: @unchecked Sendable {
                     if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                output.append(Data(buffer.prefix(count)))
+                buffer.withUnsafeBufferPointer { bytes in
+                    output.append(UnsafeBufferPointer(rebasing: bytes.prefix(count)))
+                }
             }
             return output.data
         }
@@ -794,8 +805,12 @@ private struct CapturedOutput {
         }
     }
 
-    mutating func append(_ data: Data) {
-        storage.append(data)
+    mutating func append(_ bytes: UnsafeBufferPointer<UInt8>) {
+        if let maximumBytes, bytes.count >= maximumBytes {
+            storage = Data(bytes.suffix(maximumBytes))
+            return
+        }
+        storage.append(bytes)
         guard let maximumBytes,
               storage.count > maximumBytes,
               storage.count - maximumBytes >= maximumBytes else {

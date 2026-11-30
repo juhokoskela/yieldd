@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 @testable import Yieldd
 
@@ -458,6 +459,73 @@ func stoppedChildWithClosedPipesStillTimesOutAndIsReaped() throws {
     let waited = waitpid(pid, &status, WNOHANG)
     let error = errno
     #expect(waited == -1 && error == ECHILD)
+}
+
+@Test
+func stoppedChildConsumesStopNotificationWithBoundedWaitCalls() throws {
+    let executable = "/bin/sh"
+    let arguments = [executable, "-c", "kill -STOP $$; exit 0"]
+    var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
+    defer { for arg in argv { free(arg) } }
+    var pid: pid_t = 0
+    let spawnResult = posix_spawn(&pid, executable, nil, nil, &argv, nil)
+    try #require(spawnResult == 0)
+    defer {
+        _ = Darwin.kill(pid, SIGKILL)
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+    }
+
+    let childPID = pid
+    let iterations = Mutex(0)
+    let done = DispatchSemaphore(value: 0)
+    let exitResult = Mutex<Result<SpawnedProcessExit, any Error>?>(nil)
+    Thread.detachNewThread {
+        let result = Result {
+            try waitForProcessExit(of: childPID) {
+                iterations.withLock { $0 += 1 }
+            }
+        }
+        exitResult.withLock { $0 = result }
+        done.signal()
+    }
+
+    // Wait until the child has stopped and CLD_STOPPED has been observed once.
+    let stopObservedDeadline = ContinuousClock.now + .seconds(2)
+    while iterations.withLock({ $0 }) < 2 && ContinuousClock.now < stopObservedDeadline {
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    #expect(iterations.withLock { $0 } >= 2)
+
+    // Let the child remain stopped for 250 ms; a 5 ms polling loop would wake ~50 times.
+    Thread.sleep(forTimeInterval: 0.25)
+    let callsWhileStopped = iterations.withLock { $0 }
+    #expect(callsWhileStopped <= 5)
+
+    #expect(Darwin.kill(pid, SIGKILL) == 0)
+    #expect(done.wait(timeout: .now() + 2) == .success)
+    let exit = try #require(try exitResult.withLock { $0 }?.get())
+    #expect(exit.reason == .uncaughtSignal)
+    #expect(exit.status == SIGKILL)
+}
+
+@Test
+func smallTailCaptureAcrossLargeMultiChunkOutputRetainsExactSuffix() throws {
+    let totalBytes = 160 * 1024
+    let tailBytes = 64
+    let request = ProcessRequest(
+        executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+        arguments: [
+            "-c",
+            "import sys; data = (b'0123456789abcdef' * (\(totalBytes) // 16)); sys.stdout.buffer.write(data[:-64] + b'TAIL_' + bytes(range(65, 65 + 59)))",
+        ],
+        outputCapture: .tail(maxBytes: tailBytes)
+    )
+    let result = try ProcessExecutor().execute(request)
+    let expected = Data("TAIL_".utf8) + Data(65 ..< (65 + 59))
+    #expect(result.terminationReason == .exit)
+    #expect(result.terminationStatus == 0)
+    #expect(result.stdout == expected)
 }
 
 @Test

@@ -21,8 +21,7 @@ func readPrivateRunnerFile(_ file: URL, maximumBytes: Int) throws -> Data? {
 func writePrivateRunnerFile(
     _ data: Data,
     to file: URL,
-    synchronizeDirectory: (URL) throws -> Void = synchronizeRunnerState,
-    onRenamed: () -> Void = {}
+    synchronizeDirectory: (URL) throws -> Void = synchronizeRunnerState
 ) throws {
     let directory = file.deletingLastPathComponent()
     let temporary = directory.appendingPathComponent(".runner-state-\(UUID().uuidString).tmp")
@@ -37,7 +36,6 @@ func writePrivateRunnerFile(
     guard Darwin.rename(temporary.path, file.path) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
-    onRenamed()
     try synchronizeDirectory(directory)
 }
 
