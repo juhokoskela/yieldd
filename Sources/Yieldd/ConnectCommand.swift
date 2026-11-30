@@ -114,7 +114,6 @@ func runConnectedService(
                 switch platform {
                 case .linux:
                     let container = try resolveContainer()
-                    try AppleContainerBackend.requireNetworkSupport(containerURL: container, executor: startupExecutor)
                     return .linux(containerURL: container)
                 case .macOS:
                     guard let template else { throw ValidationError("A macOS worker requires a template.") }
@@ -188,6 +187,7 @@ func runConnectedService(
                         control?.recordError(message)
                     }) {
                         let bootstrap = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+                        try AppleContainerBackend.requireNetworkSupport(containerURL: containerURL, executor: bootstrap)
                         try AppleContainerSystem(containerURL: containerURL, executor: bootstrap, stateDirectory: directory).start()
                         try storage.validateContainer(containerExecutable: containerURL, executor: bootstrap)
                     }
@@ -295,9 +295,7 @@ func runConnectedService(
                     }, poll: {
                         control?.update(worker: workerID, phase: .idle)
                         do {
-                            let offer = try client.poll()
-                            faults.pollSucceeded()
-                            return offer
+                            return try client.poll()
                         } catch {
                             quarantine(for: error, duringAssignment: false)
                             throw error
@@ -388,16 +386,19 @@ final class ConnectedLinuxSetup: @unchecked Sendable {
                     result = .success(())
                     return
                 } catch {
-                    switch error {
+                    let transient: Bool = switch error {
                     case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
-                         ProcessExecutionError.timedOut, ProcessExecutionError.nonZeroExit:
-                        retrying(error)
-                        try wait(delay)
-                        delay = min(60, delay * 2)
-                    default:
+                         ProcessExecutionError.timedOut: true
+                    case let ProcessExecutionError.nonZeroExit(request, _): request.arguments.starts(with: ["system", "start"])
+                    default: false
+                    }
+                    guard transient else {
                         result = .failure(error)
                         throw error
                     }
+                    retrying(error)
+                    try wait(delay)
+                    delay = min(60, delay * 2)
                 }
             }
         }
@@ -442,9 +443,6 @@ private func isFatalConnectedServiceError(_ error: any Error) -> Bool {
 
 struct ConnectedSlotFailures {
     private var consecutive = 0
-    private var badPolls = 0
-
-    mutating func pollSucceeded() { badPolls = 0 }
 
     mutating func shouldQuarantine(_ error: any Error, attemptingAssignment: Bool) -> Bool {
         if case let RunnerSessionError.operationAndCleanupFailed(operation, _) = error {
@@ -452,11 +450,9 @@ struct ConnectedSlotFailures {
         }
         if !attemptingAssignment {
             if case ConnectedRunnerError.invalidOffer = error { return true }
-            let status = (error as? ConnectedRunnerError)?.httpStatus
-            guard error is DecodingError || (error as? ConnectedRunnerError) == .responseTooLarge
-                    || (status.map { (400..<500).contains($0) && $0 != 410 } == true && !isTransientConnectedFailure(error)) else { return false }
-            badPolls += 1
-            return badPolls >= 3
+            // Malformed HTTP responses can originate at a shared proxy. Keep retrying
+            // the poll unless validation identifies a specific invalid offer.
+            return false
         }
         switch error {
         case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,

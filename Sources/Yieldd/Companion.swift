@@ -318,7 +318,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     details.addItem(abort)
                 }
                 let copy = command("Copy Runner Details", #selector(copyText(_:)))
-                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact]
+                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact, worker.slotFault, worker.quotaWarning]
                     .compactMap { $0 }.joined(separator: "\n")
                 details.addItem(copy)
                 row.submenu = details

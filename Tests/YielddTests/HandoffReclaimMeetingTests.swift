@@ -227,11 +227,8 @@ func onlyAttributableSlotFailuresReachQuarantineThreshold() {
     #expect(!quarantines(listener))
     #expect(quarantines(listener))
     let invalid = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid response"))
-    #expect(!quarantines(invalid, assignment: false))
-    failures.pollSucceeded()
-    #expect(!quarantines(invalid, assignment: false))
-    #expect(!quarantines(invalid, assignment: false))
-    #expect(quarantines(invalid, assignment: false))
+    for _ in 0..<4 { #expect(!quarantines(invalid, assignment: false)) }
+    #expect(quarantines(ConnectedRunnerError.invalidOffer, assignment: false))
     failures = ConnectedSlotFailures()
     #expect(quarantines(ConnectedRunnerError.invalidJIT))
 }
