@@ -794,15 +794,20 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     meetingModeCPUs: meetingModeCPUs
                 )
                 let encodedPolicy = try JSONEncoder().encode(nextPolicy)
+                var policyRenamed = false
                 do {
-                    try writePrivateRunnerFile(encodedPolicy, to: policyFile, synchronizeDirectory: synchronizePauseDirectory)
+                    try writePrivateRunnerFile(
+                        encodedPolicy,
+                        to: policyFile,
+                        synchronizeDirectory: synchronizePauseDirectory,
+                        onRenamed: { policyRenamed = true }
+                    )
                 } catch {
-                    // If the pause marker already exists and rename already published the new policy
-                    // before directory sync failed, align live state and reclaim aborts with disk.
+                    // Only when rename actually published the new policy before directory sync
+                    // failed (and the pause marker already exists) should live state and reclaim
+                    // aborts align with disk. Pre-rename failures never commit or abort.
                     var markerInfo = stat()
-                    if paused,
-                       Darwin.lstat(pauseFile.path, &markerInfo) == 0,
-                       (try? readPrivateRunnerFile(policyFile, maximumBytes: 8_192)) == encodedPolicy {
+                    if policyRenamed, paused, Darwin.lstat(pauseFile.path, &markerInfo) == 0 {
                         if pausedUntil == nil && until != nil { resumeGeneration += 1 }
                         pausedUntil = until
                         pauseExpiryRetryAt = nil

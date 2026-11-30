@@ -504,6 +504,39 @@ func timedReclaimPolicyWriteFailureWhileAlreadyPausedDoesNotAbortActiveJob() thr
 }
 
 @Test
+func plainReclaimPreRenameFailureWithIdenticalTimedPolicyDoesNotAbortActiveJob() throws {
+    let fixture = try AgentControlFixture()
+    defer {
+        _ = Darwin.chmod(fixture.directory.path, 0o700)
+        fixture.remove()
+    }
+    let mem = RunnerMemoryAdmission(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
+    let workers = connectedWorkers(backends: [.linux(containerURL: fixture.directory)], memory: mem, report: { _, _ in })
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        notificationName: nil)
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    let aborted = Mutex(false)
+    try #require(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
+    control.sleepCoordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
+        abort: { _, _ in aborted.withLock { $0 = true }; return true },
+        severNetwork: { _ in }, applyCPUQuota: { _, _ in }))
+    let paused = try control.request(AgentControlRequest(action: "pause", durationSeconds: 1800).encodedCommand())
+    let deadline = try #require(paused.pausedUntil)
+    // Make the directory read-only so temp-file creation fails with EACCES before rename,
+    // even though the exact same timed policy bytes are already on disk.
+    try #require(Darwin.chmod(fixture.directory.path, 0o500) == 0)
+    #expect(throws: POSIXError.self) { try control.request("reclaim") }
+    try #require(Darwin.chmod(fixture.directory.path, 0o700) == 0)
+    #expect(!aborted.withLock { $0 })
+    let snapshot = control.snapshot
+    #expect(snapshot.manuallyPaused == true && snapshot.pausedUntil == deadline)
+    let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
+    #expect(worker.reclaiming == nil)
+}
+
+@Test
 func timedReclaimSyncFailureWhileAlreadyPausedStillAbortsAndNotifies() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
