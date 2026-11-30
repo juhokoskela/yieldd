@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -226,4 +227,168 @@ func TestTargetedRecoveryCannotInitializeOrRewriteQueues(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, queueDirectory(other))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("recovery created queue", err)
 	}
+}
+
+func TestSupervisorRestoresIssuedAndReleasesUnwrittenClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 1)
+		issued := issueLocal(t, c, 0, 1)
+		sibling, _, _ := concurrentFixture(t, 0)
+		sibling.device.pollNow(1)
+		sibling.state.Config.Repository = "example/sibling"
+		other := issueLocal(t, sibling, 1, 1)
+		siblingClosed := false
+		good := testPlatform(t, ctx, sibling, &controlledMessages{initial: 1, close: func(context.Context) error { siblingClosed = true; return nil }})
+		bad := testPlatform(t, ctx, c, &controlledMessages{initial: 2})
+		bad.store = store
+		reloads := 0
+		bad.initialize = func(ctx context.Context, saved *state) error {
+			reloads++
+			if err := bad.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			bad.loop.worker.runners, bad.loop.worker.bootstrap = w, w
+			bad.newSession = func(context.Context) (listenerSession, error) {
+				bad.scaleSetID = saved.ScaleSetID
+				return &controlledMessages{initial: 1}, nil
+			}
+			return nil
+		}
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{bad.loop, good.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler := router.deviceHandler(strings.Repeat("x", 32))
+		stableWake := bad.loop.capacityChanged
+		read := func(req deviceRequest, action string, code int) string {
+			t.Helper()
+			out := requestDevice(handler, action, req)
+			if out.Code != code {
+				t.Fatalf("%s returned %d: %s", action, out.Code, out.Body)
+			}
+			return out.Body.String()
+		}
+		router.queue.setPolling(2, true)
+		router.queue.pollNow(2)
+		c.save = func(*state) error { return errors.New("offer never reached disk") }
+		goodDone, badDone := make(chan error, 1), make(chan error, 1)
+		go func() { goodDone <- good.supervise(ctx, router) }()
+		go func() { badDone <- bad.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			for _, done := range []chan error{goodDone, badDone} {
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}
+		}()
+		synctest.Wait()
+		if router.queue.slots[2].owner != issued.Owner || router.queue.slots[2].offer != nil {
+			t.Fatal("uncertain claim was lost or visible")
+		}
+		read(issued, "renew", 503)
+		read(issued, "complete", 503)
+		unknown := issued
+		unknown.Owner = "unknown"
+		read(unknown, "renew", 409)
+		// Simulate unreadable disk through every backoff step, including the cap.
+		if err := store.root.Rename("state.json", "saved.json"); err != nil {
+			t.Fatal(err)
+		}
+		for _, delay := range []time.Duration{5, 10, 20, 40, 60} {
+			time.Sleep(delay * time.Second)
+			synctest.Wait()
+			read(issued, "renew", 503)
+			if reloads != 0 || router.queue.slots[0].owner != issued.Owner || router.queue.slots[2].owner != issued.Owner {
+				t.Fatal("unreadable journal released reservations")
+			}
+			if body := read(other, "renew", 200); !strings.Contains(body, `"continue":true`) {
+				t.Fatal(body)
+			}
+		}
+		if err := store.root.Rename("saved.json", "state.json"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(60*time.Second - time.Nanosecond)
+		synctest.Wait()
+		read(issued, "renew", 503)
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if reloads != 1 || bad.loop.capacityChanged != stableWake || siblingClosed || router.queue.slots[1].runner != other.Runner {
+			t.Fatal("unexpected queue restart or slot loss", reloads, siblingClosed)
+		}
+		if slot, ok := router.queue.claim(other.Owner, "replacement"); !ok || slot != 2 {
+			t.Fatal("unwritten claim not released to polling sibling", slot, ok)
+		}
+		if body := read(issued, "renew", 200); !strings.Contains(body, `"continue":true`) {
+			t.Fatal(body)
+		}
+		read(issued, "complete", 200)
+		if router.queue.slots[0].owner != "" {
+			t.Fatal("restored completion retained reservation")
+		}
+	})
+}
+
+func TestSupervisorReturnsPermanentFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := newFixture(t)
+		failure := errors.New("permanent registration failure")
+		w.generateErr = failure
+		p := testPlatform(t, t.Context(), c, &controlledMessages{initial: 1})
+		router, err := newDeviceRouter("", []*coordinatorLoop{p.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		if err := p.supervise(t.Context(), router); !errors.Is(err, failure) || time.Since(started) != 0 {
+			t.Fatal("permanent failure retried", err)
+		}
+	})
+}
+
+func TestImmediateJournalFailuresKeepSupervisorBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		c, _, store := newFixture(t)
+		p := testPlatform(t, ctx, c, &controlledMessages{})
+		p.store, p.messages = store, nil
+		attempts := make(chan time.Time, 1)
+		fail := func(context.Context) (listenerSession, error) {
+			attempts <- time.Now()
+			return nil, &journalWriteError{errors.New("scale set ID write failed")}
+		}
+		p.newSession = fail
+		p.initialize = func(ctx context.Context, saved *state) error {
+			if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			p.newSession = fail
+			return nil
+		}
+		router, err := newDeviceRouter("", []*coordinatorLoop{p.loop})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- p.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}()
+		previous := <-attempts
+		for i, seconds := range []time.Duration{5, 10, 20, 40, 60, 60} {
+			next := <-attempts
+			if delay := next.Sub(previous); delay != seconds*time.Second {
+				t.Fatalf("attempt %d retried after %v", i+2, delay)
+			}
+			previous = next
+		}
+		synctest.Wait()
+	})
 }

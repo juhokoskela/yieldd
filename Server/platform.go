@@ -16,6 +16,7 @@ import (
 
 // Each repository/platform queue owns a journal, message session, and serialized lifecycle.
 type platformCoordinator struct {
+	initialize func(context.Context, *state) error
 	cancel     context.CancelFunc
 	store      *stateStore
 	loop       *coordinatorLoop
@@ -53,16 +54,21 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 	if err != nil {
 		return nil, err
 	}
-	worker, err := newQueueWorker(saved, store, token, maxFallbackRunners)
-	if err != nil {
+	p.initialize = func(ctx context.Context, saved *state) error {
+		return p.initializeLoop(ctx, saved, token, recoverOnly, maxFallbackRunners)
+	}
+	if !recoverOnly {
+		if err := store.dropOffers(saved); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.initialize(ctx, saved); err != nil {
 		return nil, err
 	}
-	loopContext, cancel := context.WithCancel(ctx)
-	p.cancel = cancel
-	p.loop = newCoordinatorLoop(loopContext, worker)
-	if recoverOnly {
-		return p, nil
-	}
+	return p, nil
+}
+
+func (store *stateStore) dropOffers(saved *state) error {
 	// An offered lease has never reached registration. A Mac holding an old
 	// offer will get a rejection and poll again after reconnection.
 	droppedOffer := false
@@ -74,15 +80,31 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 	}
 	if droppedOffer {
 		if err := store.save(saved); err != nil {
-			return nil, &journalWriteError{err}
+			return &journalWriteError{err}
 		}
+	}
+	return nil
+}
+
+func (p *platformCoordinator) initializeLoop(ctx context.Context, saved *state, token string, recoverOnly bool, maxFallbackRunners int) error {
+	worker, err := newQueueWorker(saved, p.store, token, maxFallbackRunners)
+	if err != nil {
+		return err
+	}
+	loopContext, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	p.loop = newCoordinatorLoop(loopContext, worker)
+	if recoverOnly {
+		return nil
 	}
 	worker.demandUnavailable = true
 	savedID, owner := saved.ScaleSetID, saved.Owner
 	// Session setup can overlap device requests; keep its SDK client independent.
+	cfg := saved.Config
 	sessionClient, err := newScaleSetClient("https://github.com/"+cfg.Repository, token)
 	if err != nil {
-		return nil, &sdkError{"initialize session client", err}
+		p.cancel()
+		return &sdkError{"initialize session client", err}
 	}
 	p.newSession = func(ctx context.Context) (listenerSession, error) {
 		if p.scaleSetID == 0 {
@@ -100,7 +122,7 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 		}
 		return sessionClient.MessageSessionClient(ctx, p.scaleSetID, owner)
 	}
-	return p, nil
+	return nil
 }
 
 func (p *platformCoordinator) recordScaleSetID(ctx context.Context, id int) error {
@@ -178,7 +200,11 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	defer worker.device.forget(worker.state.Owner)
 	logger := worker.logger.With("local_only", worker.state.Config.LocalOnly, "fallback", worker.state.Config.Fallback)
 	done := make(chan error, 1)
-	go func() { done <- p.loop.run(); p.cancel() }()
+	go func() {
+		err := p.loop.run()
+		p.cancel()
+		done <- err
+	}()
 	err := p.listen(logger)
 	p.cancel()
 	loopErr := <-done
@@ -192,6 +218,57 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 		return loopErr
 	}
 	if err != nil && !onlyCancellation(err) {
+		return err
+	}
+	return nil
+}
+
+// Each run joins its loop before the supervisor reads the journal or replaces the route.
+func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRouter) error {
+	delay := listenerRetryDelay
+	for {
+		started := time.Now()
+		err := p.run(ctx, false)
+		if !isJournalWrite(err) || ctx.Err() != nil {
+			return err
+		}
+		state := p.loop.worker.state
+		logger := p.loop.worker.logger
+		router.suspend(state.Owner)
+		if time.Since(started) >= listenerMaximumRetryDelay {
+			delay = listenerRetryDelay
+		}
+		for {
+			logger.Warn("Queue suspended until journal reload", "retry_delay", delay, "error", err)
+			if err := waitForRetry(ctx, delay); err != nil {
+				return err
+			}
+			delay = min(2*delay, listenerMaximumRetryDelay)
+			err = p.reload(ctx, router, state)
+			if err == nil {
+				break
+			}
+		}
+	}
+}
+
+func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, previous *state) error {
+	saved, err := p.store.read()
+	if err != nil {
+		return err
+	}
+	if saved.Owner != previous.Owner || !saved.Config.sameRoute(previous.Config) || (previous.ScaleSetID != 0 && saved.ScaleSetID != previous.ScaleSetID) {
+		return errors.New("saved journal belongs to a different queue")
+	}
+	if err := p.store.dropOffers(saved); err != nil {
+		return err
+	}
+	p.scaleSetID, p.messages, p.session = 0, nil, nil
+	if err := p.initialize(ctx, saved); err != nil {
+		return err
+	}
+	if err := router.rebind(p.loop); err != nil {
+		p.cancel()
 		return err
 	}
 	return nil

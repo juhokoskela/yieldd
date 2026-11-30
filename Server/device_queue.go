@@ -145,7 +145,7 @@ func (q *deviceQueue) wakeNext() {
 	}
 }
 
-func (q *deviceQueue) restore(s *state) error {
+func (q *deviceQueue) rebind(s *state) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, l := range s.Leases {
@@ -153,10 +153,24 @@ func (q *deviceQueue) restore(s *state) error {
 			continue
 		}
 		slot := &q.slots[l.Local.Slot]
-		if slot.owner != "" {
+		if slot.owner != "" && slot.owner != s.Owner {
 			return errors.New("multiple local assignments occupy one Mac slot; recover their original coordinators before combining repositories")
 		}
+	}
+	for i := range q.slots {
+		slot := &q.slots[i]
+		l := s.Leases[slot.runner]
+		if slot.owner == s.Owner && (l == nil || l.Local == nil || l.Local.Slot != i) {
+			q.release(slot)
+		}
+	}
+	for _, l := range s.Leases {
+		if l.Local == nil {
+			continue
+		}
+		slot := &q.slots[l.Local.Slot]
 		slot.owner, slot.runner = s.Owner, l.Name
+		slot.availableUntil = time.Time{}
 	}
 	q.publish(s)
 	return nil
@@ -225,20 +239,13 @@ func (q *deviceQueue) publish(s *state) {
 			continue
 		}
 		previousOffer, previousLease := slot.offer, slot.lease
-		slot.offer = nil
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
-			slot.releasedOwner = slot.owner
-			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
-			if slot.polling {
-				// A live long-poll is already waiting on this slot after async cleanup;
-				// make it immediately claimable and wake the queue.
-				slot.availableUntil = time.Now().Add(availabilityLifetime)
-				q.wakeNext()
-				q.redrive(slot.releasedOwner)
-				slot.releasedOwner = ""
-			}
-		} else if !l.CleanupIntent && l.Local.Phase == localOffered {
+			q.release(slot)
+			continue
+		}
+		slot.offer, slot.lease = nil, localLease{}
+		if !l.CleanupIntent && l.Local.Phase == localOffered {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
@@ -248,6 +255,23 @@ func (q *deviceQueue) publish(s *state) {
 			default:
 			}
 		}
+	}
+}
+
+// Caller holds q.mu. An outstanding long poll can advertise the released slot immediately.
+func (q *deviceQueue) release(slot *deviceSlot) {
+	slot.releasedOwner = slot.owner
+	slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
+	slot.offer, slot.lease = nil, localLease{}
+	if slot.polling {
+		slot.availableUntil = time.Now().Add(availabilityLifetime)
+		q.wakeNext()
+		q.redrive(slot.releasedOwner)
+		slot.releasedOwner = ""
+	}
+	select {
+	case slot.changed <- struct{}{}:
+	default:
 	}
 }
 
@@ -275,6 +299,7 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 type deviceRouter struct {
 	device string
 	queue  *deviceQueue
+	mu     sync.RWMutex
 	loops  map[string]*coordinatorLoop
 }
 
@@ -291,12 +316,31 @@ func newDeviceRouter(device string, loops []*coordinatorLoop) (*deviceRouter, er
 	}
 	d.queue = newDeviceQueue(wake)
 	for _, loop := range loops {
-		if err := d.queue.restore(loop.worker.state); err != nil {
+		if err := d.queue.rebind(loop.worker.state); err != nil {
 			return nil, err
 		}
 		loop.worker.device = d.queue
 	}
 	return d, nil
+}
+
+func (d *deviceRouter) suspend(owner string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.loops[owner] = nil
+}
+
+func (d *deviceRouter) rebind(loop *coordinatorLoop) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.queue.rebind(loop.worker.state); err != nil {
+		return err
+	}
+	owner := loop.worker.state.Owner
+	loop.worker.device = d.queue
+	loop.capacityChanged = d.queue.wake[owner]
+	d.loops[owner] = loop
+	return nil
 }
 
 func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*deviceOffer, error) {
@@ -338,9 +382,14 @@ func (d *deviceRouter) invokeRenewal(ctx context.Context, request deviceRequest,
 }
 
 func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, renewal bool, run func(context.Context, *coordinator) error) error {
-	loop := d.loops[request.Owner]
-	if loop == nil {
+	d.mu.RLock()
+	loop, known := d.loops[request.Owner]
+	d.mu.RUnlock()
+	if !known {
 		return &deviceError{status: http.StatusConflict, message: "coordinator queue identity does not match; retain local recovery state"}
+	}
+	if loop == nil {
+		return &deviceError{status: http.StatusServiceUnavailable, message: "coordinator is stopping; retry"}
 	}
 	invoke := loop.invoke
 	if renewal {

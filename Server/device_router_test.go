@@ -386,7 +386,7 @@ func TestRestoredLocalAssignmentHoldsSharedCapacityUntilAcknowledged(t *testing.
 		t.Fatal(err)
 	}
 	queue := newDeviceQueue(nil)
-	if err := queue.restore(saved); err != nil {
+	if err := queue.rebind(saved); err != nil {
 		t.Fatal(err)
 	}
 	queue.pollNow(0)
@@ -395,7 +395,7 @@ func TestRestoredLocalAssignmentHoldsSharedCapacityUntilAcknowledged(t *testing.
 	}
 	other := *saved
 	other.Owner = testDevice
-	if err := queue.restore(&other); err == nil {
+	if err := queue.rebind(&other); err == nil {
 		t.Fatal("overlapping assignments accepted")
 	}
 	c.device, c.state = queue, saved

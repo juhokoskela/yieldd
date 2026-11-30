@@ -99,7 +99,7 @@ func TestConcurrentLocalAssignmentsSurviveRestartAndCompleteIndependently(t *tes
 		t.Fatal(err)
 	}
 	c.state, c.device = saved, newDeviceQueue(nil)
-	if err := c.device.restore(saved); err != nil {
+	if err := c.device.rebind(saved); err != nil {
 		t.Fatal(err)
 	}
 	for i := range requests {
@@ -326,7 +326,7 @@ func TestFailedFallbackDoesNotStarveLaterExpiredOffer(t *testing.T) {
 	offer := &lease{Name: "yieldd-bootstrap-ffffffff-ffff-4fff-8fff-ffffffffffff", Created: time.Now().UTC(), Local: &localLease{DeviceID: testDevice, Slot: 1, Phase: localOffered, Expires: time.Now().Add(-time.Second)}}
 	c.state.Leases[fallback.Name], c.state.Leases[offer.Name] = fallback, offer
 	c.device = newDeviceQueue(nil)
-	if err := c.device.restore(c.state); err != nil {
+	if err := c.device.rebind(c.state); err != nil {
 		t.Fatal(err)
 	}
 	w.getErr = errors.New("GitHub unavailable")

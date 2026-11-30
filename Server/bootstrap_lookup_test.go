@@ -71,7 +71,7 @@ func TestRestartIdentityMismatchBlocksPendingSiblingProvisioning(t *testing.T) {
 					t.Fatal(err)
 				}
 				c.state, c.device = saved, newDeviceQueue(nil)
-				if err := c.device.restore(saved); err != nil {
+				if err := c.device.rebind(saved); err != nil {
 					t.Fatal(err)
 				}
 				before := len(w.events)
