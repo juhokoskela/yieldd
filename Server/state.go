@@ -76,8 +76,9 @@ type state struct {
 }
 
 type stateStore struct {
-	root *os.Root
-	lock *os.File
+	root    *os.Root
+	lock    *os.File
+	syncDir func(*os.File) error
 }
 
 const maximumStateBytes = 2 << 20
@@ -234,6 +235,9 @@ func (s *stateStore) save(value *state) error {
 		return err
 	}
 	defer dir.Close()
+	if s.syncDir != nil {
+		return s.syncDir(dir)
+	}
 	return dir.Sync()
 }
 

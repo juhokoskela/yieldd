@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,14 +18,15 @@ import (
 
 // Each repository/platform queue owns a journal, message session, and serialized lifecycle.
 type platformCoordinator struct {
-	initialize func(context.Context, *state) error
-	cancel     context.CancelFunc
-	store      *stateStore
-	loop       *coordinatorLoop
-	session    listenerSession
-	messages   *listener.Listener
-	scaleSetID int
-	newSession func(context.Context) (listenerSession, error)
+	initialize        func(context.Context, *state) error
+	cancel            context.CancelFunc
+	store             *stateStore
+	loop              *coordinatorLoop
+	session           listenerSession
+	messages          *listener.Listener
+	scaleSetID        int
+	newSession        func(context.Context) (listenerSession, error)
+	startupJournalErr error
 }
 
 type listenerSession interface {
@@ -58,8 +61,11 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 		return p.initializeLoop(ctx, saved, token, recoverOnly, maxFallbackRunners)
 	}
 	if !recoverOnly {
-		if err := store.dropOffers(saved); err != nil {
-			return nil, err
+		if err := store.dropOffers(saved, false); err != nil {
+			if !isJournalWrite(err) {
+				return nil, err
+			}
+			p.startupJournalErr = err
 		}
 	}
 	if err := p.initialize(ctx, saved); err != nil {
@@ -68,20 +74,23 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 	return p, nil
 }
 
-func (store *stateStore) dropOffers(saved *state) error {
+func (store *stateStore) dropOffers(saved *state, forceSave bool) error {
 	// An offered lease has never reached registration. A Mac holding an old
 	// offer will get a rejection and poll again after reconnection.
+	next := *saved
+	next.Leases = maps.Clone(saved.Leases)
 	droppedOffer := false
-	for name, l := range saved.Leases {
+	for name, l := range next.Leases {
 		if l.Local != nil && l.Local.Phase == localOffered && !l.CleanupIntent {
-			delete(saved.Leases, name)
+			delete(next.Leases, name)
 			droppedOffer = true
 		}
 	}
-	if droppedOffer {
-		if err := store.save(saved); err != nil {
+	if droppedOffer || forceSave {
+		if err := store.save(&next); err != nil {
 			return &journalWriteError{err}
 		}
+		*saved = next
 	}
 	return nil
 }
@@ -180,14 +189,23 @@ func (p *platformCoordinator) close(ctx context.Context) {
 	}
 }
 
-func (p *platformCoordinator) closeSession(ctx context.Context) {
-	if p.session != nil {
-		if err := p.session.Close(ctx); err != nil {
-			slog.Error("Close scale set session", "error", &sdkError{"close message session", err})
-		} else {
-			p.session = nil
-		}
+func isSessionNotFound(err error) bool {
+	return hasHTTPStatus(err, http.StatusNotFound) ||
+		strings.Contains(err.Error(), `status="404 `) ||
+		strings.Contains(err.Error(), "unexpected status code 404 ")
+}
+
+func (p *platformCoordinator) closeSession(ctx context.Context) error {
+	if p.session == nil {
+		return nil
 	}
+	err := p.session.Close(ctx)
+	if err == nil || isSessionNotFound(err) {
+		p.session = nil
+		return nil
+	}
+	slog.Error("Close scale set session", "error", &sdkError{"close message session", err})
+	return err
 }
 
 func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
@@ -227,24 +245,28 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRouter) error {
 	delay := listenerRetryDelay
 	for {
+		var err error
 		started := time.Now()
-		err := p.run(ctx, false)
+		if p.startupJournalErr != nil {
+			err, p.startupJournalErr = p.startupJournalErr, nil
+		} else {
+			err = p.run(ctx, false)
+		}
 		if !isJournalWrite(err) || ctx.Err() != nil {
 			return err
 		}
-		state := p.loop.worker.state
-		logger := p.loop.worker.logger
-		router.suspend(state.Owner)
+		previous := p.loop.worker
+		router.suspend(previous.state.Owner)
 		if time.Since(started) >= listenerMaximumRetryDelay {
 			delay = listenerRetryDelay
 		}
 		for {
-			logger.Warn("Queue suspended until journal reload", "retry_delay", delay, "error", err)
+			previous.logger.Warn("Queue suspended until journal reload", "retry_delay", delay, "error", err)
 			if err := waitForRetry(ctx, delay); err != nil {
 				return err
 			}
 			delay = min(2*delay, listenerMaximumRetryDelay)
-			err = p.reload(ctx, router, state)
+			err = p.reload(ctx, router, previous)
 			if err == nil {
 				break
 			}
@@ -252,21 +274,31 @@ func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRoute
 	}
 }
 
-func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, previous *state) error {
+func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, previous *coordinator) error {
 	saved, err := p.store.read()
 	if err != nil {
 		return err
 	}
-	if saved.Owner != previous.Owner || !saved.Config.sameRoute(previous.Config) || (previous.ScaleSetID != 0 && saved.ScaleSetID != previous.ScaleSetID) {
+	prevState := previous.state
+	if saved.Owner != prevState.Owner || !saved.Config.sameRoute(prevState.Config) || (prevState.ScaleSetID != 0 && saved.ScaleSetID != prevState.ScaleSetID) {
 		return errors.New("saved journal belongs to a different queue")
 	}
-	if err := p.store.dropOffers(saved); err != nil {
+	if err := p.store.dropOffers(saved, true); err != nil {
 		return err
 	}
-	p.scaleSetID, p.messages, p.session = 0, nil, nil
+	if p.session != nil {
+		closeCtx, cancel := context.WithTimeout(ctx, listenerRetryDelay)
+		_ = p.closeSession(closeCtx)
+		cancel()
+	}
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.scaleSetID, p.messages = 0, nil
 	if err := p.initialize(ctx, saved); err != nil {
 		return err
 	}
+	p.loop.worker.carryRuntimeLimits(previous)
 	if err := router.rebind(p.loop); err != nil {
 		p.cancel()
 		return err
@@ -277,6 +309,14 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 func (p *platformCoordinator) openMessages(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if p.session != nil {
+		closeCtx, cancel := context.WithTimeout(ctx, listenerRetryDelay)
+		err := p.closeSession(closeCtx)
+		cancel()
+		if err != nil {
+			return &sdkError{"close message session", err}
+		}
 	}
 	session, err := p.newSession(ctx)
 	if err != nil {

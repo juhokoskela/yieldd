@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -133,10 +134,26 @@ func (s *coordinatorLoop) run() error {
 		case <-expired:
 			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
 				now := time.Now()
+				var expiredNames []string
 				for name, l := range s.worker.state.Leases {
 					if l.Local.awaitingStart() && (l.Local.expired() || !l.Local.Expires.After(now)) {
-						observedStartupExpiry[name] = l.Local.Expires
+						expiredNames = append(expiredNames, name)
 					}
+				}
+				slices.Sort(expiredNames)
+				for _, name := range expiredNames {
+					l := s.worker.state.Leases[name]
+					if l == nil || l.Local == nil {
+						continue
+					}
+					if !l.Local.Expires.Equal(expiredSentinel) {
+						next := *l.Local
+						next.Expires = expiredSentinel
+						if err := s.worker.assigned(name).saveLocal(&next); err != nil {
+							return err
+						}
+					}
+					observedStartupExpiry[name] = expiredSentinel
 				}
 				s.worker.refreshDemand = true
 			}

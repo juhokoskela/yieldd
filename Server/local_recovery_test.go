@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -369,10 +370,11 @@ func TestAcceptedLocalKeepsQueueServingAfterCleanupFailure(t *testing.T) {
 	if _, err := c.acceptDevice(t.Context(), req); err == nil {
 		t.Fatal("expected interrupted registration")
 	}
+	w.generateErr = nil
 	c.state.Leases[req.Runner].Local.Expires = expiredSentinel
-	w.lookupErr = errors.New("registration lookup denied")
+	w.runner = &scaleset.RunnerReference{ID: 7, Name: req.Runner, RunnerScaleSetID: c.state.ScaleSetID + 1}
 	requireDemand(t, c, 1)
-	if c.paused == nil || c.state.Leases[req.Runner].Local.Phase != localAccepted || c.device.slots[0].runner != req.Runner {
-		t.Fatal("accepted reservation did not survive permanent cleanup failure")
+	if c.paused == nil || !strings.Contains(c.paused.Error(), "identity does not match") || len(c.state.Leases) != 1 || c.state.Leases[req.Runner].Local.Phase != localAccepted || c.device.slots[0].runner != req.Runner {
+		t.Fatalf("accepted reservation did not survive permanent cleanup failure: paused=%v leases=%d", c.paused, len(c.state.Leases))
 	}
 }

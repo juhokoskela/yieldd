@@ -93,6 +93,23 @@ func isJournalWrite(err error) bool {
 	return errors.As(err, &journal)
 }
 
+func (c *coordinator) carryRuntimeLimits(previous *coordinator) {
+	if previous == nil {
+		return
+	}
+	c.hostedDisabled = previous.hostedDisabled
+	c.hostedBackoffUntil = previous.hostedBackoffUntil
+	c.hostedRateLimitUntil = previous.hostedRateLimitUntil
+	c.hostedBackoffDelay = previous.hostedBackoffDelay
+	c.lastHostedFailure = previous.lastHostedFailure
+	if previous.paused != nil && !isJournalWrite(previous.paused) {
+		c.paused = previous.paused
+		c.unverifiedRunners = slices.Clone(previous.unverifiedRunners)
+		c.verificationRetryAt = previous.verificationRetryAt
+		c.verificationRetryDelay = previous.verificationRetryDelay
+	}
+}
+
 func (c *coordinator) verificationPaused() bool {
 	return retryableBootstrapVerification(c.paused)
 }

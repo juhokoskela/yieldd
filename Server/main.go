@@ -124,6 +124,12 @@ func run() error {
 			mux.Handle("/", handler)
 		}
 	}
+	for _, worker := range workers {
+		if worker.startupJournalErr != nil {
+			router := routers[worker.loop.worker.state.Config.platform()]
+			router.suspend(worker.loop.worker.state.Owner)
+		}
+	}
 	if deviceListener != nil {
 		if !deviceListener.Addr().(*net.TCPAddr).IP.IsLoopback() {
 			slog.Warn("Device HTTP is unencrypted; restrict the container's published port to host loopback and use an HTTPS proxy")

@@ -952,14 +952,14 @@ func TestFirstFenceObservesAlreadyQueuedJobStart(t *testing.T) {
 
 func TestFutureSkewedStartupExpiryWakesOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, w, _ := concurrentFixture(t, 1)
+		c, w, store := concurrentFixture(t, 1)
 		req := issueLocal(t, c, 0, 1)
 		c.hostedDisabled = true
 		loop, stop := startOfferLoop(t, c)
 		defer stop()
 		if err := loop.invoke(t.Context(), func(context.Context) error {
 			next := *c.state.Leases[req.Runner].Local
-			next.Expires = time.Now().Add(2 * localStartupLifetime)
+			next.Expires = time.Now().Add(localStartupLifetime + 5*time.Second)
 			return c.assigned(req.Runner).saveLocal(&next)
 		}); err != nil {
 			t.Fatal(err)
@@ -967,6 +967,26 @@ func TestFutureSkewedStartupExpiryWakesOnce(t *testing.T) {
 		synctest.Wait()
 		if w.demandCalls != 1 || !slices.Contains(c.device.waiting, c.state.Owner) {
 			t.Fatal("expiry wake did not settle", w.demandCalls)
+		}
+		if saved, err := store.read(); err != nil || !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
+			t.Fatal("observed startup expiry was not durably retracted", err)
+		}
+		// Advance past where the old skewed timestamp would have re-entered the startup window.
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if err := loop.invoke(t.Context(), func(ctx context.Context) error {
+			auth, err := c.renewDevice(ctx, req)
+			if err != nil || auth.Continue {
+				t.Fatalf("idle runner regained authorization after skew catch-up: %+v %v", auth, err)
+			}
+			w.busy = true
+			auth, err = c.renewDevice(ctx, req)
+			if err != nil || !auth.Continue || !c.state.Leases[req.Runner].Local.JobStarted {
+				t.Fatalf("busy promotion failed after durable expiry: %+v %v", auth, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

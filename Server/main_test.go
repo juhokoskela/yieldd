@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -288,7 +290,9 @@ func TestSupervisorRestoresIssuedAndReleasesUnwrittenClaim(t *testing.T) {
 		if router.queue.slots[2].owner != issued.Owner || router.queue.slots[2].offer != nil {
 			t.Fatal("uncertain claim was lost or visible")
 		}
-		read(issued, "renew", 503)
+		if body := strings.TrimSpace(read(issued, "renew", 503)); body != "coordinator is stopping; retry with the same recovery state" {
+			t.Fatalf("unexpected suspended 503 body: %q", body)
+		}
 		read(issued, "complete", 503)
 		unknown := issued
 		unknown.Owner = "unknown"
@@ -391,4 +395,359 @@ func TestImmediateJournalFailuresKeepSupervisorBackoff(t *testing.T) {
 		}
 		synctest.Wait()
 	})
+}
+
+func TestSupervisorRequiresDurabilityBarrierBeforeAcknowledgingCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 1)
+		req := issueLocal(t, c, 0, 1)
+		if err := c.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerID: 1, RunnerName: req.Runner, WorkflowRunID: 42}); err != nil {
+			t.Fatal(err)
+		}
+		var failSync atomic.Bool
+		failSync.Store(true)
+		var syncAttempts atomic.Int64
+		store.syncDir = func(dir *os.File) error {
+			syncAttempts.Add(1)
+			if failSync.Load() {
+				return syscall.EIO
+			}
+			return dir.Sync()
+		}
+		var deleted atomic.Int64
+		completionMessage := func() *scaleset.RunnerScaleSetMessage {
+			return &scaleset.RunnerScaleSetMessage{
+				MessageID:  77,
+				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 0},
+				JobCompletedMessages: []*scaleset.JobCompleted{{
+					RunnerID: 1, RunnerName: req.Runner, WorkflowRunID: 42, Result: "succeeded",
+				}},
+			}
+		}
+		makeSession := func() *controlledMessages {
+			msgs := make(chan *scaleset.RunnerScaleSetMessage, 1)
+			msgs <- completionMessage()
+			return &controlledMessages{
+				initial:  1,
+				messages: msgs,
+				delete:   func(context.Context) error { deleted.Add(1); return nil },
+			}
+		}
+		p := testPlatform(t, ctx, c, makeSession())
+		p.store = store
+		p.initialize = func(ctx context.Context, saved *state) error {
+			if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+			p.newSession = func(context.Context) (listenerSession, error) {
+				p.scaleSetID = saved.ScaleSetID
+				return makeSession(), nil
+			}
+			return nil
+		}
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- p.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil && !onlyCancellation(err) {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if deleted.Load() != 0 {
+			t.Fatal("acknowledged completion despite failed directory sync")
+		}
+		// While syncDir keeps failing, reload must stay suspended and never acknowledge upstream.
+		time.Sleep(listenerRetryDelay)
+		synctest.Wait()
+		if deleted.Load() != 0 || syncAttempts.Load() < 2 {
+			t.Fatalf("reload bypassed durability barrier: deleted=%d syncs=%d", deleted.Load(), syncAttempts.Load())
+		}
+		failSync.Store(false)
+		time.Sleep(2 * listenerRetryDelay)
+		synctest.Wait()
+		if deleted.Load() != 1 {
+			t.Fatalf("expected completion acknowledgement after sync recovered, got deleted=%d", deleted.Load())
+		}
+	})
+}
+
+func TestSupervisorReloadPreservesHostedDisableCooldownAndPause(t *testing.T) {
+	t.Run("hosted-disabled-and-rate-limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 0)
+			w.dispatchErr = &apiError{422}
+			requireDemand(t, c, 1)
+			if !c.hostedDisabled || w.dispatched != 1 {
+				t.Fatal("expected initial hosted rejection")
+			}
+			w.dispatchErr = nil
+			cooldown := time.Now().Add(30 * time.Minute)
+			c.hostedRateLimitUntil = cooldown
+			c.device.pollNow(0)
+			req := issueLocal(t, c, 0, 1)
+			runnerID := c.state.Leases[req.Runner].RunnerID
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			reloaded := make(chan struct{}, 1)
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					select {
+					case reloaded <- struct{}{}:
+					default:
+					}
+					return &controlledMessages{initial: 2}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.save = func(*state) error { return errors.New("local event write failed") }
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+			if err := p.loop.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerID: runnerID, RunnerName: req.Runner, WorkflowRunID: 9}); err == nil {
+				t.Fatal("expected journal write error")
+			}
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			<-reloaded
+			synctest.Wait()
+			if !p.loop.worker.hostedDisabled || !p.loop.worker.hostedRateLimitUntil.Equal(cooldown) || w.dispatched != 1 {
+				t.Fatalf("reload cleared hosted disable/cooldown: disabled=%v cooldown=%v dispatched=%d",
+					p.loop.worker.hostedDisabled, p.loop.worker.hostedRateLimitUntil, w.dispatched)
+			}
+		})
+	})
+
+	t.Run("permanent-pause-survives-reload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 1)
+			req := issueLocal(t, c, 0, 1)
+			permanent := errors.New("operator pause")
+			c.paused = permanent
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.save = func(*state) error { return errors.New("transient journal write failure") }
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			synctest.Wait()
+			if err := p.loop.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerID: 1, RunnerName: req.Runner, WorkflowRunID: 9}); err == nil {
+				t.Fatal("expected journal write error")
+			}
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			if !errors.Is(p.loop.worker.paused, permanent) {
+				t.Fatalf("reload cleared permanent pause: %v", p.loop.worker.paused)
+			}
+			if err := router.invoke(ctx, req, func(ctx context.Context, worker *coordinator) error {
+				return worker.completeDevice(ctx, req)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			router.queue.pollNow(0)
+			synctest.Wait()
+			if err := <-done; !errors.Is(err, permanent) {
+				t.Fatalf("paused queue did not stop with original error after local finished: %v", err)
+			}
+		})
+	})
+}
+
+func TestColdStartupUnwritableOfferDefersToSupervisionWithoutBlockingSibling(t *testing.T) {
+	c, w, store, req := localFixture(t)
+	dir := store.root.Name()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		bad, err := openPlatformCoordinator(ctx, c.state.Config, dir, "test-token", false, 1)
+		if err != nil {
+			t.Fatalf("unwritable startup offer aborted all queues: %v", err)
+		}
+		defer closeCoordinators(bad)
+		if !isJournalWrite(bad.startupJournalErr) {
+			t.Fatalf("expected startupJournalErr, got %v", bad.startupJournalErr)
+		}
+		bad.initialize = func(ctx context.Context, saved *state) error {
+			if err := bad.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			bad.loop.worker.runners, bad.loop.worker.bootstrap = w, w
+			bad.newSession = func(context.Context) (listenerSession, error) {
+				bad.scaleSetID = saved.ScaleSetID
+				return &controlledMessages{initial: 0}, nil
+			}
+			return nil
+		}
+		sibling, _, _ := concurrentFixture(t, 0)
+		sibling.device.pollNow(1)
+		sibling.state.Config.Repository = "example/sibling"
+		other := issueLocal(t, sibling, 1, 1)
+		good := testPlatform(t, ctx, sibling, &controlledMessages{initial: 1})
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{bad.loop, good.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		router.suspend(bad.loop.worker.state.Owner)
+		if offer := router.queue.pollNow(0); offer != nil {
+			t.Fatalf("suspended queue exposed stale offer: %+v", offer)
+		}
+		if router.queue.slots[0].owner != req.Owner {
+			t.Fatal("suspended queue lost slot reservation before dropOffers succeeded")
+		}
+		handler := router.deviceHandler(strings.Repeat("x", 32))
+		goodDone, badDone := make(chan error, 1), make(chan error, 1)
+		go func() { goodDone <- good.supervise(ctx, router) }()
+		go func() { badDone <- bad.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			for _, done := range []chan error{goodDone, badDone} {
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}
+		}()
+		synctest.Wait()
+		if out := requestDevice(handler, "renew", other); out.Code != 200 {
+			t.Fatalf("sibling stopped serving: %d %s", out.Code, out.Body)
+		}
+		if out := requestDevice(handler, "accept", req); out.Code != 503 {
+			t.Fatalf("expected 503 while startup dir unwritable: %d %s", out.Code, out.Body)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(listenerRetryDelay)
+		synctest.Wait()
+		saved, err := bad.store.read()
+		if err != nil || saved.Leases[req.Runner] != nil {
+			t.Fatalf("reloaded queue did not drop startup offer: leases=%v err=%v", saved, err)
+		}
+		if router.queue.slots[0].owner != "" {
+			t.Fatal("reloaded queue did not release dropped offer slot")
+		}
+	})
+}
+
+func TestSupervisorRetriesFailedSessionCloseBeforeOpeningReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 1)
+		req := issueLocal(t, c, 0, 1)
+		var closeAttempts atomic.Int64
+		oldSession := &controlledMessages{
+			initial: 1,
+			close: func(context.Context) error {
+				if closeAttempts.Add(1) == 1 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			},
+		}
+		p := testPlatform(t, ctx, c, oldSession)
+		p.store = store
+		var opened atomic.Int64
+		p.initialize = func(ctx context.Context, saved *state) error {
+			if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+			p.newSession = func(context.Context) (listenerSession, error) {
+				if closeAttempts.Load() < 2 {
+					t.Error("opened replacement session before retrying old session close")
+				}
+				opened.Add(1)
+				p.scaleSetID = saved.ScaleSetID
+				return &controlledMessages{initial: 1}, nil
+			}
+			return nil
+		}
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.save = func(*state) error { return errors.New("trigger reload") }
+		done := make(chan error, 1)
+		go func() { done <- p.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil && !onlyCancellation(err) {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if err := p.loop.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerID: 1, RunnerName: req.Runner, WorkflowRunID: 9}); err == nil {
+			t.Fatal("expected journal write error")
+		}
+		synctest.Wait()
+		if closeAttempts.Load() != 1 {
+			t.Fatalf("expected 1 failed close attempt after run exit, got %d", closeAttempts.Load())
+		}
+		time.Sleep(listenerRetryDelay)
+		synctest.Wait()
+		if closeAttempts.Load() != 2 || opened.Load() != 1 {
+			t.Fatalf("expected old session close retry before opening replacement: closes=%d opened=%d", closeAttempts.Load(), opened.Load())
+		}
+	})
+}
+
+func TestCloseSessionTreatsNotFoundAsClosed(t *testing.T) {
+	p := &platformCoordinator{
+		session: &controlledMessages{
+			close: func(context.Context) error {
+				return errors.New(`request DELETE https://example/sessions/1 failed(status="404 Not Found"): unexpected status code 404 Not Found`)
+			},
+		},
+	}
+	if err := p.closeSession(t.Context()); err != nil || p.session != nil {
+		t.Fatalf("expected 404 session close to clear handle: err=%v session=%v", err, p.session)
+	}
 }

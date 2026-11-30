@@ -324,10 +324,27 @@ func newDeviceRouter(device string, loops []*coordinatorLoop) (*deviceRouter, er
 	return d, nil
 }
 
+func (q *deviceQueue) suspend(owner string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.slots {
+		slot := &q.slots[i]
+		if slot.owner != owner || slot.offer == nil {
+			continue
+		}
+		slot.offer, slot.lease = nil, localLease{}
+		select {
+		case slot.changed <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (d *deviceRouter) suspend(owner string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.loops[owner] = nil
+	d.mu.Unlock()
+	d.queue.suspend(owner)
 }
 
 func (d *deviceRouter) rebind(loop *coordinatorLoop) error {
@@ -389,7 +406,7 @@ func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, re
 		return &deviceError{status: http.StatusConflict, message: "coordinator queue identity does not match; retain local recovery state"}
 	}
 	if loop == nil {
-		return &deviceError{status: http.StatusServiceUnavailable, message: "coordinator is stopping; retry"}
+		return &deviceError{status: http.StatusServiceUnavailable, message: "coordinator is stopping; retry with the same recovery state"}
 	}
 	invoke := loop.invoke
 	if renewal {
