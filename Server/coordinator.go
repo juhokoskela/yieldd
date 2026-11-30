@@ -427,7 +427,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	if a := c.nextHostedCleanup(); a != nil {
 		done, err := a.finishCleanup(ctx, false)
-		if c.nextHostedCleanup() != nil || (err == nil && count > 0 && !c.demandUnavailable && (done || c.device.canClaim(c.state.Owner))) {
+		if c.nextHostedCleanup() != nil || (err == nil && (!done || count > 0 && !c.demandUnavailable)) {
 			c.device.redrive(c.state.Owner)
 		}
 		return err
@@ -940,7 +940,7 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 	if a.state.Config.LocalOnly {
 		return errors.New("local-only queues cannot dispatch fallback runners")
 	}
-	if time.Since(a.lastHostedFailure) >= a.hostedBackoffDelay+hostedMaximumBackoffDelay {
+	if a.fallbackCount() == 1 && time.Since(a.lastHostedFailure) >= a.hostedBackoffDelay+hostedMaximumBackoffDelay {
 		a.hostedBackoffDelay = 0
 	}
 	l := a.lease
@@ -1133,6 +1133,17 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 		// An issued sibling keeps this queue serving after a cleanup failure.
 		if !recoverOnly && a.state.Config.DeviceID != "" && (l.terminalHostedFault() || l.Conclusion == "rate_limited") && retryableCleanupFailure(err) {
 			a.scheduleCleanupRetry(l.Name)
+			var limited *rateLimitError
+			if errors.As(err, &limited) {
+				retry := a.cleanupRetry[l.Name]
+				if limited.retryAt.After(retry.until) {
+					retry.until = limited.retryAt
+					a.cleanupRetry[l.Name] = retry
+				}
+				if limited.retryAt.After(a.hostedRateLimitUntil) {
+					a.hostedRateLimitUntil = limited.retryAt
+				}
+			}
 			a.logger.Warn("Hosted cleanup retained for retry", "runner", l.Name, "error", err)
 			return false, nil
 		}

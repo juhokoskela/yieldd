@@ -50,6 +50,57 @@ func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
 	}
 }
 
+func TestRateLimitedCleanupHonorsProviderDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 0)
+		until := time.Now().Add(3 * time.Minute)
+		w.dispatchErr = &rateLimitError{&apiError{403}, until}
+		w.deleteErr = &rateLimitError{&apiError{403}, until}
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		name := c.names()[0]
+		w.deleteErr = nil
+		time.Sleep(cleanupRetryDelay)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.state.Leases[name] == nil {
+			t.Fatal("cleanup retried before provider deadline")
+		}
+		time.Sleep(time.Until(until))
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.state.Leases[name] != nil {
+			t.Fatal("cleanup did not resume at provider deadline")
+		}
+	})
+}
+
+func TestRetiredOfferRequiresFreshPlacementDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 1)
+		c.device.pollNow(0)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.device.pollNow(0) == nil {
+			t.Fatal("expected local offer")
+		}
+		time.Sleep(offerLifetime)
+		w.assignedJobs = 0
+		for range 3 {
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			if len(c.state.Leases) != 0 || w.dispatched != 0 {
+				t.Fatal("placed runner after live demand fell to zero")
+			}
+		}
+	})
+}
+
 func TestPersistentFailuresKeepMaximumBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 0)
@@ -80,6 +131,34 @@ func TestPersistentFailuresKeepMaximumBackoff(t *testing.T) {
 		}
 		if c.hostedBackoffDelay != cleanupRetryDelay {
 			t.Fatal("quiet interval did not reset backoff", c.hostedBackoffDelay)
+		}
+	})
+}
+
+func TestOverlappingHostedAttemptsKeepCappedBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := multipleFallbackFixture(t, 2)
+		c.lastHostedFailure = time.Now()
+		c.hostedBackoffDelay = hostedMaximumBackoffDelay
+		c.hostedBackoffUntil = time.Now().Add(hostedMaximumBackoffDelay)
+		time.Sleep(hostedMaximumBackoffDelay)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		first := w.run
+		time.Sleep(hostedMaximumBackoffDelay)
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		if w.dispatched != 2 {
+			t.Fatalf("expected two overlapping attempts, got %d", w.dispatched)
+		}
+		first.Status, first.Conclusion = "completed", "failure"
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		if c.hostedBackoffDelay != hostedMaximumBackoffDelay {
+			t.Fatalf("active attempts reset cooldown to %v", c.hostedBackoffDelay)
 		}
 	})
 }
@@ -141,7 +220,7 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 			go func() {
 				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 				defer cancel()
-				renewed <- loop.invokeLeaseEvent(ctx, func(ctx context.Context) error {
+				renewed <- loop.invokeRenewal(ctx, func(ctx context.Context) error {
 					auth, err := c.renewDevice(ctx, issued[name])
 					if err == nil && !auth.Continue {
 						return fmt.Errorf("renewal denied")
@@ -511,6 +590,55 @@ func TestCleanupRetryDoesNotConsumeCapacityWake(t *testing.T) {
 	})
 }
 
+func TestDeferredHostedCleanupRegistersForReturningCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 0)
+		loop := newCoordinatorLoop(t.Context(), c)
+		if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+			t.Fatal(err)
+		}
+		loop.demandObserved, loop.desiredCount = true, 1
+		if err := loop.redrive(); err != nil {
+			t.Fatal(err)
+		}
+		<-loop.capacityChanged
+		w.run.Status, w.run.Conclusion = "completed", "startup_failure"
+		w.deleteErr = &apiError{502}
+		if err := loop.redrive(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(cleanupRetryDelay)
+		select {
+		case <-loop.capacityChanged:
+		default:
+		}
+		c.device.forget(c.state.Owner)
+		if err := loop.redrive(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-loop.capacityChanged:
+			if err := loop.redrive(); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("deferred cleanup consumed the placement turn")
+		}
+		c.device.pollNow(0)
+		select {
+		case <-loop.capacityChanged:
+			if err := loop.redrive(); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("returning capacity did not wake the queue")
+		}
+		if c.device.slots[0].offer == nil {
+			t.Fatal("expected a new local offer")
+		}
+	})
+}
+
 func TestRenewalGetsTurnBetweenSuccessfulFencePlacements(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 4)
@@ -539,7 +667,7 @@ func TestRenewalGetsTurnBetweenSuccessfulFencePlacements(t *testing.T) {
 		go func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
-			renewed <- loop.invokeLeaseEvent(ctx, func(ctx context.Context) error {
+			renewed <- loop.invokeRenewal(ctx, func(ctx context.Context) error {
 				auth, err := c.renewDevice(ctx, issued[names[2]])
 				if err == nil && !auth.Continue {
 					err = fmt.Errorf("renewal denied")
@@ -776,7 +904,7 @@ func TestSelectedAcceptanceRunsBeforeLaterLeaseEvent(t *testing.T) {
 		call := <-loop.calls
 		finished := make(chan error, 1)
 		go func() {
-			finished <- loop.invokeLeaseEvent(t.Context(), func(context.Context) error { time.Sleep(2 * offerLifetime); return nil })
+			finished <- loop.invokeRenewal(t.Context(), func(context.Context) error { time.Sleep(2 * offerLifetime); return nil })
 		}()
 		synctest.Wait()
 		if err := loop.runOrdinaryCall(call); err != nil {
@@ -784,7 +912,7 @@ func TestSelectedAcceptanceRunsBeforeLaterLeaseEvent(t *testing.T) {
 		}
 		err := <-accepted
 		select {
-		case queued := <-loop.leaseEvents:
+		case queued := <-loop.renewals:
 			_ = loop.runCall(queued)
 		default:
 		}
@@ -830,13 +958,15 @@ func TestFirstFenceObservesAlreadyQueuedJobStart(t *testing.T) {
 		w.assignedJobs = 2
 		loop := newCoordinatorLoop(t.Context(), c)
 		loop.demandObserved, loop.desiredCount = true, 2
-		events := make(chan error, 2)
-		go func() {
-			events <- loop.invokeLeaseEvent(t.Context(), func(ctx context.Context) error {
-				_, err := c.renewDevice(ctx, sibling)
-				return err
-			})
-		}()
+		events := make(chan error, maximumAssignments+1)
+		for range maximumAssignments {
+			go func() {
+				events <- loop.invokeRenewal(t.Context(), func(ctx context.Context) error {
+					_, err := c.renewDevice(ctx, sibling)
+					return err
+				})
+			}()
+		}
 		synctest.Wait()
 		go func() {
 			events <- loop.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerID: lease.RunnerID, RunnerName: first.Runner})
@@ -846,11 +976,11 @@ func TestFirstFenceObservesAlreadyQueuedJobStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		select {
-		case queued := <-loop.leaseEvents:
+		case queued := <-loop.jobEvents:
 			_ = loop.runCall(queued)
 		default:
 		}
-		for range 2 {
+		for range maximumAssignments + 1 {
 			if err := <-events; err != nil {
 				t.Fatal(err)
 			}

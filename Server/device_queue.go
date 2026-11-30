@@ -344,7 +344,7 @@ func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, re
 	}
 	invoke := loop.invoke
 	if renewal {
-		invoke = loop.invokeLeaseEvent
+		invoke = loop.invokeRenewal
 	}
 	err := invoke(ctx, func(ctx context.Context) error { return run(ctx, loop.worker) })
 	var rejection *deviceError

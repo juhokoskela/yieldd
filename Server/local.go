@@ -376,6 +376,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	// Supply count includes this expired offer, so subtract 1 to check whether
 	// remaining active runners already cover live demand.
 	if demand <= a.supplyCount()-1 {
+		a.refreshOnPlacement = true
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
 		}
@@ -391,6 +392,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		return false, nil
 	}
 	if demand <= a.possibleSupply()-1 {
+		a.refreshOnPlacement = true
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
 		}

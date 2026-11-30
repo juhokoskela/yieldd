@@ -28,14 +28,15 @@ type coordinatorLoop struct {
 	worker          *coordinator
 	ctx             context.Context
 	calls           chan coordinatorCall
-	leaseEvents     chan coordinatorCall
+	jobEvents       chan coordinatorCall
+	renewals        chan coordinatorCall
 	capacityChanged chan struct{}
 	demandObserved  bool
 	desiredCount    int
 }
 
 func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLoop {
-	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), leaseEvents: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
+	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), jobEvents: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
 }
 
 func (s *coordinatorLoop) run() error {
@@ -145,8 +146,12 @@ func (s *coordinatorLoop) run() error {
 			if err := s.redrive(); err != nil {
 				return err
 			}
-		case call := <-s.leaseEvents:
+		case call := <-s.jobEvents:
 			if err := s.runCall(call); err != nil {
+				return err
+			}
+		case call := <-s.renewals:
+			if err := s.runRenewal(call); err != nil {
 				return err
 			}
 		case call := <-s.calls:
@@ -194,10 +199,33 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 }
 
 func (s *coordinatorLoop) yieldToLeaseEvents() error {
-	// Bound each batch by the slot limit so fencing progresses under renewal load.
+	// Renewals and job events have separate budgets so a full batch of renewals
+	// cannot hide a start that the next fence needs to see.
 	for range maximumAssignments {
 		select {
-		case call := <-s.leaseEvents:
+		case call := <-s.renewals:
+			if err := s.runRenewal(call); err != nil {
+				return err
+			}
+		default:
+			return s.runPendingJobEvents()
+		}
+	}
+	return s.runPendingJobEvents()
+}
+
+func (s *coordinatorLoop) runRenewal(call coordinatorCall) error {
+	if err := s.runPendingJobEvents(); err != nil {
+		call.result <- err
+		return err
+	}
+	return s.runCall(call)
+}
+
+func (s *coordinatorLoop) runPendingJobEvents() error {
+	for range maximumAssignments {
+		select {
+		case call := <-s.jobEvents:
 			if err := s.runCall(call); err != nil {
 				return err
 			}
@@ -255,8 +283,8 @@ func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) 
 	return s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run})
 }
 
-func (s *coordinatorLoop) invokeLeaseEvent(ctx context.Context, run func(context.Context) error) error {
-	return s.enqueue(s.leaseEvents, coordinatorCall{ctx: ctx, run: run})
+func (s *coordinatorLoop) invokeRenewal(ctx context.Context, run func(context.Context) error) error {
+	return s.enqueue(s.renewals, coordinatorCall{ctx: ctx, run: run})
 }
 
 func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinatorCall) error {
@@ -297,14 +325,14 @@ func (s *coordinatorLoop) suspendProvisioning() error {
 }
 
 func (s *coordinatorLoop) HandleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
-	err := s.invokeLeaseEvent(ctx, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
+	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) }})
 	if err != nil {
 		return &callbackError{err}
 	}
 	return nil
 }
 func (s *coordinatorLoop) HandleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
-	err := s.invokeLeaseEvent(ctx, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
+	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) }})
 	if err != nil {
 		return &callbackError{err}
 	}
