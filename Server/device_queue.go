@@ -185,6 +185,13 @@ func (q *deviceQueue) clearAvailability(index int) {
 	}
 }
 
+func notifyChanged(slot *deviceSlot) {
+	select {
+	case slot.changed <- struct{}{}:
+	default:
+	}
+}
+
 func (q *deviceQueue) expireAllAvailability() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -196,10 +203,7 @@ func (q *deviceQueue) expireAllAvailability() {
 				// Wake any live long-poll with 204 so a healthy sibling slot immediately
 				// re-polls and re-advertises itself, while a dead/sleeping Mac stays quiet.
 				slot.recheck = true
-				select {
-				case slot.changed <- struct{}{}:
-				default:
-				}
+				notifyChanged(slot)
 			}
 		}
 	}
@@ -250,10 +254,7 @@ func (q *deviceQueue) publish(s *state) {
 			slot.lease = *l.Local
 		}
 		if (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
-			select {
-			case slot.changed <- struct{}{}:
-			default:
-			}
+			notifyChanged(slot)
 		}
 	}
 }
@@ -269,10 +270,7 @@ func (q *deviceQueue) release(slot *deviceSlot) {
 		q.redrive(slot.releasedOwner)
 		slot.releasedOwner = ""
 	}
-	select {
-	case slot.changed <- struct{}{}:
-	default:
-	}
+	notifyChanged(slot)
 }
 
 func (q *deviceQueue) pollNow(index int) *deviceOffer {
@@ -333,10 +331,7 @@ func (q *deviceQueue) suspend(owner string) {
 			continue
 		}
 		slot.offer, slot.lease = nil, localLease{}
-		select {
-		case slot.changed <- struct{}{}:
-		default:
-		}
+		notifyChanged(slot)
 	}
 }
 

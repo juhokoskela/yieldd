@@ -45,7 +45,7 @@ func (c *shutdownAwareListenerClient) DeleteMessage(ctx context.Context, id int)
 		err := c.loop.enqueue(c.loop.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error {
 			worker := c.loop.worker
 			for _, job := range msg.JobStartedMessages {
-				if err := worker.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, jobStarted); err != nil {
+				if err := worker.recordStart(job); err != nil {
 					return err
 				}
 			}

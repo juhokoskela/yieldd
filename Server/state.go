@@ -122,7 +122,10 @@ func (s *stateStore) load(c config) (*state, error) {
 	value, err := s.read()
 	if errors.Is(err, os.ErrNotExist) {
 		value := &state{Config: c, Owner: uuid.NewString()}
-		return value, s.save(value)
+		if err := s.save(value); err != nil {
+			return value, &journalWriteError{err}
+		}
+		return value, nil
 	}
 	if err != nil {
 		return nil, err
@@ -136,7 +139,10 @@ func (s *stateStore) load(c config) (*state, error) {
 			return nil, errors.New("state belongs to a different configuration; recover with its original configuration")
 		}
 		value.Config = c
-		return value, s.save(value)
+		if err := s.save(value); err != nil {
+			return value, &journalWriteError{err}
+		}
+		return value, nil
 	}
 	return value, nil
 }

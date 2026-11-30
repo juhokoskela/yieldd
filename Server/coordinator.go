@@ -76,6 +76,13 @@ type coordinator struct {
 	localProbeAfter        map[string]time.Time
 	busyConfirmedAt        map[string]time.Time
 	observedExpired        map[string]time.Time
+	pendingHostedCleanup   *hostedCleanupOutcome
+}
+
+type hostedCleanupOutcome struct {
+	name       string
+	runID      int64
+	conclusion string
 }
 
 type assignment struct {
@@ -115,6 +122,13 @@ func (c *coordinator) carryRuntimeLimits(previous *coordinator) {
 				c.cleanupRetry = make(map[string]leaseRetry)
 			}
 			c.cleanupRetry[name] = retry
+		}
+	}
+	if pending := previous.pendingHostedCleanup; pending != nil && c.state.Leases[pending.name] == nil {
+		if err := c.applyHostedCleanupOutcome(pending); err != nil && (c.paused == nil || c.verificationPaused()) {
+			c.paused = err
+			c.unverifiedRunners = nil
+			c.verificationRetryAt, c.verificationRetryDelay = time.Time{}, 0
 		}
 	}
 }
@@ -361,8 +375,12 @@ func (a *assignment) replace(nextLease *lease) error {
 	return nil
 }
 
+func (c *coordinator) recordStart(job *scaleset.JobStarted) error {
+	return c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, jobStarted)
+}
+
 func (c *coordinator) HandleJobStarted(_ context.Context, job *scaleset.JobStarted) error {
-	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, jobStarted); err != nil {
+	if err := c.recordStart(job); err != nil {
 		return err
 	}
 	c.logger.Info("Job started", "runner", job.RunnerName, "workflow_run", job.WorkflowRunID)
@@ -460,6 +478,9 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	if a := c.nextHostedCleanup(); a != nil {
 		done, err := a.finishCleanup(ctx, false)
+		if err == nil && done && c.paused != nil && !c.verificationPaused() && !c.hasActiveLocal() && len(c.state.Leases) == 0 {
+			return c.paused
+		}
 		if c.nextHostedCleanup() != nil || (err == nil && (!done || count > 0 && !c.demandUnavailable)) {
 			c.device.redrive(c.state.Owner)
 		}
@@ -570,10 +591,8 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if local != nil && l.CleanupIntent && time.Now().Before(c.cleanupRetry[name].until) {
 			continue
 		}
-		if surplus[name] && local != nil && local.Phase == localIssued && !local.Expires.Equal(expiredSentinel) {
-			next := *local
-			next.Expires = expiredSentinel
-			if err := a.saveLocal(&next); err != nil {
+		if surplus[name] && local != nil && local.Phase == localIssued {
+			if err := a.retractExpiredLocal(); err != nil {
 				return err
 			}
 		}
@@ -1038,7 +1057,9 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 				}
 				return nil
 			}
-			return errors.Join(fmt.Errorf("bootstrap dispatch rejected; restart or use --recover %s to clean up: %w", a.recoveryTarget(), err), a.beginCleanup("rejected"))
+			rejectedErr := fmt.Errorf("bootstrap dispatch rejected; restart or use --recover %s to clean up: %w", a.recoveryTarget(), err)
+			a.paused = rejectedErr
+			return errors.Join(rejectedErr, a.beginCleanup("rejected"))
 		}
 		return fmt.Errorf("dispatch outcome is uncertain; restart to reconcile, not redispatch: %w", err)
 	}
@@ -1169,6 +1190,33 @@ func retryableCleanupFailure(err error) bool {
 	return !isJournalWrite(err) && !onlyCancellation(err) && (transientFailure(err) || errors.As(err, &sdkErr))
 }
 
+func (c *coordinator) applyHostedCleanupOutcome(o *hostedCleanupOutcome) error {
+	if c.state.Config.DeviceID != "" && (o.conclusion == "rejected" || (o.conclusion == "startup_failure" && o.runID != 0)) {
+		c.hostedDisabled = true
+		return nil
+	}
+	if o.runID == 0 && o.conclusion != "rate_limited" {
+		return nil
+	}
+	if o.conclusion == "success" {
+		c.hostedBackoffDelay = 0
+		c.hostedBackoffUntil = time.Time{}
+		return nil
+	}
+	if c.state.Config.DeviceID == "" {
+		return fmt.Errorf("bootstrap workflow %d for %s concluded %s; fix the bootstrap workflow or runner configuration before restarting", o.runID, o.name, o.conclusion)
+	}
+	now := time.Now()
+	c.lastHostedFailure = now
+	c.hostedBackoffDelay = min(max(cleanupRetryDelay, c.hostedBackoffDelay*2), hostedMaximumBackoffDelay)
+	if o.conclusion == "rate_limited" {
+		c.hostedBackoffDelay = max(c.hostedBackoffDelay, time.Minute)
+	}
+	c.hostedBackoffUntil = now.Add(c.hostedBackoffDelay)
+	c.logger.Warn("Bootstrap concluded unsuccessfully; backing off hosted provisioning", "runner", o.name, "run", o.runID, "conclusion", o.conclusion, "retry_delay", time.Until(c.hostedRetryAt()))
+	return nil
+}
+
 func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool, error) {
 	l := a.lease
 	if l.Local == nil && a.deferHostedCleanup {
@@ -1180,7 +1228,15 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 		a.hostedDisabled = true
 		a.logger.Error("Hosted provisioning disabled. Fix the bootstrap configuration and restart to resume hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion)
 	}
+	var pending *hostedCleanupOutcome
+	if l.Local == nil && !recoverOnly {
+		pending = &hostedCleanupOutcome{name: l.Name, runID: l.RunID, conclusion: l.Conclusion}
+		a.pendingHostedCleanup = pending
+	}
 	if err := a.cleanup(ctx); err != nil {
+		if !isJournalWrite(err) {
+			a.pendingHostedCleanup = nil
+		}
 		// An issued sibling keeps this queue serving after a cleanup failure.
 		if !recoverOnly && a.state.Config.DeviceID != "" && (l.terminalHostedFault() || l.Conclusion == "rate_limited") && retryableCleanupFailure(err) {
 			a.scheduleCleanupRetry(l.Name)
@@ -1203,6 +1259,7 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 		}
 		return false, err
 	}
+	a.pendingHostedCleanup = nil
 	delete(a.cleanupRetry, l.Name)
 	if l.Local != nil {
 		a.logger.Info("Local runner cleaned up", "runner", l.Name, "device", l.Local.DeviceID)
@@ -1210,25 +1267,12 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 		a.logger.Info("Bootstrap cleaned up", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion)
 	}
 	if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() {
-		a.hostedDisabled = true
 		a.device.redrive(a.state.Owner)
 		return true, nil
 	}
-	if (l.RunID != 0 || l.Conclusion == "rate_limited") && !recoverOnly {
-		if l.Conclusion == "success" {
-			a.hostedBackoffDelay = 0
-			a.hostedBackoffUntil = time.Time{}
-		} else if a.state.Config.DeviceID == "" {
-			return true, fmt.Errorf("bootstrap workflow %d for %s concluded %s; fix the bootstrap workflow or runner configuration before restarting", l.RunID, l.Name, l.Conclusion)
-		} else {
-			now := time.Now()
-			a.lastHostedFailure = now
-			a.hostedBackoffDelay = min(max(cleanupRetryDelay, a.hostedBackoffDelay*2), hostedMaximumBackoffDelay)
-			if l.Conclusion == "rate_limited" {
-				a.hostedBackoffDelay = max(a.hostedBackoffDelay, time.Minute)
-			}
-			a.hostedBackoffUntil = now.Add(a.hostedBackoffDelay)
-			a.logger.Warn("Bootstrap concluded unsuccessfully; backing off hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion, "retry_delay", time.Until(a.hostedRetryAt()))
+	if pending != nil {
+		if err := a.applyHostedCleanupOutcome(pending); err != nil {
+			return true, err
 		}
 	}
 	return true, nil

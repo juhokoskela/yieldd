@@ -3,17 +3,19 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"time"
 )
 
 const (
-	offerLifetime        = 5 * time.Second
-	availabilityLifetime = 30 * time.Second
-	registrationLifetime = 30 * time.Second
-	localStartupLifetime = 10 * time.Minute
-	busyCheckInterval    = 2 * time.Minute
-	localContactGrace    = 6 * time.Minute // Includes one minute beyond the Mac's offline authorization grace.
+	offerLifetime          = 5 * time.Second
+	availabilityLifetime   = 30 * time.Second
+	registrationLifetime   = 30 * time.Second
+	localStartupLifetime   = 10 * time.Minute
+	busyCheckInterval      = 2 * time.Minute
+	localContactGrace      = 6 * time.Minute // Includes one minute beyond the Mac's offline authorization grace.
+	staleLocalProbeTimeout = 5 * time.Second
 )
 
 var expiredSentinel = time.Unix(1, 0).UTC()
@@ -260,7 +262,6 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 		// time, but let the Mac's offline grace absorb temporary inconsistency.
 		return nil, &deviceError{status: http.StatusServiceUnavailable, message: "GitHub has not confirmed an active runner; execution authorization was not renewed"}
 	}
-	a.noteLocalContact(l.Name)
 	return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 }
 
@@ -431,17 +432,52 @@ func (a *assignment) noteObservedExpired() {
 }
 
 func (a *assignment) retractExpiredLocal() error {
-	l := a.lease
-	if l == nil || l.Local == nil || l.Local.Expires.Equal(expiredSentinel) {
+	if a.lease == nil {
 		return nil
 	}
-	a.noteObservedExpired()
-	next := *l.Local
-	next.Expires = expiredSentinel
-	if err := a.saveLocal(&next); err != nil {
+	name := a.lease.Name
+	if err := a.retractExpiredLocals([]string{name}); err != nil {
 		return err
 	}
-	delete(a.observedExpired, l.Name)
+	a.lease = a.state.Leases[name]
+	return nil
+}
+
+// Persist all observed startup expiries in one journal write, recording every
+// observation first so a write failure still preserves sibling expiries across reload.
+func (c *coordinator) retractExpiredLocals(names []string) error {
+	var targets []*lease
+	for _, name := range names {
+		l := c.state.Leases[name]
+		if l == nil || l.Local == nil || l.Local.Expires.Equal(expiredSentinel) {
+			continue
+		}
+		c.assigned(name).noteObservedExpired()
+		targets = append(targets, l)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	next := *c.state
+	next.Leases = maps.Clone(c.state.Leases)
+	for _, l := range targets {
+		nextLocal := *l.Local
+		nextLocal.Expires = expiredSentinel
+		nextLease := *l
+		nextLease.Local = &nextLocal
+		if err := l.validateTransition(&nextLease); err != nil {
+			return err
+		}
+		next.Leases[l.Name] = &nextLease
+	}
+	if err := c.save(&next); err != nil {
+		return &journalWriteError{err}
+	}
+	for _, l := range targets {
+		delete(c.observedExpired, l.Name)
+	}
+	*c.state = next
+	c.device.update(c.state)
 	return nil
 }
 
@@ -503,7 +539,9 @@ func (c *coordinator) probeStaleLocal(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	name := candidate.Name
-	runner, err := c.runners.GetRunnerByName(ctx, name)
+	probeCtx, cancel := context.WithTimeout(ctx, staleLocalProbeTimeout)
+	defer cancel()
+	runner, err := c.runners.GetRunnerByName(probeCtx, name)
 	if err != nil {
 		c.localProbeAfter[name] = time.Now().Add(cleanupRetryDelay)
 		c.logger.Warn("Could not verify stale local runner", "runner", name, "error", &sdkError{"look up local runner", err})

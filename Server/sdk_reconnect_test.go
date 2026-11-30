@@ -108,3 +108,59 @@ func TestSDKListenerReopensSessionAfterHTTPFailureWithoutLosingIssuedLease(t *te
 		t.Fatal("session replacement or safe diagnostics failed", created.Load(), closed.Load(), logs.String())
 	}
 }
+
+func TestSDKCloseSessionClassifiesRealSDKResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantClear bool
+	}{
+		{name: "real-404-clears", status: http.StatusNotFound, body: `{"message":"session not found"}`, wantClear: true},
+		{name: "real-500-with-404-body-retains", status: http.StatusInternalServerError, body: `unexpected status code 404 Not Found status="404 Not Found"`, wantClear: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := sdkAuthentication(t)
+			owner := uuid.NewString()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status, body := auth(r, "http://"+r.Host+"/"); status != 0 {
+					w.WriteHeader(status)
+					io.WriteString(w, body)
+					return
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/_apis/runtime/runnerscalesets/7/sessions":
+					_ = json.NewEncoder(w).Encode(scaleset.RunnerScaleSetSession{
+						SessionID: uuid.New(), OwnerName: owner,
+						MessageQueueURL: "http://" + r.Host + "/messages", MessageQueueAccessToken: "test-session-token",
+					})
+				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/_apis/runtime/runnerscalesets/7/sessions/"):
+					w.Header().Set("Content-Type", "text/plain")
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.body)
+				default:
+					t.Errorf("unexpected SDK request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			client, err := newScaleSetClient(server.URL+"/owner/repo", "test-pat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := client.MessageSessionClient(t.Context(), 7, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &platformCoordinator{session: session}
+			err = p.closeSession(t.Context())
+			if tc.wantClear {
+				if err != nil || p.session != nil {
+					t.Fatalf("expected real 404 to clear session: err=%v session=%v", err, p.session)
+				}
+			} else if err == nil || p.session == nil {
+				t.Fatalf("expected real 500 with 404 body to retain session: err=%v session=%v", err, p.session)
+			}
+		})
+	}
+}

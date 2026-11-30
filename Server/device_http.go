@@ -133,27 +133,17 @@ func (s *coordinatorLoop) run() error {
 			}
 		case <-expired:
 			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
-				now := time.Now()
 				var expiredNames []string
 				for name, l := range s.worker.state.Leases {
-					if l.Local.awaitingStart() && (l.Local.expired() || !l.Local.Expires.After(now)) {
+					if l.Local.awaitingStart() && l.Local.expired() {
 						expiredNames = append(expiredNames, name)
 					}
 				}
 				slices.Sort(expiredNames)
-				// Record every observed expiry before the first write so a write failure on
-				// one lease still preserves sibling observations across supervisor reload.
-				for _, name := range expiredNames {
-					s.worker.assigned(name).noteObservedExpired()
+				if err := s.worker.retractExpiredLocals(expiredNames); err != nil {
+					return err
 				}
 				for _, name := range expiredNames {
-					l := s.worker.state.Leases[name]
-					if l == nil || l.Local == nil {
-						continue
-					}
-					if err := s.worker.assigned(name).retractExpiredLocal(); err != nil {
-						return err
-					}
 					observedStartupExpiry[name] = expiredSentinel
 				}
 				s.worker.refreshDemand = true

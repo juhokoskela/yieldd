@@ -691,13 +691,19 @@ func TestSupervisorRetriesFailedSessionCloseBeforeOpeningReplacement(t *testing.
 		c, w, store := concurrentFixture(t, 1)
 		req := issueLocal(t, c, 0, 1)
 		var closeAttempts atomic.Int64
+		releaseClose := make(chan struct{})
 		oldSession := &controlledMessages{
 			initial: 1,
-			close: func(context.Context) error {
+			close: func(ctx context.Context) error {
 				if closeAttempts.Add(1) == 1 {
 					return context.DeadlineExceeded
 				}
-				return nil
+				select {
+				case <-releaseClose:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			},
 		}
 		p := testPlatform(t, ctx, c, oldSession)
@@ -741,6 +747,21 @@ func TestSupervisorRetriesFailedSessionCloseBeforeOpeningReplacement(t *testing.
 		}
 		time.Sleep(listenerRetryDelay)
 		synctest.Wait()
+		if closeAttempts.Load() != 2 || opened.Load() != 0 {
+			t.Fatalf("expected old session close retry blocking replacement open: closes=%d opened=%d", closeAttempts.Load(), opened.Load())
+		}
+		// Local renewals must work immediately after journal reload even while Close is blocked.
+		if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
+			auth, err := worker.renewDevice(ctx, req)
+			if err != nil || !auth.Continue {
+				return fmt.Errorf("renewal failed while session close was blocked: %+v %v", auth, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseClose)
+		synctest.Wait()
 		if closeAttempts.Load() != 2 || opened.Load() != 1 {
 			t.Fatalf("expected old session close retry before opening replacement: closes=%d opened=%d", closeAttempts.Load(), opened.Load())
 		}
@@ -766,6 +787,11 @@ func TestCloseSessionTreatsNotFoundAsClosed(t *testing.T) {
 		{
 			name:      "token-refresh-post-404-retained",
 			err:       errors.New(`request POST https://api.github.com/repos/example/app/actions/runners/registration-token failed(status="404 Not Found"): unexpected status code 404 Not Found`),
+			wantClear: false,
+		},
+		{
+			name:      "session-delete-500-with-404-body-retained",
+			err:       errors.New(`request DELETE https://example/_apis/distributedtask/pools/0/scalesets/3/sessions/1 failed(status="500 Internal Server Error"): unexpected status code 500 Internal Server Error: unexpected status code 404 Not Found status="404 Not Found"`),
 			wantClear: false,
 		},
 	}
@@ -1251,6 +1277,663 @@ func TestSupervisorReloadPreservesCleanupRetryCooldown(t *testing.T) {
 		if err := p.loop.invoke(ctx, func(context.Context) error {
 			if p.loop.worker.state.Leases[hostedName] != nil {
 				return errors.New("hosted cleanup did not run after carried cooldown elapsed")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSupervisorReloadPreservesHostedOutcomesAfterSyncFailures(t *testing.T) {
+	t.Run("hosted-only-failure-final-deletion-sync", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := newFixture(t)
+			hostedName := "yieldd-bootstrap-11111111-2222-4333-8444-555555555555"
+			c.state.Leases = map[string]*lease{
+				hostedName: {
+					Name:           hostedName,
+					Created:        time.Now().UTC(),
+					RunnerID:       7,
+					DispatchIntent: true,
+					RunID:          77,
+					CleanupIntent:  true,
+					Conclusion:     "failure",
+				},
+			}
+			if err := store.save(c.state); err != nil {
+				t.Fatal(err)
+			}
+			var syncs atomic.Int64
+			store.syncDir = func(dir *os.File) error {
+				if syncs.Add(1) == 1 {
+					return syscall.EIO
+				}
+				return dir.Sync()
+			}
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter("", []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			synctest.Wait()
+			if saved, err := store.read(); err != nil || syncs.Load() != 1 || len(saved.Leases) != 0 {
+				t.Fatalf("expected post-rename sync failure with empty journal on disk: syncs=%d saved=%+v err=%v", syncs.Load(), saved, err)
+			}
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "concluded failure") {
+					t.Fatalf("expected permanent hosted-only stop mentioning concluded failure, got %v", err)
+				}
+			default:
+				cancel()
+				<-done
+				t.Fatal("hosted-only queue did not stop after final-deletion sync failure")
+			}
+			if w.dispatched != 0 || syncs.Load() < 2 {
+				t.Fatalf("hosted-only queue redispatched or skipped durability barrier: dispatched=%d syncs=%d", w.dispatched, syncs.Load())
+			}
+		})
+	})
+
+	t.Run("hosted-only-rejected-dispatch-begin-cleanup-sync", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := newFixture(t)
+			w.dispatchErr = &apiError{422}
+			// Hosted-only rejected dispatch writes: (1) new lease, (2) dispatch intent, (3) cleanup intent ("rejected").
+			// Fail dir.Sync on write #3 so CleanupIntent is on disk before reload.
+			var writes atomic.Int64
+			store.syncDir = func(dir *os.File) error {
+				if writes.Add(1) == 3 {
+					return syscall.EIO
+				}
+				return dir.Sync()
+			}
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter("", []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			synctest.Wait()
+			if writes.Load() != 3 {
+				t.Fatalf("expected sync failure on write #3 (beginCleanup), got %d", writes.Load())
+			}
+			w.dispatchErr = nil
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "bootstrap dispatch rejected") {
+					t.Fatalf("expected permanent hosted-only stop after cleaning up rejected lease, got %v", err)
+				}
+			default:
+				cancel()
+				<-done
+				t.Fatal("hosted-only queue did not stop after cleaning up rejected lease")
+			}
+			if saved, err := store.read(); err != nil || len(saved.Leases) != 0 || w.dispatched != 1 {
+				t.Fatalf("rejected hosted-only queue did not clean up or redispatched: leases=%v dispatched=%d err=%v", saved, w.dispatched, err)
+			}
+		})
+	})
+
+	t.Run("hybrid-rate-limited-final-deletion-sync", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 0)
+			w.dispatchErr = &rateLimitError{apiError: &apiError{429}, retryAt: time.Now().Add(time.Second)}
+			var writes atomic.Int64
+			store.syncDir = func(dir *os.File) error {
+				if writes.Add(1) == 4 {
+					return syscall.EIO
+				}
+				return dir.Sync()
+			}
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			reloaded := make(chan struct{}, 1)
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					select {
+					case reloaded <- struct{}{}:
+					default:
+					}
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+			if writes.Load() != 4 {
+				t.Fatalf("expected final deletion sync failure on write #4, got %d", writes.Load())
+			}
+			w.dispatchErr = nil
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			<-reloaded
+			synctest.Wait()
+			if err := p.loop.invoke(ctx, func(context.Context) error {
+				worker := p.loop.worker
+				if worker.hostedBackoffDelay < time.Minute || !worker.hostedBackoffActive() || w.dispatched != 1 {
+					return fmt.Errorf("rate-limited cooldown lost after final deletion sync failure: delay=%v active=%v dispatched=%d",
+						worker.hostedBackoffDelay, worker.hostedBackoffActive(), w.dispatched)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("hybrid-failure-post-rename-vs-pre-rename-backoff", func(t *testing.T) {
+		for _, preRename := range []bool{false, true} {
+			name := "post-rename-sync"
+			if preRename {
+				name = "pre-rename-save"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					c, w, store := concurrentFixture(t, 0)
+					hostedName := "yieldd-bootstrap-22222222-3333-4444-8555-666666666666"
+					c.state.Leases = map[string]*lease{
+						hostedName: {
+							Name:           hostedName,
+							Created:        time.Now().UTC(),
+							RunnerID:       8,
+							DispatchIntent: true,
+							RunID:          88,
+							CleanupIntent:  true,
+							Conclusion:     "failure",
+						},
+					}
+					if err := store.save(c.state); err != nil {
+						t.Fatal(err)
+					}
+					if preRename {
+						c.save = func(*state) error { return syscall.ENOSPC }
+					} else {
+						var syncs atomic.Int64
+						store.syncDir = func(dir *os.File) error {
+							if syncs.Add(1) == 1 {
+								return syscall.EIO
+							}
+							return dir.Sync()
+						}
+					}
+					p := testPlatform(t, ctx, c, &controlledMessages{initial: 0})
+					p.store = store
+					reloaded := make(chan struct{}, 1)
+					p.initialize = func(ctx context.Context, saved *state) error {
+						if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+							return err
+						}
+						p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+						p.newSession = func(context.Context) (listenerSession, error) {
+							p.scaleSetID = saved.ScaleSetID
+							select {
+							case reloaded <- struct{}{}:
+							default:
+							}
+							return &controlledMessages{initial: 0}, nil
+						}
+						return nil
+					}
+					router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+					if err != nil {
+						t.Fatal(err)
+					}
+					done := make(chan error, 1)
+					go func() { done <- p.supervise(ctx, router) }()
+					defer func() {
+						cancel()
+						if err := <-done; err != nil && !onlyCancellation(err) {
+							t.Error(err)
+						}
+					}()
+					synctest.Wait()
+					time.Sleep(listenerRetryDelay)
+					synctest.Wait()
+					<-reloaded
+					synctest.Wait()
+					if err := p.loop.invoke(ctx, func(context.Context) error {
+						worker := p.loop.worker
+						if worker.hostedBackoffDelay != cleanupRetryDelay || !worker.hostedBackoffActive() || worker.lastHostedFailure.IsZero() || len(worker.state.Leases) != 0 {
+							return fmt.Errorf("unexpected hybrid failure backoff after reload: delay=%v active=%v lastFailure=%v leases=%d",
+								worker.hostedBackoffDelay, worker.hostedBackoffActive(), worker.lastHostedFailure, len(worker.state.Leases))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		}
+	})
+}
+
+func TestRunHidesStaleOffersWhileSessionCloseBlocks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 2)
+		issued := issueLocal(t, c, 0, 2)
+		if err := c.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerID: 1, RunnerName: issued.Runner, WorkflowRunID: 9}); err != nil {
+			t.Fatal(err)
+		}
+		offerLease := &lease{
+			Name:    "yieldd-bootstrap-33333333-4444-4555-8666-777777777777",
+			Created: time.Now().UTC(),
+			Local:   &localLease{DeviceID: testDevice, Slot: 1, Phase: localOffered, Expires: time.Now().UTC().Add(offerLifetime)},
+		}
+		c.state.Leases[offerLease.Name] = offerLease
+		if err := store.save(c.state); err != nil {
+			t.Fatal(err)
+		}
+		closeStarted := make(chan struct{})
+		releaseClose := make(chan struct{})
+		session := &controlledMessages{
+			initial: 2,
+			close: func(ctx context.Context) error {
+				close(closeStarted)
+				select {
+				case <-releaseClose:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		p := testPlatform(t, ctx, c, session)
+		p.store = store
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offer := router.queue.pollNow(1); offer == nil || offer.Runner != offerLease.Name {
+			t.Fatalf("expected active offer on slot 1 before failure, got %+v", offer)
+		}
+		c.save = func(*state) error { return syscall.ENOSPC }
+		runDone := make(chan error, 1)
+		go func() { runDone <- p.run(ctx, false) }()
+		synctest.Wait()
+		if err := p.loop.HandleJobCompleted(ctx, &scaleset.JobCompleted{RunnerID: 1, RunnerName: issued.Runner, WorkflowRunID: 9, Result: "succeeded"}); !isJournalWrite(err) {
+			t.Fatalf("expected journal write error, got %v", err)
+		}
+		<-closeStarted
+		synctest.Wait()
+		// Even while session.Close is blocked, /v1/poll must not see the stale offer,
+		// while slot 0's durable reservation must stay intact.
+		if offer := router.queue.pollNow(1); offer != nil {
+			t.Fatalf("poll returned stale offer while Close was blocked: %+v", offer)
+		}
+		router.queue.mu.Lock()
+		reservedOwner, reservedRunner := router.queue.slots[0].owner, router.queue.slots[0].runner
+		router.queue.mu.Unlock()
+		if reservedOwner != c.state.Owner || reservedRunner != issued.Runner {
+			t.Fatalf("durable reservation lost while Close was blocked: owner=%q runner=%q", reservedOwner, reservedRunner)
+		}
+		close(releaseClose)
+		if err := <-runDone; !isJournalWrite(err) {
+			t.Fatalf("expected journal write error from run, got %v", err)
+		}
+		_ = w
+	})
+}
+
+func TestColdStartupFreshUnwritableQueueSuspendsWithoutBlockingSibling(t *testing.T) {
+	badDir := filepath.Join(t.TempDir(), "bad-queue")
+	goodDir := filepath.Join(t.TempDir(), "good-queue")
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goodDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create coordinator.lock with no state.json, then make the directory read-only.
+	lockPath := filepath.Join(badDir, "coordinator.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(badDir, 0o700) })
+
+	badCfg := config{Repository: "example/fresh-bad", Platform: "linux", DeviceID: testDevice, LocalOnly: true}
+	goodCfg := config{Repository: "example/fresh-good", Platform: "linux", DeviceID: testDevice, LocalOnly: true}
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		bad, err := openPlatformCoordinator(ctx, badCfg, badDir, "test-token", false, 1)
+		if err != nil {
+			t.Fatalf("fresh unwritable queue aborted startup: %v", err)
+		}
+		defer closeCoordinators(bad)
+		if !isJournalWrite(bad.startupJournalErr) || !bad.pendingInitialSave {
+			t.Fatalf("expected pending startup journal error, got err=%v pending=%v", bad.startupJournalErr, bad.pendingInitialSave)
+		}
+		initialOwner := bad.loop.worker.state.Owner
+		good, err := openPlatformCoordinator(ctx, goodCfg, goodDir, "test-token", false, 1)
+		if err != nil {
+			t.Fatalf("healthy sibling failed to open: %v", err)
+		}
+		defer closeCoordinators(good)
+		if good.startupJournalErr != nil {
+			t.Fatalf("unexpected startup error on healthy sibling: %v", good.startupJournalErr)
+		}
+
+		badReady := make(chan struct{}, 1)
+		goodReady := make(chan struct{}, 1)
+		badWorld := &fakeWorld{}
+		goodWorld := &fakeWorld{}
+		bad.initialize = func(ctx context.Context, saved *state) error {
+			if err := bad.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			bad.loop.worker.runners, bad.loop.worker.bootstrap = badWorld, badWorld
+			bad.newSession = func(context.Context) (listenerSession, error) {
+				bad.scaleSetID = 11
+				select {
+				case badReady <- struct{}{}:
+				default:
+				}
+				return &controlledMessages{initial: 0}, nil
+			}
+			return nil
+		}
+		good.loop.worker.runners, good.loop.worker.bootstrap = goodWorld, goodWorld
+		good.newSession = func(context.Context) (listenerSession, error) {
+			good.scaleSetID = 12
+			select {
+			case goodReady <- struct{}{}:
+			default:
+			}
+			return &controlledMessages{initial: 0}, nil
+		}
+
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{bad.loop, good.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		router.suspend(initialOwner)
+
+		badDone := make(chan error, 1)
+		goodDone := make(chan error, 1)
+		go func() { badDone <- bad.supervise(ctx, router) }()
+		go func() { goodDone <- good.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			for _, ch := range []chan error{badDone, goodDone} {
+				if err := <-ch; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}
+		}()
+
+		synctest.Wait()
+		select {
+		case <-goodReady:
+		default:
+			t.Fatal("healthy sibling did not start serving while fresh bad queue was suspended")
+		}
+		select {
+		case <-badReady:
+			t.Fatal("suspended fresh queue opened a session before write access was restored")
+		default:
+		}
+
+		if err := os.Chmod(badDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(listenerRetryDelay)
+		synctest.Wait()
+		select {
+		case <-badReady:
+		default:
+			t.Fatal("fresh queue did not join after write access was restored")
+		}
+		saved, err := bad.store.read()
+		if err != nil {
+			t.Fatalf("expected persisted state.json after reload, got %v", err)
+		}
+		if saved.Owner != initialOwner || !saved.Config.sameRoute(badCfg) {
+			t.Fatalf("persisted journal changed owner or route: got owner=%q cfg=%+v want owner=%q", saved.Owner, saved.Config, initialOwner)
+		}
+	})
+}
+
+type blockingRunnerLookup struct {
+	*concurrentWorld
+	started chan struct{}
+}
+
+func (b *blockingRunnerLookup) GetRunnerByName(ctx context.Context, _ string) (*scaleset.RunnerReference, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStaleLocalProbeTimeoutDoesNotStarveSiblingRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, _ := concurrentFixture(t, 2)
+		c.hostedDisabled = true
+		stale := issueLocal(t, c, 0, 2)
+		healthy := issueLocal(t, c, 1, 2)
+		for i, req := range []deviceRequest{stale, healthy} {
+			if err := c.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerID: i + 1, RunnerName: req.Runner, WorkflowRunID: int64(10 + i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Make slot 0 stale so the placement turn invokes probeStaleLocal.
+		c.localProbeAfter[stale.Runner] = time.Now().Add(-time.Second)
+		blocker := &blockingRunnerLookup{concurrentWorld: w, started: make(chan struct{}, 1)}
+		c.runners = blocker
+		w.busy = true
+		loop := newCoordinatorLoop(ctx, c)
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		loopDone := make(chan error, 1)
+		go func() { loopDone <- loop.run() }()
+		defer func() {
+			cancel()
+			<-loopDone
+		}()
+
+		placementDone := make(chan error, 1)
+		go func() {
+			_, err := loop.HandleDesiredRunnerCount(ctx, 2)
+			placementDone <- err
+		}()
+		<-blocker.started
+
+		renewStart := time.Now()
+		renewDone := make(chan error, 1)
+		go func() {
+			renewDone <- router.invokeRenewal(ctx, healthy, func(ctx context.Context, worker *coordinator) error {
+				auth, err := worker.renewDevice(ctx, healthy)
+				if err != nil || !auth.Continue {
+					return fmt.Errorf("sibling renewal rejected: %+v %v", auth, err)
+				}
+				return nil
+			})
+		}()
+		if err := <-renewDone; err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(renewStart)
+		if elapsed >= 30*time.Second {
+			t.Fatalf("stalled probe starved sibling renewal for %v (want < 30s)", elapsed)
+		}
+		if err := <-placementDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStartupExpiryBatchesSimultaneousLeasesIntoOneSave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 2)
+		c.hostedDisabled = true
+		first := issueLocal(t, c, 0, 2)
+		second := issueLocal(t, c, 1, 2)
+		for _, req := range []deviceRequest{first, second} {
+			next := *c.state.Leases[req.Runner].Local
+			next.Expires = time.Now().Add(-time.Second)
+			if err := c.assigned(req.Runner).saveLocal(&next); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var saves atomic.Int64
+		c.save = func(next *state) error {
+			saves.Add(1)
+			return store.save(next)
+		}
+		loop := newCoordinatorLoop(ctx, c)
+		if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+			t.Fatal(err)
+		}
+		loopDone := make(chan error, 1)
+		go func() { loopDone <- loop.run() }()
+		defer func() {
+			cancel()
+			<-loopDone
+		}()
+		if _, err := loop.HandleDesiredRunnerCount(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := loop.invoke(ctx, func(context.Context) error {
+			for _, req := range []deviceRequest{first, second} {
+				if !c.state.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
+					return fmt.Errorf("lease %s was not retracted", req.Runner)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if saves.Load() != 1 {
+			t.Fatalf("expected 1 batched journal save for two simultaneous expiries, got %d", saves.Load())
+		}
+		_ = w
+	})
+}
+
+func TestSupervisorRetainsPendingExpiryAcrossSurplusRetractionFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, w, store := concurrentFixture(t, 1)
+		c.hostedDisabled = true
+		req := issueLocal(t, c, 0, 1)
+		// Unexpired idle lease: zero demand marks it surplus and retracts it via retractExpiredLocal.
+		c.save = func(*state) error { return syscall.ENOSPC }
+		p := testPlatform(t, ctx, c, &controlledMessages{initial: 0})
+		p.store = store
+		reloaded := make(chan struct{}, 1)
+		p.initialize = func(ctx context.Context, saved *state) error {
+			if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+				return err
+			}
+			p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+			p.newSession = func(context.Context) (listenerSession, error) {
+				p.scaleSetID = saved.ScaleSetID
+				select {
+				case reloaded <- struct{}{}:
+				default:
+				}
+				// Even if demand returns to 1 on reload, the pending surplus retraction must hold.
+				return &controlledMessages{initial: 1}, nil
+			}
+			return nil
+		}
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- p.supervise(ctx, router) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil && !onlyCancellation(err) {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		time.Sleep(listenerRetryDelay)
+		synctest.Wait()
+		<-reloaded
+		synctest.Wait()
+		if saved, err := store.read(); err != nil || !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
+			t.Fatalf("surplus-retracted lease did not preserve observedExpired across reload: err=%v lease=%+v", err, saved.Leases[req.Runner])
+		}
+		if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
+			auth, err := worker.renewDevice(ctx, req)
+			if err != nil || auth.Continue {
+				return fmt.Errorf("surplus-retracted idle lease regained authorization: %+v %v", auth, err)
 			}
 			return nil
 		}); err != nil {

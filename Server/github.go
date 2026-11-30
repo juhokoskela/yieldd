@@ -55,7 +55,7 @@ func githubResponseError(response *http.Response) error {
 	if exhausted {
 		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
 			deadline := time.Unix(min(reset, now.Add(maxRateLimitWait).Unix()), 0)
-			if deadline.After(until) {
+			if deadline.After(now) && deadline.After(until) {
 				until = deadline
 			}
 		}
