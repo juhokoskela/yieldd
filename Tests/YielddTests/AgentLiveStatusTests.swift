@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import Synchronization
 @testable import Yieldd
 
 @Test
@@ -155,4 +156,17 @@ func transientACDischargeResetsOnRecoveryOrMissingSamples() {
     #expect(!observation.observe(.unknown, at: 23).drainingOnAC)
     #expect(!observation.observe(discharge, at: 50).drainingOnAC)
     #expect(!observation.observe(discharge, at: 100).drainingOnAC)
+}
+
+@Test
+func dischargeSamplingPublishesWithoutStatusPolls() throws {
+    let now = Mutex<TimeInterval>(0)
+    let changed = DispatchSemaphore(value: 0)
+    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02, sampleDischarge: true,
+        currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() },
+        readStatus: { HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: true) })
+    now.withLock { $0 = 20 }
+    #expect(changed.wait(timeout: .now() + 2) == .success)
+    #expect(source.status().drainingOnAC)
+    #expect(changed.wait(timeout: .now() + 0.05) == .timedOut)
 }

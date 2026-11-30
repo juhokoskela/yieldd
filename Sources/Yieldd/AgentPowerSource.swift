@@ -17,34 +17,29 @@ struct HostPowerStatus: Codable, Equatable, Sendable {
     static let unknown = HostPowerStatus(source: .unknown, batteryPercent: nil, lowPowerMode: false, drainingOnAC: false)
 }
 
-final class AgentPowerSource: Sendable {
+// The power queue owns sampling, the cache, and the discharge timer.
+final class AgentPowerSource: @unchecked Sendable {
     static let statusDidChange = Notification.Name("dev.yieldd.agent.powerChanged")
-
-    static let system: AgentPowerSource = {
-        let discharge = OSAllocatedUnfairLock(initialState: ACDischargeObservation())
-        return AgentPowerSource(
+    static let system = AgentPowerSource(
         notifications: [kIOPSNotifyPowerSource, kIOPSNotifyTimeRemaining],
-        refreshTTL: 10,
-        observeLowPowerMode: true,
+        observeLowPowerMode: true, sampleDischarge: true,
         onStatusChange: { NotificationCenter.default.post(name: statusDidChange, object: nil) },
-        readStatus: {
-            let status = readSystemPowerStatus()
-            return discharge.withLock { $0.observe(status, at: continuousMonotonicSeconds()) }
-        })
-    }()
+        readStatus: readSystemPowerStatus
+    )
 
-    private struct CachedState {
-        var status: HostPowerStatus
-        var updatedAt: TimeInterval
-    }
-
-    private let state: OSAllocatedUnfairLock<CachedState>
-    private let refreshLock = NSLock()
-    private let tokens: [Int32]
+    private let queue = DispatchQueue(label: "dev.yieldd.agent.power")
+    private let publication = DispatchQueue(label: "dev.yieldd.agent.power.changes")
+    private var cached = HostPowerStatus.unknown
+    private var updatedAt: TimeInterval?
+    private var discharge = ACDischargeObservation()
+    private var sampler: DispatchSourceTimer?
+    private var tokens: [Int32] = []
     private let refreshTTL: TimeInterval?
     private let observeLowPowerMode: Bool
+    private let sampleDischarge: Bool
     private let currentTime: @Sendable () -> TimeInterval
     private let readStatus: @Sendable () -> HostPowerStatus
+    private let onStatusChange: @Sendable () -> Void
 
     convenience init(notification: String, read: @escaping @Sendable () -> Bool) {
         self.init(
@@ -60,6 +55,7 @@ final class AgentPowerSource: Sendable {
     init(notifications: [String],
          refreshTTL: TimeInterval? = 10,
          observeLowPowerMode: Bool = false,
+         sampleDischarge: Bool = false,
          currentTime: @escaping @Sendable () -> TimeInterval = continuousMonotonicSeconds,
          onStatusChange: @escaping @Sendable () -> Void = {},
          readStatus: @escaping @Sendable () -> HostPowerStatus) {
@@ -67,65 +63,48 @@ final class AgentPowerSource: Sendable {
         self.refreshTTL = refreshTTL
         self.observeLowPowerMode = observeLowPowerMode
         self.currentTime = currentTime
-        state = OSAllocatedUnfairLock(initialState: CachedState(status: .unknown, updatedAt: -.infinity))
-        let queue = DispatchQueue(label: "dev.yieldd.agent.power")
-        let refreshCache: @Sendable () -> HostPowerStatus = { [refreshLock, state, readStatus, currentTime] in
-            refreshLock.withLock {
-                let current = readStatus()
-                state.withLock { $0 = CachedState(status: current, updatedAt: currentTime()) }
-                return current
-            }
-        }
-        // TTL reads update the cache independently. Compare notifications with the last
-        // published observation so a racing TTL refresh cannot hide a real transition.
-        let published = OSAllocatedUnfairLock<HostPowerStatus?>(initialState: nil)
-        var registered: [Int32] = []
-        for name in notifications {
-            var registration: Int32 = 0
-            let result = notify_register_dispatch(name, &registration, queue) { _ in
-                let current = refreshCache()
-                let changed = published.withLock { previous in
-                    defer { previous = current }
-                    return previous != current
-                }
-                if changed { onStatusChange() }
-            }
-            if result == NOTIFY_STATUS_OK {
-                registered.append(registration)
-            }
-        }
-        tokens = registered
+        self.sampleDischarge = sampleDischarge
+        self.onStatusChange = onStatusChange
         queue.sync {
-            let current = refreshCache()
-            published.withLock { $0 = current }
+            for name in notifications {
+                var token: Int32 = 0
+                if notify_register_dispatch(name, &token, queue, { [weak self] _ in self?.sample() }) == NOTIFY_STATUS_OK {
+                    tokens.append(token)
+                }
+            }
+            sample()
         }
+    }
 
+    private func sample() {
+        let raw = readStatus()
+        let now = currentTime()
+        let next = sampleDischarge ? discharge.observe(raw, at: now) : raw
+        if sampleDischarge && raw.source == .ac && raw.drainingOnAC {
+            if sampler == nil {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                let interval = refreshTTL ?? 10
+                timer.schedule(deadline: .now() + interval, repeating: interval)
+                timer.setEventHandler { [weak self] in self?.sample() }
+                sampler = timer
+                timer.resume()
+            }
+        } else {
+            sampler?.cancel()
+            sampler = nil
+        }
+        let changed = updatedAt != nil && next != cached
+        updatedAt = now
+        cached = next
+        if changed { publication.async(execute: onStatusChange) }
     }
 
     func status() -> HostPowerStatus {
-        let now = currentTime()
-        let base: HostPowerStatus
-        if tokens.isEmpty {
-            base = readStatus()
-        } else if let refreshTTL {
-            let cached = state.withLock { $0 }
-            if now - cached.updatedAt >= refreshTTL {
-                // Serialize TTL refreshes so concurrent callers do not stampede powerd.
-                base = refreshLock.withLock {
-                    let latest = state.withLock { $0 }
-                    let checkNow = currentTime()
-                    if checkNow - latest.updatedAt < refreshTTL {
-                        return latest.status
-                    }
-                    let refreshed = readStatus()
-                    state.withLock { $0 = CachedState(status: refreshed, updatedAt: checkNow) }
-                    return refreshed
-                }
-            } else {
-                base = cached.status
+        let base = queue.sync {
+            if tokens.isEmpty || (refreshTTL.map { currentTime() - (updatedAt ?? -.infinity) >= $0 } ?? false) {
+                sample()
             }
-        } else {
-            base = state.withLock { $0.status }
+            return cached
         }
         guard observeLowPowerMode else { return base }
         let liveLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -143,6 +122,7 @@ final class AgentPowerSource: Sendable {
     }
 
     deinit {
+        sampler?.cancel()
         for token in tokens { notify_cancel(token) }
     }
 
