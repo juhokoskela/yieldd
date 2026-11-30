@@ -35,7 +35,7 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
         currentTime: { now },
         onWorkflowRunID: { id in observedRun.withLock { $0 = id } }
     )
-    auth.start(testOfferLinux)
+    auth.start(testOfferLinux, authorizedAt: auth.captureTimestamp())
     now = 159
     try auth.check()
     now = 160
@@ -43,7 +43,7 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
 
     auth.stop()
     now = 200
-    auth.start(testOfferLinux)
+    auth.start(testOfferLinux, authorizedAt: auth.captureTimestamp())
     try auth.markJobStarted()
     now = 499
     try auth.check()
@@ -62,7 +62,7 @@ func authorizationAbortRejectsStaleRunnerUUIDAndRecordsWorkflowRunID() throws {
         currentTime: { 10 },
         onWorkflowRunID: { id in observedRun.withLock { $0 = id } }
     )
-    auth.start(testOfferLinux)
+    auth.start(testOfferLinux, authorizedAt: auth.captureTimestamp())
     try auth.check()
     #expect(observedRun.withLock { $0 } == 424242)
 
@@ -486,8 +486,10 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
         currentTime: { now }
     )
     auth.prepare(runner: testOfferLinux.runner)
+    let acceptedAt = auth.captureTimestamp()
+    now += 75
     #expect(auth.abort(reason: .reclaimed, expectedRunner: testOfferLinux.runner))
-    auth.start(testOfferLinux)
+    auth.start(testOfferLinux, authorizedAt: acceptedAt)
     #expect(throws: ConnectedExecutionError.reclaimed) { try auth.check() }
     auth.stop()
 
@@ -498,7 +500,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
         checkCancellation: {},
         currentTime: { now }
     )
-    auth2.start(testOfferLinux) // lastAuthorizedAt = 100, deadline = 160
+    auth2.start(testOfferLinux, authorizedAt: auth2.captureTimestamp()) // lastAuthorizedAt = 100, deadline = 160
     now = 155
     try auth2.markJobStarted()      // deadline must become 100 + 300 = 400 (NOT 155 + 300 = 455)
     now = 399
@@ -524,7 +526,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
         currentTime: { 100 },
         onWorkflowRunID: { id in leakedRuns.withLock { $0.append(id) } }
     )
-    auth3.start(testOfferLinux)
+    auth3.start(testOfferLinux, authorizedAt: auth3.captureTimestamp())
     let threadDone = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
         _ = try? auth3.check()
@@ -532,7 +534,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
     }
     #expect(renewalStarted.wait(timeout: .now() + 2) == .success)
     auth3.stop()
-    auth3.start(testOfferLinuxSecond)
+    auth3.start(testOfferLinuxSecond, authorizedAt: auth3.captureTimestamp())
     allowRenewalFinish.signal()
     #expect(threadDone.wait(timeout: .now() + 2) == .success)
     try auth3.check()
@@ -1100,7 +1102,7 @@ func reclaimCapturesRunnerUUIDAndDoesNotAbortReplacementAfterResume() throws {
     #expect(control.beginAssignment(worker: "linux-0", offer: testOfferLinux))
 
     let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
-    auth.start(testOfferLinux)
+    auth.start(testOfferLinux, authorizedAt: auth.captureTimestamp())
 
     let abortEntered = DispatchSemaphore(value: 0)
     let allowAbort = DispatchSemaphore(value: 0)
@@ -1127,7 +1129,7 @@ func reclaimCapturesRunnerUUIDAndDoesNotAbortReplacementAfterResume() throws {
     control.finishAssignment(worker: "linux-0")
     auth.stop()
     _ = try control.request("resume")
-    auth.start(testOfferLinuxSecond)
+    auth.start(testOfferLinuxSecond, authorizedAt: auth.captureTimestamp())
     #expect(control.beginAssignment(worker: "linux-0", offer: testOfferLinuxSecond))
 
     // Unblock reclaim's queued abort and confirm replacement job B is untouched.

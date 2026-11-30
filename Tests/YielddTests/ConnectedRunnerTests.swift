@@ -13,6 +13,30 @@ private func connectedJIT(settings: [String: Any]? = nil) throws -> String {
     return try JSONEncoder().encode([".runner": runner, ".credentials": "e30="]).base64EncodedString()
 }
 
+@Test(arguments: [60.0, 75.0])
+func slowAcceptanceExpiresBeforeRunnerCreation(_ latency: TimeInterval) throws {
+    let fixture = try ConnectedFixture()
+    defer { fixture.remove() }
+    let backend = ConnectedBackend()
+    var now: TimeInterval = 100
+    var acknowledged = false
+    var renewals = 0
+    var failure: ConnectedExecutionError?
+    let runner = fixture.runner(backend: backend, accept: { _ in
+        now += latency
+        return try connectedJIT()
+    }, complete: { _ in acknowledged = true }, renew: { _, _ in
+        renewals += 1
+        return true
+    }, currentTime: { now })
+    runner.preStartFailed = { failure = $0 as? ConnectedExecutionError }
+    try runner.run(connectedOffer, memory: .constrained)
+    #expect(failure == .expired)
+    #expect(renewals == 0 && backend.creates == 0)
+    #expect(acknowledged)
+    #expect(try fixture.store.load() == nil)
+}
+
 @Test(arguments: [false, true])
 func connectedRunnerDestroysGuestAfterOfflineGraceDespiteGuestStatus(started: Bool) throws {
     let fixture = try ConnectedFixture()

@@ -57,8 +57,10 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
         }
     }
 
-    func start(_ offer: ConnectedOffer) {
-        let now = currentTime()
+    func captureTimestamp() -> TimeInterval { currentTime() }
+
+    func start(_ offer: ConnectedOffer, authorizedAt: TimeInterval) {
+        let anchor = min(authorizedAt, currentTime())
         lock.withLock {
             let preserveLatchedFailure = admittedRunner == offer.runner
             if !preserveLatchedFailure {
@@ -68,9 +70,9 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
             admittedRunner = offer.runner
             self.offer = offer
             jobStarted = false
-            lastAuthorizedAt = now
-            nextRenewal = now
-            deadline = now + Self.preStartOfflineGrace
+            lastAuthorizedAt = anchor
+            nextRenewal = anchor
+            deadline = anchor + Self.preStartOfflineGrace
         }
     }
 

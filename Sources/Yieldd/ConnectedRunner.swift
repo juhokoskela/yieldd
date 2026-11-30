@@ -82,8 +82,9 @@ final class ConnectedRunner {
         do {
             authorization.prepare(runner: offer.runner)
             try authorization.check()
+            let acceptedAt = authorization.captureTimestamp()
             let jit = try accept(offer)
-            authorization.start(offer)
+            authorization.start(offer, authorizedAt: acceptedAt)
             try validateConnectedJIT(jit, runner: offer.runner)
             try authorization.check()
             // Creation can fail after allocating a guest. Retain capacity until destruction succeeds.
