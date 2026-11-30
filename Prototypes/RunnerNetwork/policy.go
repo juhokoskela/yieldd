@@ -55,13 +55,33 @@ func hostAddresses() ([]netip.Addr, error) {
 	}
 	result := make([]netip.Addr, 0, len(addresses))
 	for _, address := range addresses {
+		if ipNet, ok := address.(*net.IPNet); ok {
+			if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
+				result = append(result, addr.Unmap())
+				continue
+			}
+		}
 		prefix, err := netip.ParsePrefix(address.String())
 		if err != nil {
 			return nil, fmt.Errorf("read host interface address: %w", err)
 		}
-		result = append(result, prefix.Addr())
+		result = append(result, prefix.Addr().Unmap())
 	}
 	return result, nil
+}
+
+func checkHostAddress(target netip.Addr, local func() ([]netip.Addr, error)) error {
+	// Refresh at each new host connection, including after Wi-Fi/VPN changes.
+	addresses, err := local()
+	if err != nil {
+		return errors.Join(&deniedDestination{destinationHostCheck}, fmt.Errorf("cannot validate host addresses: %w", err))
+	}
+	for _, address := range addresses {
+		if address.Unmap() == target {
+			return &deniedDestination{destinationHost}
+		}
+	}
+	return nil
 }
 
 func permittedDial(ctx context.Context, network, address string, local func() ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
@@ -75,23 +95,16 @@ func permittedDial(ctx context.Context, network, address string, local func() ([
 	if !publicDestination(endpoint.Addr()) {
 		return nil, &deniedDestination{destinationNonPublic}
 	}
-	// Refresh at each new host connection, including after Wi-Fi/VPN changes.
-	addresses, err := local()
-	if err != nil {
-		return nil, errors.Join(&deniedDestination{destinationHostCheck}, fmt.Errorf("cannot validate host addresses: %w", err))
-	}
-	for _, address := range addresses {
-		if address.Unmap() == endpoint.Addr() {
-			return nil, &deniedDestination{destinationHost}
-		}
+	if err := checkHostAddress(endpoint.Addr(), local); err != nil {
+		return nil, err
 	}
 	// No name resolution or proxy environment is involved at this boundary.
 	return dial(ctx, network+"4", endpoint.String())
 }
 
-func outboundDial(ctx context.Context, counts *denialCounters) func(string, string) (net.Conn, error) {
+func outboundDialContext(counts *denialCounters) func(context.Context, string, string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	return func(network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		connection, err := permittedDial(ctx, network, address, hostAddresses, dialer.DialContext)
 		var denied *deniedDestination
 		if errors.As(err, &denied) {
@@ -99,4 +112,9 @@ func outboundDial(ctx context.Context, counts *denialCounters) func(string, stri
 		}
 		return connection, err
 	}
+}
+
+func outboundDial(ctx context.Context, counts *denialCounters) func(string, string) (net.Conn, error) {
+	dial := outboundDialContext(counts)
+	return func(network, address string) (net.Conn, error) { return dial(ctx, network, address) }
 }

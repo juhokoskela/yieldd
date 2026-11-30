@@ -1,16 +1,18 @@
 diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
-index ae18ada..e3c9394 100644
+index ae18ada5..2fa5a152 100644
 --- a/pkg/services/forwarder/tcp.go
 +++ b/pkg/services/forwarder/tcp.go
-@@ -17,7 +17,7 @@ import (
+@@ -17,8 +17,8 @@ import (
  
  const linkLocalSubnet = "169.254.0.0/16"
  
 -func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool) *tcp.Forwarder {
+-	return tcp.NewForwarder(s, 0, 10, func(r *tcp.ForwarderRequest) {
 +func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, dial func(string, string) (net.Conn, error)) *tcp.Forwarder {
- 	return tcp.NewForwarder(s, 0, 10, func(r *tcp.ForwarderRequest) {
++	return tcp.NewForwarder(s, 0, 128, func(r *tcp.ForwarderRequest) {
  		localAddress := r.ID().LocalAddress
  
+ 		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) {
 @@ -31,7 +31,7 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
  			localAddress = replaced
  		}
@@ -29,7 +31,7 @@ index ae18ada..e3c9394 100644
  				// transient error
  				log.Debugf("r.CreateEndpoint() = %v", tcpErr)
 diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
-index 7b00312..e2f63ae 100644
+index 7b00312a..e2f63ae3 100644
 --- a/pkg/services/forwarder/udp.go
 +++ b/pkg/services/forwarder/udp.go
 @@ -14,7 +14,7 @@ import (
@@ -50,8 +52,112 @@ index 7b00312..e2f63ae 100644
  		})
  		go func() {
  			p.Run()
+diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
+index 944b618f..081524cd 100644
+--- a/pkg/tap/switch.go
++++ b/pkg/tap/switch.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+ 	"syscall"
+@@ -125,7 +126,9 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+ 	e.connLock.Lock()
+ 	defer e.connLock.Unlock()
+ 
+-	buf := pkt.ToView().AsSlice()
++	view := pkt.ToView()
++	defer view.Release()
++	buf := view.AsSlice()
+ 	eth := header.Ethernet(buf)
+ 	dst := eth.DestinationAddress()
+ 	src := eth.SourceAddress()
+@@ -183,6 +186,7 @@ func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
+ 				// socket buffer can be full keep retrying sending the same data
+ 				// again until it works or we get a different error
+ 				// https://github.com/containers/gvisor-tap-vsock/issues/367
++				runtime.Gosched()
+ 				continue
+ 			}
+ 			e.disconnect(id, conn)
+@@ -273,10 +277,16 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 
+ 	eth := header.Ethernet(buf)
+ 
+-	e.camLock.Lock()
+-	_, exists := e.cam[eth.SourceAddress()]
+-	e.cam[eth.SourceAddress()] = id
+-	e.camLock.Unlock()
++	src := eth.SourceAddress()
++	e.camLock.RLock()
++	existingID, exists := e.cam[src]
++	e.camLock.RUnlock()
++	if !exists || existingID != id {
++		e.camLock.Lock()
++		_, exists = e.cam[src]
++		e.cam[src] = id
++		e.camLock.Unlock()
++	}
+ 
+ 	if !exists && e.notificationSender != nil {
+ 		e.notificationSender.Send(types.NotificationMessage{
+@@ -294,9 +304,8 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 		}
+ 		pkt.DecRef()
+ 	}
+-	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
+-		data := buffer.MakeWithData(buf)
+-		data.TrimFront(header.EthernetMinimumSize)
++	if (eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress) && len(buf) >= header.EthernetMinimumSize {
++		data := buffer.MakeWithData(buf[header.EthernetMinimumSize:])
+ 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+ 			Payload: data,
+ 		})
+diff --git a/pkg/transport/unixgram_unix.go b/pkg/transport/unixgram_unix.go
+index 5b7de37b..32adf838 100644
+--- a/pkg/transport/unixgram_unix.go
++++ b/pkg/transport/unixgram_unix.go
+@@ -21,17 +21,24 @@ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	var sockErr error
+ 	err = rawConn.Control(func(fd uintptr) {
+-		if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1*1024*1024); err != nil {
++		if sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1*1024*1024); sockErr != nil {
+ 			return
+ 		}
+-		if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024); err != nil {
++		if sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024); sockErr != nil {
++			return
++		}
++		if sockErr = syscall.Connect(int(fd), &syscall.SockaddrUnix{Name: remoteAddr.Name}); sockErr != nil {
+ 			return
+ 		}
+ 	})
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if sockErr != nil {
++		return nil, sockErr
++	}
+ 
+ 	return &connectedUnixgramConn{
+ 		UnixConn:   conn,
+@@ -44,7 +51,7 @@ func (conn *connectedUnixgramConn) RemoteAddr() net.Addr {
+ }
+ 
+ func (conn *connectedUnixgramConn) Write(b []byte) (int, error) {
+-	return conn.WriteTo(b, conn.remoteAddr)
++	return conn.UnixConn.Write(b)
+ }
+ 
+ func peekAddress(listeningConn *net.UnixConn) (*net.UnixAddr, error) {
 diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
-index cf56dc3..7dd7f44 100644
+index cf56dc3e..7dd7f445 100644
 --- a/pkg/types/configuration.go
 +++ b/pkg/types/configuration.go
 @@ -3,9 +3,16 @@ package types
@@ -72,7 +178,7 @@ index cf56dc3..7dd7f44 100644
  	Debug bool `yaml:"debug,omitempty"`
  
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
-index 57c5daf..d1b2c71 100644
+index 57c5dafa..d1b2c710 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
 @@ -11,6 +11,7 @@ import (

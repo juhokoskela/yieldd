@@ -146,11 +146,11 @@ func TestDNSSaturationAndUpstreamFailuresAreSeparateFromPolicyRefusals(t *testin
 		<-release
 		return nil, errors.New("upstream unavailable")
 	}, counts)
-	query := new(dns.Msg)
-	query.SetQuestion("public.example.", dns.TypeA)
-	for range 16 {
+	for i := range 16 {
+		query := new(dns.Msg)
+		query.SetQuestion(fmt.Sprintf("host-%d.example.", i), dns.TypeA)
 		pending.Add(1)
-		go func() { defer pending.Done(); handler.ServeDNS(new(dnsRecorder), query.Copy()) }()
+		go func(q *dns.Msg) { defer pending.Done(); handler.ServeDNS(new(dnsRecorder), q) }(query)
 	}
 	for range 16 {
 		select {
@@ -159,8 +159,10 @@ func TestDNSSaturationAndUpstreamFailuresAreSeparateFromPolicyRefusals(t *testin
 			t.Fatal("DNS requests did not reach the controlled resolver")
 		}
 	}
+	saturatedQuery := new(dns.Msg)
+	saturatedQuery.SetQuestion("host-16.example.", dns.TypeA)
 	response := new(dnsRecorder)
-	handler.ServeDNS(response, query.Copy())
+	handler.ServeDNS(response, saturatedQuery)
 	if response.message.Rcode != dns.RcodeServerFailure {
 		t.Fatal("saturated DNS unexpectedly succeeded")
 	}
