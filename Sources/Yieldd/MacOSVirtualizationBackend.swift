@@ -237,7 +237,10 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                     failures.append(.init(step: .machine, error: error))
                 }
             }
-            if machineStopped { guestRemoved() }
+            if machineStopped {
+                stateLock.withLock { guest.phase = .relayOnly }
+                guestRemoved()
+            }
             if !machineStopped || guest.relay.isRunning {
                 if failures.count == 1 && failures[0].step == .machine { throw failures[0].error }
                 throw RunnerSessionError.cleanupFailed(failures)
