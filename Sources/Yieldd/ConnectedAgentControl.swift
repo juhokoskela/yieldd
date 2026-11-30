@@ -190,7 +190,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     let sleepCoordinator: ConnectedSleepCoordinator
 
     private let lock = NSLock()
-    private let admissionWaiters = Mutex<RunnerPoolStop?>(nil)
+    private weak var admissionStop: RunnerPoolStop?
     private let quotaQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 4
@@ -198,7 +198,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
         return queue
     }()
     // A second policy change during a write schedules one more resolution under the guest lock.
-    private var quotaDirty: [String: Bool] = [:]
+    private enum QuotaWrite { case scheduled, writing, repeatWrite }
+    private var quotaWrites: [String: QuotaWrite] = [:]
     private let policyTimerQueue = DispatchQueue(label: "dev.yieldd.agent.timer")
     private let pauseFile: URL
     private let batteryPolicyFile: URL
@@ -372,8 +373,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     func configure(workers slots: [ConnectedWorker], memory: RunnerMemoryAdmission, stop: RunnerPoolStop? = nil) {
-        admissionWaiters.withLock { $0 = stop }
         lock.withLock {
+            admissionStop = stop
             self.memory = memory
             precondition(assignments.isEmpty)
             workers = Dictionary(uniqueKeysWithValues: slots.map { worker in
@@ -685,8 +686,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
             workers.compactMap { id, status -> (String, String, AgentSlotControlHandler)? in
                 guard status.platform == .linux, let runner = status.runner, assignments.contains(id),
                       let handler = sleepCoordinator.handler(for: id) else { return nil }
-                if quotaDirty[runner] != nil { quotaDirty[runner] = true; return nil }
-                quotaDirty[runner] = false
+                if let write = quotaWrites[runner] {
+                    if write == .writing { quotaWrites[runner] = .repeatWrite }
+                    return nil
+                }
+                quotaWrites[runner] = .scheduled
                 return (id, runner, handler)
             }
         }
@@ -694,10 +698,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
             quotaQueue.addOperation { [weak self] in
                 guard let self else { return }
                 repeat {
+                    self.lock.withLock { self.quotaWrites[runner] = .writing }
                     handler.applyCPUQuota(runner) { self.resolveLinuxCPUs(worker: worker, expectedRunner: runner) }
                 } while self.lock.withLock({
-                    if self.quotaDirty[runner] == true { self.quotaDirty[runner] = false; return true }
-                    self.quotaDirty.removeValue(forKey: runner)
+                    if self.quotaWrites[runner] == .repeatWrite { return true }
+                    self.quotaWrites.removeValue(forKey: runner)
                     return false
                 })
             }
@@ -916,7 +921,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     }
 
     private func notifyAdmissionChanged() {
-        admissionWaiters.withLock { $0 }?.wake()
+        lock.withLock { admissionStop }?.wake()
         notifyStateChanged()
     }
 

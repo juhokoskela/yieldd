@@ -867,6 +867,9 @@ func meetingModeQuotaWritesAreSerializedBoundToRunnerAndRestoredOnThermalAndTime
     // Enable Meeting Mode (2 vCPUs) and hold that write in flight while disabling Meeting Mode (4 vCPUs).
     _ = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: true, cpus: 2).encodedCommand())
     #expect(firstStarted.wait(timeout: .now() + 2) == .success)
+    for cpus in [4, 2] {
+        _ = try control.request(try AgentControlRequest(action: "meeting-mode", cpus: cpus).encodedCommand())
+    }
     _ = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: false).encodedCommand())
     allowFirstFinish.signal()
 

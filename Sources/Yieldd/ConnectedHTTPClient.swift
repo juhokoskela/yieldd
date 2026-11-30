@@ -144,19 +144,22 @@ final class ConnectedHTTPClient {
         request.httpBody = try JSONEncoder().encode(body)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let response = ConnectedHTTPResponse(onComplete: { pollStop?.wake() })
+        let response = ConnectedHTTPResponse()
         let task = session.dataTask(with: request)
         task.delegate = response
         defer { task.cancel() }
         task.resume()
         if let pollStop {
-            repeat {
-                try pollStop.wait(for: 5) {
-                    guard !response.finished else { return false }
+            try pollStop.withPollSignal(response.completed) {
+                while !response.finished {
+                    try pollStop.check()
+                    try checkRequest()
                     guard eligible() else { throw PollEligibilityChanged() }
-                    return true
+                    let fallback = DispatchTime.now() + 5
+                    _ = response.completed.wait(timeout: min(maximumExecutionDeadline() ?? fallback, fallback))
                 }
-            } while !response.finished
+                try pollStop.check()
+            }
         } else {
             while response.completed.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
                 try checkRequest()
@@ -200,10 +203,7 @@ private final class ConnectedHTTPResponse: NSObject, URLSessionDataDelegate, @un
     let completed = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var didFinish = false
-    private let onComplete: @Sendable () -> Void
     var finished: Bool { lock.withLock { didFinish } }
-
-    init(onComplete: @escaping @Sendable () -> Void) { self.onComplete = onComplete }
 
     private var data = Data()
     private var status = 0
@@ -241,7 +241,6 @@ private final class ConnectedHTTPResponse: NSObject, URLSessionDataDelegate, @un
             didFinish = true
         }
         completed.signal()
-        onComplete()
     }
 
     func result() throws -> (Int, Data) {

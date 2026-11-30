@@ -25,12 +25,15 @@ func runConnectedClient(
     retrying: (any Error) -> Void,
     available: () -> Bool = { true },
     blocked: () -> Void = {},
-    waitForAdmission: (() throws -> Void)? = nil,
+    waitForAdmission: ((() -> Bool) throws -> Void)? = nil,
     paused: () -> Bool = { false },
     beginAssignment: (ConnectedOffer) -> Bool = { _ in true },
     finishAssignment: () -> Void = {},
     slotReservation: ConnectedSlotReservation = ConnectedSlotReservation()
 ) throws {
+    func waitForEligibility(while blocked: () -> Bool) throws {
+        if let waitForAdmission { try waitForAdmission(blocked) } else { try wait(1) }
+    }
     func releaseCapacity() {
         slotReservation.release(using: release)
     }
@@ -54,12 +57,12 @@ func runConnectedClient(
         try checkCancellation()
         do {
             if paused() {
-                if let waitForAdmission { try waitForAdmission() } else { try wait(1) }
+                try waitForEligibility(while: paused)
                 continue
             }
             guard available() else {
                 if !reportedBlocked { blocked(); reportedBlocked = true }
-                if let waitForAdmission { try waitForAdmission() } else { try wait(1) }
+                try waitForEligibility { !paused() && !available() }
                 continue
             }
             reportedBlocked = false

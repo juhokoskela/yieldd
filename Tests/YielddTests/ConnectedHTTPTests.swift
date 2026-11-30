@@ -412,3 +412,25 @@ func malformedCoordinatorResponseEndsAttemptWithoutDisablingSlot(action: String)
         #expect(!malformed && !oversized)
     }
 }
+
+@Test(arguments: [false, true])
+func heldPollWakesOnAdmissionChangeOrShutdown(shutdown: Bool) throws {
+    let stop = RunnerPoolStop()
+    let eligible = Mutex(true)
+    let server = try ConnectedHTTPFixture { _ in
+        eligible.withLock { $0 = false }
+        if shutdown { stop.request() } else { stop.wake() }
+        return nil
+    }
+    defer { server.close() }
+    let original = server.client
+    let client = ConnectedHTTPClient(server: original.server, deviceID: original.deviceID, token: original.token,
+        checkCancellation: stop.check, connectionChanged: { _, _ in Issue.record("Local wake reported a coordinator result") })
+    let start = ContinuousClock.now
+    if shutdown {
+        #expect(throws: CancellationError.self) { try client.poll(stop: stop) }
+    } else {
+        #expect(throws: PollEligibilityChanged.self) { try client.poll(stop: stop) { eligible.withLock { $0 } } }
+    }
+    #expect(start.duration(to: .now) < .seconds(3))
+}

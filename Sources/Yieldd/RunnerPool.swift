@@ -40,6 +40,7 @@ struct RunnerPool: Sendable {
 
 final class RunnerPoolStop: @unchecked Sendable {
     private var generation: UInt64 = 0
+    private var pollSignals: [UUID: DispatchSemaphore] = [:]
 
     private let condition = NSCondition()
     private let shutdownTimeout: TimeInterval?
@@ -79,6 +80,7 @@ final class RunnerPoolStop: @unchecked Sendable {
                 )
             }
             requested = true
+            for signal in pollSignals.values { signal.signal() }
             condition.broadcast()
             return true
         }
@@ -102,8 +104,16 @@ final class RunnerPoolStop: @unchecked Sendable {
         }
     }
 
+    func withPollSignal<T>(_ signal: DispatchSemaphore, perform: () throws -> T) rethrows -> T {
+        let key = UUID()
+        condition.withLock { pollSignals[key] = signal }
+        defer { _ = condition.withLock { pollSignals.removeValue(forKey: key) } }
+        return try perform()
+    }
+
     func wake() {
         condition.withLock {
+            for signal in pollSignals.values { signal.signal() }
             generation &+= 1
             condition.broadcast()
         }

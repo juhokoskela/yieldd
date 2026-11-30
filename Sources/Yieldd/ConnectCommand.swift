@@ -157,6 +157,10 @@ func runConnectedService(
         control?.configure(workers: slots, memory: memory, stop: stop)
         control?.markReady()
         if control?.isPaused == true { output.info("Connected agent is paused. New jobs will wait until admission resumes.") }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+        pressure.setEventHandler { stop.wake() }
+        pressure.activate()
+        defer { pressure.cancel() }
         let linuxSetup = ConnectedLinuxSetup()
         try RunnerPool(stop: stop).run(slots: slots) { worker, stop in
             let workerID = worker.id
@@ -169,6 +173,12 @@ func runConnectedService(
                 checkCancellation: stop.check,
                 onWorkflowRunID: { control?.recordWorkflowRun(worker: workerID, runID: $0) }
             )
+            let waitForAssignment: (TimeInterval) throws -> Void = { seconds in
+                try stop.wait(for: seconds) {
+                    if let failure = authorization.failure { throw failure }
+                    return true
+                }
+            }
             let executor = ProcessExecutor(checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline)
             let network = try RunnerNetwork(stateDirectory: directory, platform: platform, cacheSocket: cacheSocket)
             let backend: any RunnerBackend & Sendable
@@ -200,11 +210,11 @@ func runConnectedService(
                 backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
                     checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline,
-                    dockerReadiness: DockerReadiness(wait: stop.wait, checkCancellation: authorization.check))
+                    dockerReadiness: DockerReadiness(wait: waitForAssignment, checkCancellation: authorization.check))
             case let .macOS(templateURL):
                 backend = try MacOSVirtualizationBackend(stateDirectory: directory, templateURL: templateURL,
                     cloneRootURL: RunnerStorage.cloneRoot(in: directory),
-                    executor: executor, network: network, checkCancellation: authorization.check, wait: stop.wait,
+                    executor: executor, network: network, checkCancellation: authorization.check, wait: waitForAssignment,
                     maximumExecutionDeadline: stop.executionDeadline)
             }
             let store = ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot)
@@ -212,12 +222,7 @@ func runConnectedService(
             var faults = ConnectedSlotFailures()
             let runner = ConnectedRunner(backend: backend, store: store,
                 server: serverURL.absoluteString, deviceID: deviceID, accept: client.accept, complete: client.complete,
-                authorization: authorization, wait: { seconds in
-                    try stop.wait(for: seconds) {
-                        if let failure = authorization.failure { throw failure }
-                        return true
-                    }
-                }, localCache: cacheSocket != nil,
+                authorization: authorization, wait: waitForAssignment, localCache: cacheSocket != nil,
                 stateChanged: {
                     if case .jobStarted = $0 { faults = ConnectedSlotFailures() }
                     control?.session(worker: workerID, state: $0)
@@ -308,7 +313,9 @@ func runConnectedService(
                             output.info("Connected \(platform.rawValue) ARM64 slot \(worker.slot) ready. Idle polling reserves no RAM and starts no guest.")
                         }
                     }, acquire: {
-                        try memory.tryAcquire(reserving: platform.memoryReservationBytes)
+                        let reservation = try memory.tryAcquire(reserving: platform.memoryReservationBytes)
+                        if reservation != nil { stop.wake() }
+                        return reservation
                     }, release: release, prepareToPoll: {
                         try archiveService?.ensureRunning()
                     }, poll: {
@@ -332,8 +339,8 @@ func runConnectedService(
                     }, blocked: {
                         control?.update(worker: workerID, phase: .waitingForMemory)
                         output.info("Waiting for host memory for \(platform.rawValue). Local capacity is not being advertised; hosted fallback remains available.")
-                    }, waitForAdmission: {
-                        try stop.wait(for: 5) { !eligible() }
+                    }, waitForAdmission: { blocked in
+                        try stop.wait(for: 5, while: blocked)
                     }, paused: paused, beginAssignment: { offer in
                         // Register the runner UUID and authorization target BEFORE exposing the slot
                         // as active so a concurrent sleep or reclaim can never be dropped.

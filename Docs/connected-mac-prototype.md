@@ -124,7 +124,7 @@ yieldd agent drain
 yieldd agent resume
 ```
 
-`pause` stops new connected admissions and lets active assignments finish. A poll already in flight may still return an offer; the worker declines it before accepting credentials. Paused clients stop advertising capacity, and the coordinator's existing availability lease expires normally. Hosted fallback remains governed by coordinator policy.
+`pause` stops new connected admissions and lets active assignments finish. A pause cancels outstanding polls. If an offer arrives during cancellation, the worker declines it before accepting credentials. Paused clients stop advertising capacity, and the coordinator's existing availability lease expires normally. Hosted fallback remains governed by coordinator policy.
 
 `drain` pauses and waits for all accepted work and cleanup to finish. It does not stop guests, revoke execution authorization, or unregister the agent. Cleanup retries keep the assignment active until they succeed. Cancelling the waiting command leaves the agent paused; an unavailable service, an agent restart, or another caller's resume fails the wait. Run it before replacing or uninstalling the agent when existing jobs should finish first. Uninstall itself still stops the process and performs recovery.
 
@@ -148,7 +148,7 @@ Use the installer from this checkout and a trusted repository to validate the in
 
 1. Install connected mode with the existing coordinator identity and token. Approve the login item and any setup-time Keychain access, then verify startup after login. Check a locked/missing Keychain token; background startup should fail visibly rather than prompt.
 2. Observe `agent status --json` while real Linux and macOS jobs move through provisioning, pickup, execution, capacity release, and cleanup. Exercise concurrent same-platform guests and memory contention. Confirm the reported runner identities against coordinator and GitHub records.
-3. Pause during a long poll and while jobs are active. Confirm existing jobs finish, new offers are declined, idle capacity stops being advertised, and configured hosted fallback runs new demand. Restart while paused and verify pause persists.
+3. Pause during a long poll and while jobs are active. Confirm the poll is cancelled, existing jobs finish, idle capacity stops being advertised, and configured hosted fallback runs new demand. Restart while paused and verify pause persists.
 4. Drain during execution and cleanup retries. Confirm it waits until cleanup is complete, and that Ctrl+C only stops the wait. Resume/re-pause from another terminal and restart the service during separate drain attempts; each wait must fail rather than silently attach to a new admission period.
 5. Interrupt networking and restart the coordinator/client with their original state. Confirm status reports retry/recovery accurately, no duplicate execution starts, and unresolved cleanup remains recorded. Check the unavailable-service report after a startup failure.
 6. Drain and uninstall with the current binary, move the bundle aside, and reinstall. After the next login, confirm that the agent runs from `~/Applications/yieldd.app/Contents/MacOS/yieldd-menu` with the arguments `agent run` while the checkout and previous bundle are still on disk. Verify worker readiness, explicit resume, local execution, and cleanup.
