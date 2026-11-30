@@ -424,15 +424,16 @@ func failedUnlinkPreservesTimedPauseAndRetriesOnMonotonicTime() throws {
 func timedReclaimStillAbortsAndAutomaticallyExpiresWhenDirectorySyncFails() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
-    let syncFailed = Mutex(false)
+    let syncCalls = Mutex(0)
     let expiry = DispatchSemaphore(value: 0)
     let control = ConnectedAgentControl(directory: fixture.directory,
         powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
         synchronizePauseDirectory: { directory in
-            let shouldFail = syncFailed.withLock { failed in defer { failed = true }; return !failed }
-            if shouldFail { throw POSIXError(.EIO) }
+            let call = syncCalls.withLock { count in count += 1; return count }
+            // Call 1 syncs the policy file; fail call 2 (marker sync after createMarker).
+            if call == 2 { throw POSIXError(.EIO) }
             try synchronizeRunnerState(directory)
-            expiry.signal()
+            if call >= 3 { expiry.signal() }
         }, notificationName: nil)
     control.markReady()
     let aborted = Mutex<[String]>([])
@@ -542,7 +543,8 @@ func timedReclaimSyncFailureWhileAlreadyPausedStillAbortsAndNotifies() throws {
     #expect(aborted.withLock { $0 })
     #expect(notified.wait(timeout: .now() + 2) == .success)
     let snapshot = control.snapshot
-    #expect(snapshot.pausedUntil != nil)
+    let reopened = ConnectedAgentControl(directory: fixture.directory).snapshot
+    #expect(snapshot.pausedUntil != nil && reopened.pausedUntil == snapshot.pausedUntil)
     let worker = try #require(snapshot.workers.first { $0.id == "linux-0" })
     #expect(worker.reclaiming == true)
 }

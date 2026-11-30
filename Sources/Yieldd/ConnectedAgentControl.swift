@@ -793,7 +793,23 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     meetingModeUntil: meetingModeUntil,
                     meetingModeCPUs: meetingModeCPUs
                 )
-                try savePolicyUnlocked(nextPolicy)
+                let encodedPolicy = try JSONEncoder().encode(nextPolicy)
+                do {
+                    try writePrivateRunnerFile(encodedPolicy, to: policyFile, synchronizeDirectory: synchronizePauseDirectory)
+                } catch {
+                    // If the pause marker already exists and rename already published the new policy
+                    // before directory sync failed, align live state and reclaim aborts with disk.
+                    var markerInfo = stat()
+                    if paused,
+                       Darwin.lstat(pauseFile.path, &markerInfo) == 0,
+                       (try? readPrivateRunnerFile(policyFile, maximumBytes: 8_192)) == encodedPolicy {
+                        if pausedUntil == nil && until != nil { resumeGeneration += 1 }
+                        pausedUntil = until
+                        pauseExpiryRetryAt = nil
+                        committed = true
+                    }
+                    throw error
+                }
             }
             // Always ensure the pause marker exists (createMarker accepts EEXIST),
             // even if a previous resume unlinked it before a failed directory sync.
@@ -937,7 +953,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             meetingModeUntil: meetingModeUntil,
             meetingModeCPUs: meetingModeCPUs
         )
-        try writePrivateRunnerFile(JSONEncoder().encode(value), to: policyFile)
+        try writePrivateRunnerFile(JSONEncoder().encode(value), to: policyFile, synchronizeDirectory: synchronizePauseDirectory)
     }
 
     private static func loadPolicy(at url: URL) -> AgentPersistedPolicy? {

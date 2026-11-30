@@ -18,7 +18,11 @@ func readPrivateRunnerFile(_ file: URL, maximumBytes: Int) throws -> Data? {
     return data
 }
 
-func writePrivateRunnerFile(_ data: Data, to file: URL) throws {
+func writePrivateRunnerFile(
+    _ data: Data,
+    to file: URL,
+    synchronizeDirectory: (URL) throws -> Void = synchronizeRunnerState
+) throws {
     let directory = file.deletingLastPathComponent()
     let temporary = directory.appendingPathComponent(".runner-state-\(UUID().uuidString).tmp")
     let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -32,7 +36,7 @@ func writePrivateRunnerFile(_ data: Data, to file: URL) throws {
     guard Darwin.rename(temporary.path, file.path) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
-    try synchronizeRunnerState(directory)
+    try synchronizeDirectory(directory)
 }
 
 enum RunnerStateFileError: Error, LocalizedError {
