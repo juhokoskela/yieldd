@@ -43,7 +43,11 @@ func macOSStorageLossStopsVMButRetainsCleanupObligation() throws {
     )
     try backend.create(id: macOSBackendID, memory: .full)
     unavailable = true
-    #expect(throws: RunnerStorageError.volumeUnavailable(path: "/Volumes/Guest")) { try backend.destroy(macOSBackendID) }
+    var released = false
+    #expect(throws: RunnerStorageError.volumeUnavailable(path: "/Volumes/Guest")) {
+        try backend.destroy(macOSBackendID) { released = true }
+    }
+    #expect(released)
     #expect(machine.stopCount == 1)
     #expect(try !fixture.cloneRootContents().isEmpty)
     unavailable = false
@@ -444,4 +448,26 @@ private final class ConcurrentBackendCreator: @unchecked Sendable {
             Issue.record(error)
         }
     }
+}
+
+@Test
+func stoppedMacOSGuestReleasesMemoryWhileRelayCleanupRetries() throws {
+    let fixture = try ProbeBundleFixture()
+    defer { fixture.remove() }
+    let relay = BackendRelay()
+    let machine = ProbeVirtualMachine()
+    let backend = try makeBackend(fixture,
+        executor: RecordingProcessExecutor(outcomes: Array(repeating: .success(processResult()), count: 2)),
+        network: BackendNetwork(relay: relay), makeMachine: { _, _, _ in machine })
+    try backend.create(id: macOSBackendID, memory: .full)
+    relay.stopFailure = RunnerNetworkRelayError.stopTimedOut
+    var released = false
+    #expect(throws: RunnerSessionError.self) {
+        try backend.destroy(macOSBackendID) { released = true }
+    }
+    #expect(released && machine.isStopped)
+    relay.stopFailure = nil
+    try backend.destroy(macOSBackendID)
+    #expect(machine.stopCount == 1)
+    #expect(try fixture.cloneRootContents().isEmpty)
 }

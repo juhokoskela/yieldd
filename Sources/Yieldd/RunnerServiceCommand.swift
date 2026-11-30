@@ -16,11 +16,13 @@ struct RunnerServiceOutput: Sendable {
 enum RunnerSlotBackend: Sendable {
     case linux(containerURL: URL)
     case macOS(templateURL: URL)
+    case unavailable(RunnerPlatform, reason: String)
 
     var platform: RunnerPlatform {
         switch self {
         case .linux: .linux
         case .macOS: .macOS
+        case let .unavailable(platform, _): platform
         }
     }
 }
@@ -38,6 +40,8 @@ func reportRunnerServiceState(_ state: RunnerSessionState, output: RunnerService
         output.info("Runner \(id.value) reported job start.")
     case let .listenerExited(id, status):
         output.info("Runner listener \(id.value) exited with status \(status).")
+    case let .interrupted(id, reason):
+        output.info("Stopping runner \(id.value): \(describeError(reason))")
     case let .executionStopped(id, reason):
         output.warning("Stopping runner \(id.value): \(reason)")
     case let .capacityReleased(id):

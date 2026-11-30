@@ -8,9 +8,15 @@ final class ConnectedRunner {
     let accept: (ConnectedOffer) throws -> String
     let complete: (ConnectedOffer) throws -> Void
     let authorization: ConnectedExecutionAuthorization
+    let localCache: Bool
     let wait: (TimeInterval) throws -> Void
     var stateChanged: (RunnerSessionState) -> Void
     var currentTime: () -> TimeInterval
+    var preStartFailed: (any Error) -> Void = { _ in }
+    var initialLinuxCPUs: () -> Int
+    let quotaLock = NSLock()
+    var onQuotaApplied: () -> Void = {}
+    var onWarning: (String) -> Void
 
     // Valid only for this worker process. A restart must prove absence again.
     private var absent: RunnerID?
@@ -18,8 +24,11 @@ final class ConnectedRunner {
     init(backend: any RunnerBackend, store: ConnectedRunnerStore, server: String, deviceID: String,
          accept: @escaping (ConnectedOffer) throws -> String, complete: @escaping (ConnectedOffer) throws -> Void,
          authorization: ConnectedExecutionAuthorization, wait: @escaping (TimeInterval) throws -> Void,
+         localCache: Bool = false,
          stateChanged: @escaping (RunnerSessionState) -> Void = { _ in },
-         currentTime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds,
+         initialLinuxCPUs: @escaping () -> Int = { AppleContainerBackend.virtualCPUs },
+         onWarning: @escaping (String) -> Void = { _ in }) {
         self.backend = backend
         self.store = store
         self.server = server
@@ -27,20 +36,25 @@ final class ConnectedRunner {
         self.accept = accept
         self.complete = complete
         self.authorization = authorization
+        self.localCache = localCache
         self.wait = wait
         self.stateChanged = stateChanged
         self.currentTime = currentTime
+        self.initialLinuxCPUs = initialLinuxCPUs
+        self.onWarning = onWarning
     }
 
-    func recover() throws {
+    func recover(releaseCapacity: () -> Void = {}) throws {
         guard store.platform == backend.platform else { throw ConnectedRunnerError.invalidState }
         guard let lease = try store.load() else { return }
         try lease.requireRecoveryIdentity(server: server, deviceID: deviceID)
         try withConnectedRunnerActivity(lease.offer.runner) {
             let id = RunnerID(value: lease.offer.runner)
             if absent != id {
-                try backend.destroy(id)
+                try backend.destroy(id, guestRemoved: releaseCapacity)
                 absent = id
+            } else {
+                releaseCapacity()
             }
             try acknowledgeConnectedRunner(lease.offer, complete: complete)
             try store.clear()
@@ -54,7 +68,10 @@ final class ConnectedRunner {
         guard offer.runnerPlatform == backend.platform, offer.slot == store.slot else { throw ConnectedRunnerError.invalidOffer }
         guard try store.load() == nil else { throw ConnectedRunnerError.recoveryRequired }
         absent = nil
-        try backend.prepare()
+        do { try backend.prepare() } catch {
+            preStartFailed(error)
+            throw error
+        }
         let id = RunnerID(value: offer.runner)
         let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "yieldd runner \(id.value)")
         defer { ProcessInfo.processInfo.endActivity(activity) }
@@ -63,6 +80,7 @@ final class ConnectedRunner {
         var machineMayExist = false
         var jobStarted = false
         do {
+            authorization.prepare(runner: offer.runner)
             try authorization.check()
             let jit = try accept(offer)
             authorization.start(offer)
@@ -74,29 +92,63 @@ final class ConnectedRunner {
                 machineMayExist = true
             }
             try authorization.check()
-            try RunnerGuestProtocol.validate(backend: backend, id: id)
-            try backend.exec(["yieldd-configure-runner", "--jit"], standardInput: Data("\(jit)\n".utf8),
+            try RunnerGuestProtocol.validate(backend: backend, id: id, localCache: localCache)
+            if backend.platform == .linux {
+                quotaLock.withLock {
+                    do {
+                        // Resolve the authoritative CPU target inside the backend's serialized quota lock
+                        // so startup and live Meeting Mode updates can never apply out of order.
+                        var requested = false
+                        try backend.applyResolvedCPUQuota({
+                            let cpus = self.initialLinuxCPUs()
+                            requested = cpus < AppleContainerBackend.virtualCPUs
+                            return requested ? cpus : nil
+                        }, on: id)
+                        if requested { onQuotaApplied() }
+                    } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
+                        onWarning("Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps.")
+                    } catch {
+                        onWarning("Failed to apply initial Linux CPU quota for \(id.value); continuing with default vCPUs: \(describeError(error))")
+                    }
+                }
+            }
+            let configure = ["yieldd-configure-runner", "--jit"] + (localCache ? ["--local-cache"] : [])
+            try backend.exec(configure, standardInput: Data("\(jit)\n".utf8),
                              timeout: 5 * 60, on: id)
             try ReservedRunnerJob(backend: backend, checkCancellation: authorization.check, wait: wait,
                                   stateChanged: { state in
-                                      if case .jobStarted = state { jobStarted = true }
+                                      if case .jobStarted = state {
+                                          try self.authorization.markJobStarted()
+                                          jobStarted = true
+                                      }
                                       self.stateChanged(state)
                                   }, currentTime: currentTime)
                 .run(id: id, pickupTimeout: 5 * 60)
         } catch {
             let operation: any Error = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error
             failure = authorization.failure ?? operation
+            if !jobStarted { preStartFailed(authorization.failure ?? operation) }
         }
+        let stoppedForReclaimOrShutdown = (failure as? ConnectedExecutionError) == .reclaimed
+            || (failure.map(isCancellation) ?? false)
         authorization.stop()
-        if let failure, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
+        if let interruption = failure as? ConnectedExecutionError, interruption.isOwnerInterruption {
+            stateChanged(.interrupted(id, reason: interruption))
+        } else if let failure, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
             stateChanged(.executionStopped(id, reason: describeError(failure)))
         }
         if machineMayExist {
-            try cleanUp(step: .machine, after: failure) { try backend.destroy(id) }
+            if stoppedForReclaimOrShutdown {
+                // Best-effort bounded graceful stop with relay still attached so GitHub
+                // marks the runner idle in seconds instead of waiting for a 5-10m timeout.
+                backend.gracefulStopRunner(id)
+            }
+            try cleanUp(step: .machine, after: failure) { try backend.destroy(id, guestRemoved: releaseCapacity) }
+        } else {
+            releaseCapacity()
         }
         absent = id
         releaseOnExit = false
-        releaseCapacity()
         stateChanged(.capacityReleased(id))
         try cleanUp(step: .githubRunner, after: failure) { try acknowledgeConnectedRunner(offer, complete: complete) }
         try cleanUp(step: .leaseRecord, after: failure) { try store.clear() }

@@ -4,6 +4,7 @@ enum RunnerSessionState: Equatable {
     case listenerStarted(RunnerID)
     case jobStarted(RunnerID)
     case listenerExited(RunnerID, status: Int32)
+    case interrupted(RunnerID, reason: ConnectedExecutionError)
     case executionStopped(RunnerID, reason: String)
     case capacityReleased(RunnerID)
     case cleanupCompleted(RunnerID)
@@ -17,6 +18,7 @@ struct RunnerSessionCleanupFailure {
 enum RunnerSessionCleanupStep: String, Equatable {
     case githubRunner = "GitHub runner"
     case machine
+    case archiveCache = "archive cache volume"
     case network = "network relay"
     case leaseRecord = "lease record"
 }

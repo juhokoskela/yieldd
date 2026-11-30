@@ -35,6 +35,8 @@ go run . \
 
 Add `--macos-fallback-runner '"macos-26"'` to enable macOS queues for all repositories. Neither platform has a default fallback provider. Startup requests the `yieldd-linux` alias for each Linux set. If GitHub retains only `yieldd`, startup preserves that identity and warns that workflows must use `runs-on: yieldd`. This applies to saved, discovered, and newly created sets. Missing base labels, unexpected labels, and changed identities are rejected.
 
+The coordinator requests disabled runner self-updates when it creates a scale set or finds one with automatic updates enabled. This keeps the guest’s patched Actions worker in place. Update the runner pin and rebuild the guest images before GitHub retires that version. [GitHub’s runner update policy](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners).
+
 Set `--max-fallback-runners 3` to allow up to three active hosted bootstraps in each repository/platform queue. The range is 1–16 and the default is 1. Local capacity remains preferred, and local-only queues never use fallback. Startup logs show the configured `fallback_capacity`. Changing this limit needs no state migration; lowering it blocks new hosted assignments without canceling existing ones. Uncertain dispatches and pending cleanup still occupy capacity.
 
 The limit applies to each queue, not the whole deployment, so raising it can increase hosted costs across repositories and platforms. Dispatched bootstraps are not retired just because demand falls. Canceling queued workloads can leave several bootstraps waiting without a job until their pickup deadlines expire. Their failure conclusions require operator attention after cleanup; the coordinator does not retry those workloads automatically.
@@ -160,6 +162,8 @@ bash test-image.sh
 ```
 
 ## Lifecycle and recovery
+
+Before rolling back to a coordinator that predates the `job_succeeded` journal field, drain all runners and let the current coordinator acknowledge outstanding cleanup. Older coordinators reject journals containing a completed lease with this field.
 
 For hosted provisioning, the coordinator saves a unique runner name before registration. It uploads the JIT credential to the matching encrypted GitHub secret, then saves the registration ID and dispatch intent together before sending the workflow request. Dispatch inputs contain only the runner name and fallback labels. The request enables [`return_run_details`](https://docs.github.com/en/rest/actions/workflows?apiVersion=2022-11-28#create-a-workflow-dispatch-event), and the service persists the returned run ID. Title-based discovery is reserved for lost responses or a crash before that ID was saved. It never redispatches an uncertain request.
 

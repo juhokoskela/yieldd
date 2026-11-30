@@ -65,10 +65,28 @@ protocol RunnerBackend {
         on id: RunnerID
     ) throws -> ProcessResult
     func destroy(_ id: RunnerID) throws
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws
+    func severNetwork(_ id: RunnerID, deadline: DispatchTime)
+    func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws
+    func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws
+    func gracefulStopRunner(_ id: RunnerID)
 }
 
 extension RunnerBackend {
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
+        try destroy(id)
+        guestRemoved()
+    }
+
     func prepare() throws {}
+    func severNetwork(_ id: RunnerID, deadline: DispatchTime) {}
+    func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws {}
+    func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws {
+        if let cpus = resolveCPUs() {
+            try applyCPUQuota(cpus, on: id)
+        }
+    }
+    func gracefulStopRunner(_ id: RunnerID) {}
 
     func create(id: RunnerID, memory: RunnerMemoryAllocation, recordIntent: () throws -> Void) throws {
         try prepare()

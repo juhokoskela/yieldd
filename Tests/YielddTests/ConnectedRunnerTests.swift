@@ -57,6 +57,8 @@ func connectedRunnerHoldsSleepAssertionThroughCleanup(_ stage: String) throws {
         if stage == "cancel" { throw CancellationError() }
     })
     #expect(try runnerSleepAssertions(id).isEmpty)
+    var preStartFailures = 0
+    runner.preStartFailed = { _ in preStartFailures += 1 }
     switch stage {
     case "success": try runner.run(offer, memory: .constrained)
     case "cancel": #expect(throws: CancellationError.self) { try runner.run(offer, memory: .constrained) }
@@ -64,6 +66,7 @@ func connectedRunnerHoldsSleepAssertionThroughCleanup(_ stage: String) throws {
     case "acknowledge": #expect(throws: TestFailure.githubCleanup) { try runner.run(offer, memory: .constrained) }
     default: #expect(throws: TestFailure.runnerJob) { try runner.run(offer, memory: .constrained) }
     }
+    if ["destroy", "acknowledge", "success"].contains(stage) { #expect(preStartFailures == 0) }
     #expect(try runnerSleepAssertions(id).isEmpty)
 }
 
@@ -501,6 +504,27 @@ func connectedPreJobFailuresStopPollingInsteadOfReacceptingDemand(_ stage: Conne
 }
 
 @Test
+func lateCombinedStartAndExitCannotCompleteAnExpiredAssignment() throws {
+    let fixture = try ConnectedFixture()
+    defer { fixture.remove() }
+    let backend = ConnectedBackend()
+    var now: TimeInterval = 0
+    var events: [RunnerSessionState] = []
+    let runner = ConnectedRunner(backend: backend, store: fixture.store, server: "https://example.com/",
+        deviceID: connectedOffer.owner, accept: { _ in try connectedJIT() }, complete: { _ in },
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now },
+                             initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace),
+        wait: { _ in }, stateChanged: { events.append($0) }, currentTime: { now })
+    backend.onStatus = { now = ConnectedExecutionAuthorization.preStartOfflineGrace }
+    try runner.run(connectedOffer, memory: .full)
+    let id = RunnerID(value: connectedOffer.runner)
+    #expect(!events.contains(.jobStarted(id)))
+    #expect(events.contains(.executionStopped(id, reason: describeError(ConnectedExecutionError.expired))))
+    #expect(backend.destroyed)
+    #expect(try fixture.store.load() == nil)
+}
+
+@Test
 func connectedPermanentRenewalErrorIsNotContainedAfterJobStart() throws {
     let fixture = try ConnectedFixture()
     defer { fixture.remove() }
@@ -910,8 +934,8 @@ func connectedInvalidServerUsesCLIValidationError() throws {
     #expect(throws: ValidationError.self) { try command.validate() }
 }
 
-@Test(arguments: [RunnerPlatform.linux, .macOS])
-func connectedPlatformsExecuteJITAndRetainIndependentJournals(_ platform: RunnerPlatform) throws {
+@Test(arguments: [RunnerPlatform.linux, .macOS], [false, true])
+func connectedPlatformsExecuteJITAndRetainIndependentJournals(_ platform: RunnerPlatform, localCache: Bool) throws {
     let fixture = try ConnectedFixture()
     defer { fixture.remove() }
     let offer = try ConnectedOffer(owner: connectedOffer.owner, runner: connectedOffer.runner,
@@ -928,10 +952,10 @@ func connectedPlatformsExecuteJITAndRetainIndependentJournals(_ platform: Runner
             #expect(backend.destroyed)
             #expect(accepted.runnerPlatform == platform)
             acknowledged = true
-        }, authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
+        }, authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in }, localCache: localCache)
     try runner.run(offer, memory: .full)
     #expect(backend.creates == 1 && acknowledged)
-    #expect(backend.configuration == ["yieldd-configure-runner", "--jit"])
+    #expect(backend.configuration == ["yieldd-configure-runner", "--jit"] + (localCache ? ["--local-cache"] : []))
     #expect(try store.load() == nil)
 }
 
@@ -1312,7 +1336,7 @@ private final class ConnectedBackend: RunnerBackend {
     func exec(_ arguments: [String], standardInput: Data?, timeout: TimeInterval?, outputCapture: ProcessOutputCapture,
               as user: RunnerGuestUser, on id: RunnerID) throws -> ProcessResult {
         try onOperation()
-        if arguments.last == "--protocol-version" { return processResult(stdout: "2\n") }
+        if arguments.contains("--protocol-version") { return processResult(stdout: arguments.contains("--local-cache") ? "3\n" : "2\n") }
         if arguments.first == "yieldd-configure-runner" {
             configuration = arguments
             payload = standardInput
@@ -1336,4 +1360,37 @@ private final class ConnectedBackend: RunnerBackend {
         if failure == .destroy { throw TestFailure.machineCleanup }
         destroys += 1
     }
+}
+
+@Test
+func transientLinuxSetupRetriesAndSharesSuccessfulInitialization() throws {
+    let setup = ConnectedLinuxSetup()
+    var attempts = 0
+    var delays: [TimeInterval] = []
+    for _ in 0..<2 {
+        try setup.prepare(wait: { delays.append($0) }, retrying: { _ in }) {
+            attempts += 1
+            if attempts == 1 { throw RunnerStorageError.containerUnavailable(detail: "starting") }
+        }
+    }
+    #expect(attempts == 2)
+    #expect(delays == [5])
+}
+
+@Test
+func repeatedContainerStartRejectionsDisableLinuxAfterBoundedRetries() {
+    let setup = ConnectedLinuxSetup()
+    var delays: [TimeInterval] = []
+    var attempts = 0
+    let request = ProcessRequest(executableURL: URL(fileURLWithPath: "/test/container"), arguments: ["system", "start"])
+    for _ in 0..<2 {
+        #expect(throws: ProcessExecutionError.self) {
+            try setup.prepare(wait: { delays.append($0) }, retrying: { _ in }) {
+                attempts += 1
+                throw ProcessExecutionError.nonZeroExit(request: request, result: processResult(status: 1))
+            }
+        }
+    }
+    #expect(attempts == 3)
+    #expect(delays == [5, 10])
 }

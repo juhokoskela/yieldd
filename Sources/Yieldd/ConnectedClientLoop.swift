@@ -1,10 +1,21 @@
 import Foundation
 
+final class ConnectedSlotReservation {
+    var reservation: RunnerMemoryReservation?
+
+    func release(using release: (RunnerMemoryReservation) -> Void) {
+        guard let held = reservation else { return }
+        reservation = nil
+        release(held)
+    }
+}
+
 func runConnectedClient(
     checkCancellation: () throws -> Void,
     recover: () throws -> Void,
     acquire: () throws -> RunnerMemoryReservation?,
     release: @escaping (RunnerMemoryReservation) -> Void,
+    prepareToPoll: () throws -> Void = {},
     poll: () throws -> ConnectedOffer?,
     decline: (ConnectedOffer) throws -> Void,
     run: (ConnectedOffer, RunnerMemoryAllocation, () -> Void) throws -> Void,
@@ -14,13 +25,12 @@ func runConnectedClient(
     blocked: () -> Void = {},
     paused: () -> Bool = { false },
     beginAssignment: () -> Bool = { true },
-    finishAssignment: () -> Void = {}
+    beginOfferAssignment: ((ConnectedOffer) -> Bool)? = nil,
+    finishAssignment: () -> Void = {},
+    slotReservation: ConnectedSlotReservation = ConnectedSlotReservation()
 ) throws {
-    var heldReservation: RunnerMemoryReservation?
     func releaseCapacity() {
-        guard let reservation = heldReservation else { return }
-        heldReservation = nil
-        release(reservation)
+        slotReservation.release(using: release)
     }
     func recoverWithRetry() throws {
         while true {
@@ -48,6 +58,13 @@ func runConnectedClient(
                 continue
             }
             reportedBlocked = false
+            do {
+                try prepareToPoll()
+            } catch where !isCancellation(error) {
+                retrying(error)
+                try wait(5)
+                continue
+            }
             guard let offer = try poll() else { try wait(1); continue }
             // Polling advertises a snapshot, not a reservation. Another slot can win
             // capacity before an offer arrives; decline without accepting credentials.
@@ -56,8 +73,8 @@ func runConnectedClient(
                 try wait(1)
                 continue
             }
-            heldReservation = reservation
-            guard beginAssignment() else {
+            slotReservation.reservation = reservation
+            guard beginOfferAssignment?(offer) ?? beginAssignment() else {
                 releaseCapacity()
                 try decline(offer)
                 try wait(1)

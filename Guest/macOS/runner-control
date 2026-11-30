@@ -6,6 +6,10 @@ if [[ "$#" -eq 1 && "$1" == --protocol-version ]]; then
     printf '2\n'
     exit 0
 fi
+if [[ $# -eq 2 && $1 == --protocol-version && $2 == --local-cache ]]; then
+    printf '3\n'
+    exit 0
+fi
 
 runner_directory="$HOME/actions-runner"
 state_directory="$runner_directory/.yieldd-runner"
@@ -15,11 +19,10 @@ status_file="$state_directory/exit-status"
 output_file="$state_directory/output.log"
 pending_output_file="$state_directory/output.pending"
 output_limit_bytes=$((1024 * 1024))
-output_chunk_bytes=$((64 * 1024))
 control_script="$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
 usage() {
-    echo "usage: yieldd-runner-control ready|start|status|output" >&2
+    echo "usage: yieldd-runner-control ready|start|stop|status|output" >&2
     exit 2
 }
 
@@ -59,28 +62,6 @@ read_status() {
     printf '%s\n' "$status"
 }
 
-capture_output() {
-    local chunk_file="${pending_output_file}.chunk.$$"
-    local output_size
-    local trimmed_file="${pending_output_file}.trim.$$"
-
-    : > "$pending_output_file" || return 1
-    while true; do
-        : > "$chunk_file" || return 1
-        /bin/dd bs="$output_chunk_bytes" count=1 of="$chunk_file" 2>/dev/null \
-            || return 1
-        [[ -s "$chunk_file" ]] || break
-        /bin/cat "$chunk_file" >> "$pending_output_file" || return 1
-        output_size="$(/usr/bin/stat -f %z "$pending_output_file")" || return 1
-        if (( output_size > output_limit_bytes )); then
-            /usr/bin/tail -c "$output_limit_bytes" "$pending_output_file" \
-                > "$trimmed_file" || return 1
-            mv -f "$trimmed_file" "$pending_output_file" || return 1
-        fi
-    done
-    rm -f "$chunk_file" "$trimmed_file" || return 1
-}
-
 worker() {
     local capture_status
     local -a pipeline_status
@@ -90,10 +71,18 @@ worker() {
     IFS= read -r ACTIONS_RUNNER_INPUT_JITCONFIG < "$state_directory/jit-config"
     [[ -n "$ACTIONS_RUNNER_INPUT_JITCONFIG" ]] || return 1
     export ACTIONS_RUNNER_INPUT_JITCONFIG
+    if [[ -f "$state_directory/local-cache" ]]; then
+        export YIELDD_LOCAL_CACHE=1
+    else
+        unset YIELDD_LOCAL_CACHE
+    fi
     rm "$state_directory/jit-config"
     export ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/.yieldd-job-started.sh"
+    # Keep the supervisor alive to publish the listener's signal exit status.
+    # A caught trap resets to the default disposition in the executed listener.
+    trap ':' INT
     set +e
-    ./run.sh 2>&1 | capture_output
+    ./run.sh 2>&1 | (trap '' INT; exec /usr/bin/tail -c "$output_limit_bytes" > "$pending_output_file")
     pipeline_status=("${PIPESTATUS[@]}")
     set -e
     status="${pipeline_status[0]}"
@@ -167,6 +156,25 @@ status() {
     printf '{"phase":"listening","jobStarted":%s}\n' "$started"
 }
 
+stop() {
+    local process_group
+    if [[ -f "$status_file" ]]; then
+        return 0
+    fi
+    process_group="$(read_process_group 2>/dev/null || true)"
+    if [[ -z "$process_group" ]] || ! process_group_is_running "$process_group"; then
+        return 0
+    fi
+    kill -INT -- "-$process_group" 2>/dev/null || true
+    for _ in {1..25}; do
+        if [[ -f "$status_file" ]] || ! process_group_is_running "$process_group"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 0
+}
+
 if [[ "$#" -ne 1 ]]; then
     usage
 fi
@@ -182,6 +190,9 @@ case "$1" in
     start)
         mkdir -p "$state_directory"
         /usr/bin/lockf -k "$lock_file" "$control_script" _start_or_attach_locked >/dev/null
+        ;;
+    stop)
+        stop
         ;;
     status)
         status

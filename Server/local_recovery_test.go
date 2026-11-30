@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -17,27 +18,32 @@ func (cleanupTimeout) runnerBusy(context.Context, string, int) (bool, error) {
 }
 
 func TestLocalCompletionFailureRetriesWithoutMacRestart(t *testing.T) {
-	c, w, _, request := localFixture(t)
-	if _, err := c.acceptDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	c.bootstrap = cleanupTimeout{w}
-	if err := c.completeDevice(t.Context(), request); err == nil {
-		t.Fatal("expected timeout")
-	}
-	if !singleLease(c.state).CleanupIntent {
-		t.Fatal("lost cleanup intent")
-	}
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 {
-		t.Fatal(n, err)
-	}
-	c.bootstrap = w
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 0 {
-		t.Fatal(n, err)
-	}
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 || w.dispatched != 1 {
-		t.Fatal(n, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		c.bootstrap = cleanupTimeout{w}
+		if err := c.completeDevice(t.Context(), request); err == nil {
+			t.Fatal("expected timeout")
+		}
+		if !singleLease(c.state).CleanupIntent {
+			t.Fatal("lost cleanup intent")
+		}
+		w.assignedJobs = 0
+		if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		c.bootstrap = w
+		time.Sleep(cleanupRetryDelay)
+		if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 0 {
+			t.Fatal(n, err)
+		}
+		w.assignedJobs = 1
+		if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 || w.dispatched != 1 {
+			t.Fatal(n, err)
+		}
+	})
 }
 
 func TestCompletedAssignmentRefreshesCachedDemandBeforeClaimingCapacity(t *testing.T) {
@@ -88,10 +94,14 @@ func TestZeroDemandRevokesIdleStartupButRetainsIssuedCapacity(t *testing.T) {
 	if authorization, err := c.renewDevice(t.Context(), request); err != nil || !authorization.Continue {
 		t.Fatal("a running job was interrupted by a zero count", authorization, err)
 	}
-	if err := c.completeDevice(t.Context(), request); !errors.Is(err, runnerStillBusy) || c.device.slots[0].owner != c.state.Owner {
-		t.Fatal("busy capacity was released", err)
+	if err := c.completeDevice(t.Context(), request); err != nil || c.device.slots[0].owner != c.state.Owner || w.runner == nil {
+		t.Fatal("busy completion released capacity or removed active runner", err)
 	}
 	w.busy = false
+	if err := c.completeDevice(t.Context(), request); err != nil || c.device.slots[0].owner == "" {
+		t.Fatal("replayed acknowledgement bypassed pending cleanup retry", err)
+	}
+	c.hostedCleanupRetry[request.Runner] = time.Now()
 	if err := c.completeDevice(t.Context(), request); err != nil || c.device.slots[0].owner != "" {
 		t.Fatal("confirmed destruction did not release capacity", err)
 	}
@@ -159,10 +169,11 @@ func TestExpiredOfferFailedSaveRetainsLocalIdentity(t *testing.T) {
 }
 
 func TestIssuedLocalHoldIsReportedOnceAndNeverExpires(t *testing.T) {
-	c, _, _, request := localFixture(t)
+	c, w, _, request := localFixture(t)
 	if _, err := c.acceptDevice(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
+	w.assignedJobs = 0
 	var logs bytes.Buffer
 	c.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	singleLease(c.state).Local.Expires = time.Now().Add(-time.Hour)

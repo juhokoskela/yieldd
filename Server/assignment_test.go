@@ -128,12 +128,12 @@ func TestConcurrentLocalAssignmentsSurviveRestartAndCompleteIndependently(t *tes
 	if err := c.completeDevice(t.Context(), requests[1]); err != nil {
 		t.Fatal("completion is not idempotent", err)
 	}
-	w.assignedJobs = 2
+	w.assignedJobs = 1
 	c.device.pollNow(1)
 	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); n != 2 || err != nil {
 		t.Fatal("cached demand created extra work", n, err)
 	}
-	w.assignedJobs = 3
+	w.assignedJobs = 2
 	if n, err := c.HandleDesiredRunnerCount(t.Context(), 3); n != 3 || err != nil {
 		t.Fatal("fresh demand did not refill capacity", n, err)
 	}
@@ -181,13 +181,14 @@ func TestConcurrentCleanupRefreshesDemandAndRefillsWithoutListenerTick(t *testin
 				t.Fatal(err)
 			}
 		}
+		// Drain the second issuance wake while both slots still satisfy demand.
+		synctest.Wait()
 		if err := router.invoke(t.Context(), first, func(ctx context.Context, c *coordinator) error {
 			w.assignedJobs = 2
 			return c.completeDevice(ctx, first)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
 		router.queue.pollNow(0)
 		synctest.Wait()
 		if offer := router.queue.pollNow(0); offer == nil || offer.Runner == first.Runner {

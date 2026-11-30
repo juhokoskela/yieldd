@@ -1,6 +1,6 @@
 import Foundation
 
-final class AppleContainerBackend: RunnerBackend {
+final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
     let platform = RunnerPlatform.linux
     static let creationTimeout: TimeInterval = 5 * 60
     static let memoryConfigurationTimeout: TimeInterval = 30
@@ -23,6 +23,8 @@ final class AppleContainerBackend: RunnerBackend {
     private let checkCancellation: () throws -> Void
     private let maximumExecutionDeadline: () -> DispatchTime?
     private let lock = NSLock()
+    private let stateLock = NSLock()
+    private let quotaLock = NSLock()
     private struct Guest {
         let relay: any RunnerNetworkRelaying
         var booted = false
@@ -67,10 +69,10 @@ final class AppleContainerBackend: RunnerBackend {
         try lock.withLock {
             try checkCancellation()
             try prepare()
-            guard guests[id] == nil else { throw POSIXError(.EEXIST) }
+            guard stateLock.withLock({ guests[id] == nil }) else { throw POSIXError(.EEXIST) }
             try recordIntent()
             let relay = try network.start(for: id, checkCancellation: checkCancellation)
-            guests[id] = Guest(relay: relay)
+            stateLock.withLock { guests[id] = Guest(relay: relay) }
             _ = try run([
                 "machine", "create",
                 "--name", id.value,
@@ -85,7 +87,7 @@ final class AppleContainerBackend: RunnerBackend {
                                  outputCapture: .tail(maxBytes: 64 * 1_024), checking: relay.check)
             try Self.requireRelayConfiguration(result.stdout, id: id, socket: relay.socketURL)
             _ = try run(["machine", "boot", id.value], timeout: Self.creationTimeout, checking: relay.check)
-            guests[id]?.booted = true
+            stateLock.withLock { guests[id]?.booted = true }
         }
         try dockerReadiness.wait {
             _ = try exec(
@@ -125,7 +127,7 @@ final class AppleContainerBackend: RunnerBackend {
         }
         containerArguments.append("--")
         containerArguments.append(contentsOf: arguments)
-        let relay = try lock.withLock {
+        let relay = try stateLock.withLock {
             guard let guest = guests[id], guest.booted else { throw AppleContainerBackendError.notReady(id) }
             return guest.relay
         }
@@ -138,20 +140,71 @@ final class AppleContainerBackend: RunnerBackend {
         )
     }
 
-    func destroy(_ id: RunnerID) throws {
+    func severNetwork(_ id: RunnerID, deadline: DispatchTime) {
+        let relay = stateLock.withLock { guests[id]?.relay }
+        try? relay?.stop(deadline: deadline)
+    }
+
+    func gracefulStopRunner(_ id: RunnerID) {
+        let booted = stateLock.withLock { guests[id]?.booted == true }
+        guard booted else { return }
+        _ = try? run([
+            "machine", "run",
+            "--name", id.value,
+            "--user", RunnerGuestUser.root.rawValue,
+            "--",
+            "yieldd-runner-control", "stop",
+        ], timeout: 4, outputCapture: .tail(maxBytes: 4096), cancellable: false)
+    }
+
+    func applyCPUQuota(_ cpus: Int, on id: RunnerID) throws {
+        try applyResolvedCPUQuota({ cpus }, on: id)
+    }
+
+    func applyResolvedCPUQuota(_ resolveCPUs: () -> Int?, on id: RunnerID) throws {
+        try quotaLock.withLock {
+            let booted = stateLock.withLock { guests[id]?.booted == true }
+            guard booted else { throw AppleContainerBackendError.notReady(id) }
+            guard let target = resolveCPUs() else { return }
+            let clamped = max(1, min(Self.virtualCPUs, target))
+            _ = try run([
+                "machine", "run",
+                "--name", id.value,
+                "--user", RunnerGuestUser.root.rawValue,
+                "--",
+                "yieldd-runner-control", "cpu", String(clamped),
+            ], timeout: 10, outputCapture: .tail(maxBytes: 4096), cancellable: false)
+        }
+    }
+
+    func destroy(_ id: RunnerID) throws { try destroy(id, guestRemoved: {}) }
+
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
         try lock.withLock {
             var failures: [RunnerSessionCleanupFailure] = []
-            if let guest = guests[id] {
+            // Clear boot eligibility immediately so concurrent quota/stop calls cannot target a
+            // guest being deleted, while retaining the relay reference until cleanup completes.
+            let guest: Guest? = quotaLock.withLock {
+                stateLock.withLock {
+                    guard var entry = guests[id] else { return nil }
+                    entry.booted = false
+                    guests[id] = entry
+                    return entry
+                }
+            }
+            if let guest {
                 do { try guest.relay.stop(deadline: maximumExecutionDeadline()) }
                 catch { failures.append(.init(step: .network, error: error)) }
             }
-            do { try deleteMachine(id, storage: loadStorage()) }
-            catch { failures.append(.init(step: .machine, error: error)) }
+            do {
+                try deleteMachine(id, storage: loadStorage())
+                guestRemoved()
+            } catch { failures.append(.init(step: .machine, error: error)) }
             if failures.count == 1 && failures[0].step == .machine { throw failures[0].error }
             guard failures.isEmpty else { throw RunnerSessionError.cleanupFailed(failures) }
             // After an owner crash there is no relay object, only its socket directory.
             try RunnerNetworkDirectories(stateDirectory: stateDirectory).remove(id)
-            guests.removeValue(forKey: id)
+            stateLock.withLock { _ = guests.removeValue(forKey: id) }
         }
     }
 

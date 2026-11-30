@@ -124,11 +124,13 @@ func installConnectedAgent(configuration: ConnectedAgentConfiguration, token: St
         guard previous == configuration, try credentials.load(previous.credentialAccount) == token else {
             throw AgentError.configurationChanged
         }
+        try service.refreshBundleRegistration()
     } else {
-        guard service.status() == .notRegistered else { throw AgentError.configurationChanged }
         try withRunnerOwnership(in: store.directory, connected: true) { leases in
             guard try store.load() == nil else { throw AgentError.configurationChanged }
             try validateEnrollment(configuration, leases: leases)
+            try service.refreshBundleRegistration()
+            guard service.status() == .notRegistered else { throw AgentError.configurationChanged }
             try credentials.save(configuration.credentialAccount, token)
             try store.save(configuration)
         }
@@ -167,10 +169,12 @@ func uninstallConnectedAgent(store: ConnectedAgentStore, credentials: ConnectedA
 
 func recoverConnectedAgent(configuration: ConnectedAgentConfiguration, token: String,
                            directory: URL, stop: RunnerPoolStop, output: RunnerServiceOutput = .terminal) throws {
-    try withRunnerOwnership(in: directory, connected: true) { _ in
+    try withRunnerOwnership(in: directory, connected: true) { store in
         try recoverConnectedPlatforms(directory: directory, server: configuration.server, deviceID: configuration.deviceID,
             token: token, confirmation: nil, stop: stop, resolveContainer: configuration.resolveContainer, output: output)
-        try removeUnleasedRunnerFiles(in: directory, checkCancellation: stop.check)
+        let recoveryExecutor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+        try removeUnleasedRunnerFiles(in: directory, ownershipDescriptor: store.ownershipDescriptor,
+                                     executor: recoveryExecutor, checkCancellation: stop.check)
     }
 }
 
@@ -213,7 +217,9 @@ struct AgentInstallCommand: ParsableCommand {
         try ConnectedHTTPClient.validateToken(token)
         let service = try localAgentService()
         if preflightOnly {
-            guard service.status() == .notRegistered, try store.load() == nil else { throw AgentError.configurationChanged }
+            let status = service.status()
+            if status == .notFound { throw AgentError.serviceNotFound }
+            guard status == .notRegistered, try store.load() == nil else { throw AgentError.configurationChanged }
             try withRunnerOwnership(in: directory, connected: true) { try validateEnrollment(configuration, leases: $0) }
             print(platforms.contains(.linux) ? "linux" : "macos")
             return
