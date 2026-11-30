@@ -45,7 +45,7 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
     auth.stop()
     now = 200
     auth.start(testOfferLinux)
-    auth.markJobStarted()
+    try auth.markJobStarted()
     now = 499
     try auth.check()
     now = 500
@@ -123,6 +123,11 @@ func meetingModeEnforcesSingleLinuxSlotACPowerAndThermalBackoff() throws {
     // Fair thermal state steps 4 -> 2 vCPUs decrease-only; serious pauses admissions.
     thermal.withLock { $0 = .fair }
     #expect(control.effectiveLinuxCPUs == 2)
+    for cpus in [2, 4] {
+        _ = try control.request(AgentControlRequest(action: "meeting-mode", cpus: cpus).encodedCommand())
+        #expect(control.canPoll(platform: .linux))
+        #expect(control.effectiveLinuxCPUs == 2)
+    }
     thermal.withLock { $0 = .serious }
     #expect(!control.beginAssignment(worker: "linux-0", platform: .linux))
     thermal.withLock { $0 = .nominal }
@@ -189,6 +194,39 @@ func reclaimPausesAndAbortsAllWhileAbortJobTargetsExactRunnerWithoutPausing() th
     #expect(aborted.withLock { $0.last?.0 == .sleepInterrupted })
 }
 
+@Test(arguments: [HostPowerSource.ac, .battery])
+func lowPowerModeBlocksNewWorkWithBatteryWorkEnabled(source: HostPowerSource) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    _ = try RunnerLeaseStore(directory: directory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let control = ConnectedAgentControl(directory: directory,
+        powerStatus: { HostPowerStatus(source: source, batteryPercent: 85, lowPowerMode: true, drainingOnAC: false) },
+        thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)
+    control.markReady()
+    _ = try control.request("allow-on-battery")
+    let status = try control.request("resume")
+    #expect(status.admissionSummary.contains("Low Power Mode"))
+    #expect(!control.canPoll(platform: .linux))
+}
+
+@Test
+func onlyAttributableSlotFailuresReachQuarantineThreshold() {
+    var failures = ConnectedSlotFailures()
+    func quarantines(_ error: any Error, assignment: Bool = true) -> Bool {
+        failures.shouldQuarantine(error, attemptingAssignment: assignment)
+    }
+    #expect(!quarantines(ConnectedRunnerError.transport))
+    #expect(!quarantines(RunnerAssignmentError.pickupTimedOut))
+    #expect(!quarantines(ConnectedExecutionError.reclaimed))
+    let listener = RunnerAssignmentError.listenerFailed(1, output: "could not start")
+    #expect(!quarantines(listener, assignment: false))
+    #expect(!quarantines(listener))
+    #expect(!quarantines(listener))
+    #expect(quarantines(listener))
+    failures = ConnectedSlotFailures()
+    #expect(quarantines(ConnectedRunnerError.invalidJIT))
+}
+
 @Test
 func manualPauseRetriesDirectorySyncOnSubsequentCalls() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pause-sync-\(UUID().uuidString)")
@@ -220,6 +258,8 @@ func timedPauseExpiresAutomatically() throws {
     let cmd = try AgentControlRequest(action: "pause", durationSeconds: 1800).encodedCommand()
     let paused = try control.request(cmd)
     #expect(paused.paused && paused.pausedUntil != nil)
+    let reclaimed = try control.request("reclaim")
+    #expect(reclaimed.pausedUntil == paused.pausedUntil)
     now.withLock { $0 = $0.addingTimeInterval(1801) }
     #expect(!control.isPaused)
     #expect(control.beginAssignment(worker: "linux-0", platform: .linux))
@@ -369,7 +409,7 @@ func authorizationPrepareAbortAnchoringAndGenerationIsolation() throws {
     )
     auth2.start(testOfferLinux) // lastAuthorizedAt = 100, deadline = 160
     now = 155
-    auth2.markJobStarted()      // deadline must become 100 + 300 = 400 (NOT 155 + 300 = 455)
+    try auth2.markJobStarted()      // deadline must become 100 + 300 = 400 (NOT 155 + 300 = 455)
     now = 399
     try auth2.check()
     now = 400

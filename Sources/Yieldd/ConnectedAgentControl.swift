@@ -294,7 +294,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private var memory: RunnerMemoryAdmission?
     private var workers: [String: AgentWorkerStatus] = [:]
     private var lastError: AgentReportedError?
-    private var thermalObserver: (any NSObjectProtocol)?
+    private var policyObservers: [any NSObjectProtocol] = []
 
     convenience init(directory: URL, configuration: ConnectedAgentConfiguration? = nil,
                      usingBattery: @escaping @Sendable () -> Bool) {
@@ -347,12 +347,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
             }
         )
         if notificationName != nil {
-            thermalObserver = NotificationCenter.default.addObserver(
-                forName: ProcessInfo.thermalStateDidChangeNotification,
-                object: nil,
-                queue: nil
-            ) { [weak self] _ in
-                self?.reconcilePolicies()
+            for name in [ProcessInfo.thermalStateDidChangeNotification, .NSProcessInfoPowerStateDidChange, AgentPowerSource.statusDidChange] {
+                policyObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                    self?.reconcilePolicies(notifyAlways: true)
+                })
             }
         }
         lock.withLock {
@@ -362,8 +360,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     deinit {
         policyTimer?.cancel()
-        if let thermalObserver {
-            NotificationCenter.default.removeObserver(thermalObserver)
+        for observer in policyObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -501,6 +499,20 @@ final class ConnectedAgentControl: @unchecked Sendable {
         notifyStateChanged()
     }
 
+    func recordSlotFault(_ message: String, worker: String) {
+        lock.withLock { workers[worker]?.slotFault = String(message.prefix(2048)) }
+        notifyStateChanged()
+    }
+
+    func recordQuotaWarning(_ message: String, worker: String, runner: String) {
+        let changed = lock.withLock {
+            guard workers[worker]?.runner == runner else { return false }
+            workers[worker]?.quotaWarning = String(message.prefix(2048))
+            return true
+        }
+        if changed { notifyStateChanged() }
+    }
+
     func recordWorkflowRun(worker: String, runID: Int64) {
         guard runID > 0 else { return }
         let changed = lock.withLock { () -> Bool in
@@ -620,6 +632,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             assignments.remove(worker)
             workers[worker]?.phase = .idle
             workers[worker]?.runner = nil
+            workers[worker]?.quotaWarning = nil
             workers[worker]?.repository = nil
             workers[worker]?.jobStartedAt = nil
             workers[worker]?.workflowRunID = nil
@@ -678,7 +691,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 // Also confirm durability on retries after an agent restart.
                 try synchronizeRunnerState(batteryPolicyFile.deletingLastPathComponent())
             case "reclaim":
-                try setManualPauseUnlocked(enabled: true, until: parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) })
+                let until = parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } ?? pausedUntil
+                try setManualPauseUnlocked(enabled: true, until: until)
                 for id in assignments {
                     workers[id]?.reclaiming = true
                     let runner = workers[id]?.runner
@@ -690,7 +704,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 guard let worker = parsed.worker, let runner = parsed.runner, !runner.isEmpty else {
                     throw AgentControlError.invalidRequest
                 }
-                guard assignments.contains(worker), workers[worker]?.runner == runner else {
+                guard assignments.contains(worker), workers[worker]?.runner == runner, workers[worker]?.canStop == true else {
                     throw AgentControlError.rejected("That job is no longer running on \(worker).")
                 }
                 workers[worker]?.reclaiming = true
@@ -968,7 +982,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if sleepState.sleeping || sleepState.wakeHoldDownUntil != nil {
             reasons.append(.wakeHoldDown)
         }
-        if thermal.isSevere || (meetingMode && thermal == .fair && meetingModeCPUs <= 2) {
+        if thermal.isSevere {
             reasons.append(.thermal)
         }
         if workers.values.contains(where: { $0.reclaiming == true }) {
@@ -1145,6 +1159,7 @@ struct AgentReclaimCommand: ParsableCommand {
         try requireInstalledConnectedAgent()
         let request = AgentControlRequest(action: "reclaim", durationSeconds: minutes.map { TimeInterval($0) * 60 })
         let snapshot = try requestAgentControl(try request.encodedCommand())
+        if let until = snapshot.pausedUntil { print("Manual pause ends at \(until.formatted()).") }
         print("Reclaiming compute and paused new jobs. \(snapshot.activeAssignments) assignment(s) stopping.")
     }
 }
@@ -1154,7 +1169,7 @@ struct AgentResumeCommand: ParsableCommand {
     mutating func run() throws {
         try requireInstalledConnectedAgent()
         let status = try requestAgentControl("resume")
-        print(status.pausedByBattery == true ? "New jobs are paused on battery power." : "Resumed accepting new jobs.")
+        print(status.admissionSummary)
     }
 }
 
@@ -1176,11 +1191,12 @@ func requireInstalledConnectedAgent(in directory: URL? = nil) throws {
 func waitForAgentDrain(request: (String) throws -> AgentControlSnapshot, wait: () throws -> Void) throws {
     let initial = try request("pause")
     var snapshot = initial
-    while !snapshot.drained {
+    while true {
+        guard snapshot.manuallyPaused ?? snapshot.paused, snapshot.pausedUntil == nil, snapshot.instanceID == initial.instanceID,
+              snapshot.resumeGeneration == initial.resumeGeneration else { throw AgentControlError.drainInterrupted }
+        if snapshot.drained { return }
         try wait()
         snapshot = try request("status")
-        guard snapshot.paused, snapshot.instanceID == initial.instanceID,
-              snapshot.resumeGeneration == initial.resumeGeneration else { throw AgentControlError.drainInterrupted }
     }
 }
 
@@ -1191,7 +1207,7 @@ enum AgentControlError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notInstalled: "Pause, resume, drain, and reclaim require an installed connected agent."
-        case .drainInterrupted: "Drain interrupted because the agent restarted or connected assignments were resumed."
+        case .drainInterrupted: "Drain interrupted because the agent restarted or the indefinite pause changed."
         case .invalidRequest: "Unknown connected agent control request."
         case .invalidResponse: "The connected agent returned an unsupported control response."
         case .unavailable: "The connected agent is unavailable. Check its login-item registration and agent logs."

@@ -324,6 +324,20 @@ func drainDetectsResumePauseRaceAndAgentRestart(restart: Bool) throws {
 }
 
 @Test
+func timedPauseInterruptsDrainEvenIfCleanupJustFinished() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    fixture.control.markReady()
+    #expect(fixture.control.beginAssignment(worker: "linux-0"))
+    #expect(throws: AgentControlError.self) {
+        try waitForAgentDrain(request: fixture.control.request, wait: {
+            _ = try fixture.control.request(AgentControlRequest(action: "pause", durationSeconds: 60).encodedCommand())
+            fixture.control.finishAssignment(worker: "linux-0")
+        })
+    }
+}
+
+@Test
 func connectedControlRejectsMissingInstallationAndKeepsUnexpectedPauseMarkersSafe() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }

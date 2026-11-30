@@ -120,28 +120,7 @@ final class CompanionModel {
             }
             return "Agent unavailable"
         }
-        if snapshot.admissionReasons?.contains(.reclaiming) == true { return "Reclaiming compute…" }
-        if snapshot.admissionReasons?.contains(.thermal) == true { return "New jobs paused (thermal)" }
-        if snapshot.admissionReasons?.contains(.lowPowerMode) == true { return "New jobs paused (Low Power Mode)" }
-        if snapshot.admissionReasons?.contains(.drainingCharger) == true { return "New jobs paused (underpowered charger)" }
-        if snapshot.admissionReasons?.contains(.wakeHoldDown) == true { return "Stabilizing after wake…" }
-        if snapshot.pausedByBattery == true { return "New jobs paused on battery" }
-        if snapshot.paused {
-            if let until = snapshot.pausedUntil {
-                return "Paused until " + until.formatted(date: .omitted, time: .shortened)
-            }
-            return "New jobs paused"
-        }
-        if snapshot.meetingMode == true {
-            let cpus = snapshot.meetingModeCPUs ?? 2
-            return "Meeting mode · 1 Linux (\(cpus) vCPUs)"
-        }
-        switch snapshot.phase {
-        case .ready: return "Accepting new jobs"
-        case .starting: return "Agent starting"
-        case .recovering: return "Recovering runners"
-        case .stopping: return "Agent stopping"
-        }
+        return snapshot.admissionSummary
     }
 }
 
@@ -231,7 +210,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard let button = item?.button else { return }
         let workers = model.snapshot?.workers ?? []
         let running = model.runningCount
-        let issue = workers.contains { $0.connection == .retrying || $0.connection == .failed }
+        let issue = workers.contains { $0.slotFault != nil || $0.connection == .retrying || $0.connection == .failed }
         let symbol: String
         if issue || (model.snapshot == nil && !model.checking) { symbol = "exclamationmark.triangle" }
         else if model.snapshot?.paused == true { symbol = "pause.circle" }
@@ -305,14 +284,21 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 case .connected: nil
                 }
                 let showPhase = worker.phase != .idle || connection == nil
-                let activity = [showPhase ? phase : nil, worker.repository, connection].compactMap { $0 }
-                let activityText = activity.joined(separator: " · ")
-                row.subtitle = activityText
+                var activity: [String] = []
+                if worker.slotFault != nil {
+                    activity.append("Slot disabled")
+                } else {
+                    if showPhase { activity.append(phase) }
+                    if let connection { activity.append(connection) }
+                }
+                if let repository = worker.repository { activity.append(repository) }
+                if worker.quotaWarning != nil { activity.append("CPU quota unconfirmed") }
+                row.subtitle = activity.joined(separator: " · ")
                 row.setAccessibilityLabel([row.title, row.subtitle].compactMap { $0 }.joined(separator: ", "))
                 let details = NSMenu()
                 details.autoenablesItems = false
                 let contact = worker.lastContactAt.map { "Last contact " + $0.formatted(.relative(presentation: .named)) }
-                for line in [worker.runner, contact].compactMap({ $0 }) {
+                for line in [worker.runner, contact, worker.slotFault, worker.quotaWarning].compactMap({ $0 }) {
                     let info = NSMenuItem(title: line, action: nil, keyEquivalent: "")
                     info.isEnabled = false
                     details.addItem(info)
@@ -323,35 +309,37 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     openRun.representedObject = runURL
                     details.addItem(openRun)
                 }
-                if let runner = worker.runner, worker.phase != .idle, worker.reclaiming != true {
-                    let abort = command("Abort Job", #selector(abortWorkerJob(_:)))
+                if let runner = worker.runner, worker.canStop {
+                    let abort = command(worker.phase == .running ? "Abort Job" : "Stop Runner", #selector(abortWorkerJob(_:)))
                     abort.subtitle = "Stops this runner without pausing yieldd"
                     abort.representedObject = AbortJobTarget(worker: worker.id, runner: runner)
                     abort.isEnabled = !model.changing
                     details.addItem(abort)
                 }
                 let copy = command("Copy Runner Details", #selector(copyText(_:)))
-                copy.representedObject = [worker.id, activityText, worker.runner, worker.githubRunURL?.absoluteString, contact]
+                copy.representedObject = [worker.id, row.subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact]
                     .compactMap { $0 }.joined(separator: "\n")
                 details.addItem(copy)
                 row.submenu = details
                 menu.addItem(row)
             }
             menu.addItem(.separator())
-            if snapshot.activeAssignments > 0 {
-                let reclaim = command("Reclaim Compute Now", #selector(reclaimCompute))
-                reclaim.subtitle = "Pauses new jobs and stops \(snapshot.activeAssignments) active runner(s)"
-                reclaim.isEnabled = !model.changing
-                menu.addItem(reclaim)
-            }
             let manual = snapshot.manuallyPaused ?? snapshot.paused
-            let toggleTitle = manual ? (snapshot.pausedByBattery == true ? "Clear Manual Pause" : "Resume New Jobs") : "Pause New Jobs"
+            let hostBlocksAdmission = snapshot.admissionReasons?.contains { ![.manual, .timedPause, .meetingMode, .reclaiming].contains($0) } == true || snapshot.pausedByBattery == true
+            let toggleTitle = manual ? (hostBlocksAdmission ? "Clear Manual Pause" : "Resume New Jobs") : "Pause New Jobs"
             let toggle = command(toggleTitle, manual ? #selector(resumeJobs) : #selector(pauseJobs))
             if snapshot.pausedByBattery == true && !manual {
                 toggle.subtitle = "Stay paused when power is connected"
             }
             toggle.isEnabled = !model.changing
             menu.addItem(toggle)
+            let stoppable = snapshot.workers.filter(\.canStop)
+            if !stoppable.isEmpty {
+                let reclaim = command("Reclaim Compute Now", #selector(reclaimCompute))
+                reclaim.subtitle = "Pause new jobs and stop \(stoppable.count) active runner(s)"
+                reclaim.isEnabled = !model.changing
+                menu.addItem(reclaim)
+            }
             if !manual {
                 let timed = NSMenuItem(title: "Pause Temporarily", action: nil, keyEquivalent: "")
                 let timedMenu = NSMenu()
@@ -374,9 +362,16 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let inMeeting = snapshot.meetingMode == true
             let meetingItem = NSMenuItem(title: inMeeting ? "Meeting Mode (On)" : "Meeting Mode", action: nil, keyEquivalent: "")
             let cpus = snapshot.meetingModeCPUs ?? HostHardwareProfile.current.defaultMeetingModeCPUs
-            meetingItem.subtitle = inMeeting
-                ? "1 Linux slot (\(cpus) vCPUs), AC required\(snapshot.activeAssignments > 1 ? " · \(snapshot.activeAssignments) finishing" : "")"
-                : "Quiet cap: 1 Linux slot (\(cpus) vCPUs)"
+            if inMeeting {
+                var details = ["1 Linux slot (target \(cpus) vCPUs), AC required"]
+                if snapshot.activeAssignments > 1 || snapshot.workers.contains(where: { $0.platform == .macOS && $0.runner != nil }) {
+                    details.append("\(snapshot.activeAssignments) finishing")
+                }
+                if let until = snapshot.meetingModeUntil { details.append("until " + until.formatted(date: .omitted, time: .shortened)) }
+                meetingItem.subtitle = details.joined(separator: " · ")
+            } else {
+                meetingItem.subtitle = "1 Linux slot (target \(cpus) vCPUs)"
+            }
             let meetingMenu = NSMenu()
             meetingMenu.autoenablesItems = false
             if inMeeting {
@@ -460,14 +455,30 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @objc private func pause30Minutes() { sendRequest(AgentControlRequest(action: "pause", durationSeconds: 30 * 60)) }
     @objc private func pause1Hour() { sendRequest(AgentControlRequest(action: "pause", durationSeconds: 60 * 60)) }
     @objc private func resumeJobs() { send("resume") }
-    @objc private func reclaimCompute() { send("reclaim") }
+    @objc private func reclaimCompute() {
+        guard let workers = model.snapshot?.workers.filter(\.canStop), !workers.isEmpty,
+              confirmStop("Reclaim compute and stop active runners?", workers: workers) else { return }
+        send("reclaim")
+    }
+
+    private func confirmStop(_ title: String, workers: [AgentWorkerStatus]) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        let targets = workers.map { $0.repository ?? $0.id }.joined(separator: ", ")
+        alert.informativeText = "Work on \(targets) may be interrupted and need a manual rerun in GitHub."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Stop")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
     @objc private func allowOnBattery() { send("allow-on-battery") }
     @objc private func enableMeetingMode() { sendRequest(AgentControlRequest(action: "meeting-mode", enabled: true)) }
     @objc private func enableMeetingMode30m() { sendRequest(AgentControlRequest(action: "meeting-mode", durationSeconds: 30 * 60, enabled: true)) }
     @objc private func enableMeetingMode1h() { sendRequest(AgentControlRequest(action: "meeting-mode", durationSeconds: 60 * 60, enabled: true)) }
     @objc private func disableMeetingMode() { sendRequest(AgentControlRequest(action: "meeting-mode", enabled: false)) }
     @objc private func abortWorkerJob(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? AbortJobTarget else { return }
+        guard let target = item.representedObject as? AbortJobTarget,
+              let worker = model.snapshot?.workers.first(where: { $0.id == target.worker && $0.runner == target.runner }),
+              worker.canStop, confirmStop("Stop this runner?", workers: [worker]) else { return }
         sendRequest(AgentControlRequest(action: "abort-job", worker: target.worker, runner: target.runner))
     }
     @objc private func openURL(_ item: NSMenuItem) {

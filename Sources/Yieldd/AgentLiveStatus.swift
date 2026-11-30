@@ -55,6 +55,12 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
     var jobStartedAt: Date?
     var workflowRunID: Int64?
     var reclaiming: Bool?
+    var slotFault: String?
+    var quotaWarning: String?
+
+    var canStop: Bool {
+        runner != nil && reclaiming != true && [.provisioning, .waitingForJob, .running].contains(phase)
+    }
 
     var githubRunURL: URL? {
         guard let repository, let workflowRunID, workflowRunID > 0 else { return nil }
@@ -135,18 +141,7 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         }
         return lines.joined(separator: "\n")
     }
-    let admission: String
-    if status.pausedByBattery == true {
-        admission = status.manuallyPaused == true ? "paused manually and on battery" : "paused on battery"
-    } else if status.paused {
-        admission = "paused"
-    } else if status.meetingMode == true {
-        let cpus = status.meetingModeCPUs ?? 2
-        admission = status.ready ? "meeting mode (1 Linux slot, \(cpus) vCPUs)" : "admissions unavailable"
-    } else {
-        admission = status.ready ? "accepting assignments" : "admissions unavailable"
-    }
-    lines.append("Service: \(status.phase.rawValue), \(admission)")
+    lines.append("Service: \(status.phase.rawValue), \(status.admissionSummary)")
     if let server = status.server { lines.append("Coordinator: \(server)") }
     if let deviceID = status.deviceID { lines.append("Device: \(deviceID)") }
     lines.append("Active assignments or cleanup: \(status.activeAssignments)")
@@ -170,8 +165,40 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         if let runner = worker.runner { line += ", \(runner)" }
         if let runURL = worker.githubRunURL { line += ", run \(runURL.absoluteString)" }
         if let contact = worker.lastContactAt { line += ", last contact \(contact.formatted(.iso8601))" }
+        if let fault = worker.slotFault { line += ", \(fault)" }
+        if let warning = worker.quotaWarning { line += ", \(warning)" }
         lines.append(line)
     }
     if let error = status.lastError { lines.append("Last error (\(error.occurredAt.formatted(.iso8601))): \(error.message)") }
     return lines.joined(separator: "\n")
+}
+
+extension AgentControlSnapshot {
+    var admissionSummary: String {
+        let reasons = (admissionReasons ?? []).compactMap { reason -> String? in
+            switch reason {
+            case .battery: meetingMode == true ? "Meeting Mode requires AC power" : "on battery"
+            case .unknownPower: "power source unknown"
+            case .darkWake: "dark wake"
+            case .thermal: "thermal pressure"
+            case .lowPowerMode: "Low Power Mode"
+            case .wakeHoldDown: "stabilizing after wake"
+            case .drainingCharger: "battery draining on AC"
+            case .timedPause: pausedUntil.map { "until " + $0.formatted(date: .omitted, time: .shortened) }
+            case .manual, .meetingMode, .reclaiming: nil
+            }
+        }
+        if paused {
+            if !reasons.isEmpty { return "New jobs paused (\(reasons.joined(separator: ", ")))" }
+            return pausedByBattery == true ? "New jobs paused on battery" : "New jobs paused"
+        }
+        switch phase {
+        case .ready:
+            if meetingMode == true { return "Meeting mode · 1 Linux (target \(meetingModeCPUs ?? 2) vCPUs)" }
+            return "Accepting new jobs"
+        case .starting: return "Agent starting"
+        case .recovering: return "Recovering runners"
+        case .stopping: return "Agent stopping"
+        }
+    }
 }

@@ -18,10 +18,13 @@ struct HostPowerStatus: Codable, Equatable, Sendable {
 }
 
 final class AgentPowerSource: Sendable {
+    static let statusDidChange = Notification.Name("dev.yieldd.agent.powerChanged")
+
     static let system = AgentPowerSource(
         notifications: [kIOPSNotifyPowerSource, kIOPSNotifyTimeRemaining],
         refreshTTL: 10,
         observeLowPowerMode: true,
+        onStatusChange: { NotificationCenter.default.post(name: statusDidChange, object: nil) },
         readStatus: readSystemPowerStatus
     )
 
@@ -53,6 +56,7 @@ final class AgentPowerSource: Sendable {
          refreshTTL: TimeInterval? = 10,
          observeLowPowerMode: Bool = false,
          currentTime: @escaping @Sendable () -> TimeInterval = continuousMonotonicSeconds,
+         onStatusChange: @escaping @Sendable () -> Void = {},
          readStatus: @escaping @Sendable () -> HostPowerStatus) {
         self.readStatus = readStatus
         self.refreshTTL = refreshTTL
@@ -60,16 +64,18 @@ final class AgentPowerSource: Sendable {
         self.currentTime = currentTime
         state = OSAllocatedUnfairLock(initialState: CachedState(status: .unknown, updatedAt: -.infinity))
         let queue = DispatchQueue(label: "dev.yieldd.agent.power")
-        let refreshCache: @Sendable () -> Void = { [state, readStatus, currentTime] in
-            let current = readStatus()
-            let now = currentTime()
-            state.withLock { $0 = CachedState(status: current, updatedAt: now) }
+        let refreshCache: @Sendable () -> Void = { [refreshLock, state, readStatus, currentTime] in
+            refreshLock.withLock {
+                let current = readStatus()
+                state.withLock { $0 = CachedState(status: current, updatedAt: currentTime()) }
+            }
         }
         var registered: [Int32] = []
         for name in notifications {
             var registration: Int32 = 0
             let result = notify_register_dispatch(name, &registration, queue) { _ in
                 refreshCache()
+                onStatusChange()
             }
             if result == NOTIFY_STATUS_OK {
                 registered.append(registration)

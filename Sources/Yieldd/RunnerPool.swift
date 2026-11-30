@@ -96,6 +96,12 @@ final class RunnerPoolStop: @unchecked Sendable {
         condition.withLock { stopDeadline }
     }
 
+    func waitUntilRequested() {
+        condition.withLock {
+            while !requested { condition.wait() }
+        }
+    }
+
     func wait(for interval: TimeInterval) throws {
         precondition(interval.isFinite && interval >= 0)
         let deadline = continuousMonotonicSeconds() + interval

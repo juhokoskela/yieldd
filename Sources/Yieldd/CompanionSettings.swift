@@ -40,14 +40,14 @@ struct CompanionSettings: View {
                     .frame(width: 150)
                     .disabled(model.snapshot == nil || model.changing)
                 }
-                Text("Caps Meeting Mode to 1 Linux runner on AC power. macOS jobs use hosted overflow.")
+                Text("Meeting Mode admits one Linux runner on AC power. macOS jobs use configured hosted overflow or wait for local capacity.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 if model.snapshot?.meetingMode == true,
                    let configured = model.snapshot?.meetingModeConfiguredCPUs,
                    let effective = model.snapshot?.meetingModeCPUs,
                    effective < configured {
-                    Text("Thermally capped to \(effective) vCPUs until the Mac cools down.")
+                    Text("Thermal target is \(effective) vCPUs until the Mac cools down.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
