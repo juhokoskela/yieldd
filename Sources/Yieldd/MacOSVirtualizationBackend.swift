@@ -209,20 +209,22 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
         )
     }
 
-    func destroy(_ id: RunnerID) throws {
+    func destroy(_ id: RunnerID) throws { try destroy(id, guestRemoved: {}) }
+
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
         try lock.withLock {
             // Validate paths even when no in-memory VM survived.
             _ = try clones.bundleURL(for: id)
-            try destroyLocked(id)
+            try destroyLocked(id, guestRemoved: guestRemoved)
         }
     }
 
-    private func destroyLocked(_ id: RunnerID) throws {
+    private func destroyLocked(_ id: RunnerID, guestRemoved: () -> Void = {}) throws {
         var failures: [RunnerSessionCleanupFailure] = []
         if let guest = stateLock.withLock({ guests[id] }) {
             var machineStopped = true
             // Revoke networking even when the VM cannot stop. Still attempt both
-            // operations; retain ownership and capacity until both have succeeded.
+            // operations and retain the journal until all cleanup succeeds.
             do { try guest.relay.stop(deadline: maximumExecutionDeadline()) }
             catch { failures.append(.init(step: .network, error: error)) }
             if let machine = guest.machine {
@@ -235,6 +237,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                     failures.append(.init(step: .machine, error: error))
                 }
             }
+            if machineStopped { guestRemoved() }
             if !machineStopped || guest.relay.isRunning {
                 if failures.count == 1 && failures[0].step == .machine { throw failures[0].error }
                 throw RunnerSessionError.cleanupFailed(failures)
@@ -242,6 +245,8 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
             if failures.isEmpty {
                 stateLock.withLock { _ = guests.removeValue(forKey: id) }
             }
+        } else {
+            guestRemoved()
         }
         do {
             try loadStorage()?.validatePath(clones.rootURL)

@@ -43,7 +43,11 @@ func macOSStorageLossStopsVMButRetainsCleanupObligation() throws {
     )
     try backend.create(id: macOSBackendID, memory: .full)
     unavailable = true
-    #expect(throws: RunnerStorageError.volumeUnavailable(path: "/Volumes/Guest")) { try backend.destroy(macOSBackendID) }
+    var released = false
+    #expect(throws: RunnerStorageError.volumeUnavailable(path: "/Volumes/Guest")) {
+        try backend.destroy(macOSBackendID) { released = true }
+    }
+    #expect(released)
     #expect(machine.stopCount == 1)
     #expect(try !fixture.cloneRootContents().isEmpty)
     unavailable = false
