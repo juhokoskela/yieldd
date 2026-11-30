@@ -45,9 +45,21 @@ func (s *coordinatorLoop) run() error {
 		var expired <-chan time.Time
 
 		deadline := s.worker.demandRetryAt
+		var fenceDeadline time.Time
+		for _, when := range s.worker.fenceRetryAt {
+			if fenceDeadline.IsZero() || when.Before(fenceDeadline) {
+				fenceDeadline = when
+			}
+		}
+		if !fenceDeadline.IsZero() && (deadline.IsZero() || fenceDeadline.Before(deadline)) {
+			deadline = fenceDeadline
+		}
 		retryPending := false
 		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
 			deadline = s.worker.verificationRetryAt
+		}
+		if !s.worker.hostedBackoffUntil.IsZero() && (deadline.IsZero() || s.worker.hostedBackoffUntil.Before(deadline)) {
+			deadline = s.worker.hostedBackoffUntil
 		}
 		protectDevices := s.protectColdDevices()
 		for _, l := range s.worker.state.Leases {
@@ -63,6 +75,9 @@ func (s *coordinatorLoop) run() error {
 				continue
 			}
 			if l.Local == nil {
+				continue
+			}
+			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
 			}
 			if l.Local.Phase == localAccepted || (s.worker.demandRetryAt.IsZero() && (l.Local.Phase == localDeclined || (s.demandObserved && l.Local.Phase == localOffered))) {
@@ -136,6 +151,15 @@ func (s *coordinatorLoop) redrive() error {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
+	if !time.Now().Before(s.worker.hostedBackoffUntil) {
+		s.worker.hostedBackoffUntil = time.Time{}
+	}
+	for name, when := range s.worker.fenceRetryAt {
+		if !time.Now().Before(when) {
+			delete(s.worker.fenceRetryAt, name)
+			s.worker.refreshDemand = true
+		}
+	}
 	if s.protectColdDevices() {
 		for _, name := range s.worker.names() {
 			a := s.worker.assigned(name)
@@ -143,11 +167,18 @@ func (s *coordinatorLoop) redrive() error {
 			if l.Local == nil || !(l.CleanupIntent || ((l.Local.Phase == localAccepted || l.Local.Phase == localDeclined) && l.Local.expired())) {
 				continue
 			}
+			if l.CleanupIntent && time.Now().Before(s.worker.hostedCleanupRetry[name]) {
+				continue
+			}
 			if _, err := a.reconcile(ctx, true); err != nil {
 				if isJournalWrite(err) || onlyCancellation(err) {
 					return err
 				}
+				s.worker.scheduleRetryAfterLocalCleanup(ctx, name, err)
 				s.worker.logger.Warn("Local cleanup retained during session setup", "runner", name, "error", err)
+			}
+			if ctx.Err() != nil {
+				return s.ctx.Err()
 			}
 		}
 		return nil

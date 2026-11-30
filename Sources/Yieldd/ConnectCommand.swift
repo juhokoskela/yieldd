@@ -1,5 +1,7 @@
 import ArgumentParser
 import Foundation
+import os
+import Virtualization
 
 enum ConnectedPlatform: String, ExpressibleByArgument, Sendable {
     case linux, macos
@@ -60,7 +62,21 @@ func runConnectedService(
     resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
     output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil
 ) throws {
-    try MacOSVirtualMachineLifecycle.requireSupportedHost()
+    try runConnectedService(
+        server: serverURL, deviceID: deviceID, loadToken: { token }, platforms: platforms, template: template,
+        confirmation: confirmation, stop: stop, stateDirectory: stateDirectory,
+        resolveContainer: resolveContainer, output: output, control: control
+    )
+}
+
+func runConnectedService(
+    server serverURL: URL, deviceID: String, loadToken: () throws -> String, platforms: [RunnerPlatform], template: URL?,
+    confirmation: String? = nil, stop: RunnerPoolStop, stateDirectory: URL? = nil,
+    resolveContainer: () throws -> URL = { try ExecutableLocator().locate("container") },
+    output: RunnerServiceOutput = .terminal, control: ConnectedAgentControl? = nil,
+    requireSupportedHost: () throws -> Void = MacOSVirtualMachineLifecycle.requireSupportedHost
+) throws {
+    try requireSupportedHost()
     try withRunnerOwnership(in: stateDirectory, connected: true) { leaseStore in
         if let installed = try ConnectedAgentStore(directory: leaseStore.directory).load() {
             try installed.requireIdentity(server: serverURL, deviceID: deviceID)
@@ -70,11 +86,15 @@ func runConnectedService(
         }
         let directory = leaseStore.directory
         let ownershipDescriptor = leaseStore.ownershipDescriptor
-        // Recover every persisted platform, even if it is no longer enabled.
-        // macOS recovery removes abandoned clones without requiring the template.
-        try recoverConnectedPlatforms(directory: directory, server: serverURL, deviceID: deviceID,
-                                      token: token, confirmation: confirmation, stop: stop,
-                                      resolveContainer: resolveContainer, output: output, control: control)
+        // Single-pass startup recovery: destroys any orphaned local guests while holding runner
+        // ownership BEFORE calling loadToken() so a locked Keychain cannot leave an abandoned
+        // guest burning CPU, then loads credentials and finishes remote acknowledgements.
+        // Recovers every persisted platform even if it is no longer enabled.
+        let token = try recoverConnectedPlatforms(
+            directory: directory, server: serverURL, deviceID: deviceID,
+            loadToken: loadToken, confirmation: confirmation, stop: stop,
+            resolveContainer: resolveContainer, output: output, control: control
+        )
         control?.starting()
         if confirmation != nil {
             output.info("Local guest destroyed and connected journal cleared after operator-confirmed registration removal.")
@@ -87,50 +107,97 @@ func runConnectedService(
         try storage.validate(stateDirectory: directory, executor: startupExecutor)
         try RunnerNetwork.requireRelay()
         let memory = RunnerMemoryAdmission()
-        for platform in platforms { try memory.validateCapacity(reserving: platform.memoryReservationBytes) }
-        if let template {
-            try storage.validateMacOS(template: template, clones: storage.clonesURL)
-            try MacOSVirtualizationBackend.validateTemplate(at: template)
-            try VirtualizationEntitlement.requireCurrentProcess()
-        }
         let cachePolicy = try loadJobCachePolicy(in: directory)
         let backends = try platforms.map { platform -> RunnerSlotBackend in
-            switch platform {
-            case .linux:
-                let container = try resolveContainer()
-                try AppleContainerBackend.requireNetworkSupport(containerURL: container, executor: startupExecutor)
-                try AppleContainerSystem(containerURL: container, executor: startupExecutor, stateDirectory: directory).start()
-                try storage.validateContainer(containerExecutable: container, executor: startupExecutor)
-                return .linux(containerURL: container)
-            case .macOS:
-                guard let template else { throw ValidationError("A macOS worker requires a template.") }
-                return .macOS(templateURL: template)
+            do {
+                try memory.validateCapacity(reserving: platform.memoryReservationBytes)
+                switch platform {
+                case .linux:
+                    let container = try resolveContainer()
+                    return .linux(containerURL: container)
+                case .macOS:
+                    guard let template else { throw ValidationError("A macOS worker requires a template.") }
+                    try storage.validateMacOS(template: template, clones: storage.clonesURL)
+                    try MacOSVirtualizationBackend.validateTemplate(at: template)
+                    try VirtualizationEntitlement.requireCurrentProcess()
+                    return .macOS(templateURL: template)
+                }
+            } catch where !isCancellation(error) {
+                return .unavailable(platform, reason: "Repair the platform configuration and restart yieldd. " + describeError(error))
             }
         }
         let slots = connectedWorkers(backends: backends, memory: memory) { platform, count in
             output.info("Offering up to \(count) \(platform.rawValue) workers. All platforms compete for the same memory budget; idle workers reserve no RAM.")
         }
-        let archiveService = try cachePolicy.map { policy in
-            try ArchiveCacheService.start(storage: storage, stateDirectory: directory,
-                policy: policy, ownershipDescriptor: ownershipDescriptor, stop: stop)
+        let archiveService: ArchiveCacheService?
+        if let policy = cachePolicy {
+            do {
+                archiveService = try ArchiveCacheService.start(storage: storage, stateDirectory: directory,
+                    policy: policy, ownershipDescriptor: ownershipDescriptor, stop: stop)
+            } catch {
+                let message = "Local archive cache unavailable; continuing without local cache: \(describeError(error))"
+                output.warning(message)
+                control?.recordError(message)
+                archiveService = nil
+            }
+        } else {
+            archiveService = nil
         }
         defer { archiveService?.stop() }
         let cacheSocket = archiveService?.socketURL
+        let sleepCoordinator = control?.sleepCoordinator ?? ConnectedSleepCoordinator()
+        let powerMonitor = SystemPowerMonitor(
+            onWillSleep: { sleepCoordinator.handleSystemWillSleep() },
+            onDidWake: { sleepCoordinator.handleSystemDidWake() }
+        )
+        guard powerMonitor.start() else {
+            throw SystemPowerMonitorError.registrationFailed
+        }
+        defer { powerMonitor.stop() }
         control?.configure(workers: slots, memory: memory)
         control?.markReady()
         if control?.isPaused == true { output.info("Connected agent is paused. New jobs will wait until admission resumes.") }
+        let linuxSetup = ConnectedLinuxSetup()
         try RunnerPool(stop: stop).run(slots: slots) { worker, stop in
             let workerID = worker.id
             let platform = worker.backend.platform
             let client = ConnectedHTTPClient(server: serverURL, deviceID: deviceID, token: token,
                                              platform: platform, slot: worker.slot, checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline,
                 connectionChanged: { state, error in control?.connection(worker: workerID, state: state, error: error) })
-            let authorization = ConnectedExecutionAuthorization(renew: client.renew, checkCancellation: stop.check)
+            let authorization = ConnectedExecutionAuthorization(
+                renewWithMetadata: client.renewWithMetadata,
+                checkCancellation: stop.check,
+                initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace,
+                onWorkflowRunID: { control?.recordWorkflowRun(worker: workerID, runID: $0) }
+            )
             let executor = ProcessExecutor(checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline)
             let network = try RunnerNetwork(stateDirectory: directory, platform: platform, cacheSocket: cacheSocket)
-            let backend: any RunnerBackend
+            let backend: any RunnerBackend & Sendable
             switch worker.backend {
+            case let .unavailable(_, reason):
+                control?.recordSlotFault(reason, worker: workerID)
+                output.warning("\(workerID) disabled. \(reason)")
+                stop.waitUntilRequested()
+                return
             case let .linux(containerURL):
+                do {
+                    try linuxSetup.prepare(wait: stop.wait, retrying: { error in
+                        let message = "Waiting for Container: " + describeError(error)
+                        output.warning(message)
+                        control?.recordError(message)
+                    }) {
+                        let bootstrap = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+                        try AppleContainerBackend.requireNetworkSupport(containerURL: containerURL, executor: bootstrap)
+                        try AppleContainerSystem(containerURL: containerURL, executor: bootstrap, stateDirectory: directory).start()
+                        try storage.validateContainer(containerExecutable: containerURL, executor: bootstrap)
+                    }
+                } catch where !isCancellation(error) {
+                    let message = "Repair the Linux configuration and restart yieldd. " + describeError(error)
+                    control?.recordSlotFault(message, worker: workerID)
+                    output.warning(message)
+                    stop.waitUntilRequested()
+                    return
+                }
                 backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
                     checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline,
@@ -141,40 +208,207 @@ func runConnectedService(
                     executor: executor, network: network, checkCancellation: authorization.check, wait: stop.wait,
                     maximumExecutionDeadline: stop.executionDeadline)
             }
-            let runner = ConnectedRunner(backend: backend, store: ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot),
+            let store = ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot)
+            let activeRunnerID = OSAllocatedUnfairLock<RunnerID?>(initialState: nil)
+            var faults = ConnectedSlotFailures()
+            let runner = ConnectedRunner(backend: backend, store: store,
                 server: serverURL.absoluteString, deviceID: deviceID, accept: client.accept, complete: client.complete,
                 authorization: authorization, wait: stop.wait, localCache: cacheSocket != nil,
                 stateChanged: {
+                    if case .jobStarted = $0 { faults = ConnectedSlotFailures() }
                     control?.session(worker: workerID, state: $0)
                     reportRunnerServiceState($0, output: output)
+                },
+                initialLinuxCPUs: { control?.effectiveLinuxCPUs ?? AppleContainerBackend.virtualCPUs },
+                onWarning: { message in
+                    output.warning(message)
+                    if let id = activeRunnerID.withLock({ $0 }) {
+                        control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                    }
                 })
-            try runConnectedClient(checkCancellation: stop.check, recover: {
-                control?.update(worker: workerID, phase: .recovering)
-                try runner.recover()
-                output.info("Connected \(platform.rawValue) ARM64 slot \(worker.slot) ready. Idle polling reserves no RAM and starts no guest.")
-            }, acquire: {
-                try memory.tryAcquire(reserving: platform.memoryReservationBytes)
-            }, release: memory.release, prepareToPoll: {
-                try archiveService?.ensureRunning()
-            }, poll: {
-                control?.update(worker: workerID, phase: .idle)
-                return try client.poll()
-            }, decline: client.decline, run: { offer, allocation, release in
-                control?.assign(worker: workerID, offer: offer)
-                output.info("Accepting local \(platform.rawValue) runner \(offer.runner) for \(offer.repository).")
-                try runner.run(offer, memory: allocation, releaseCapacity: release)
-            }, wait: stop.wait, retrying: { error in
-                output.info("Retrying \(platform.rawValue) slot \(worker.slot) in five seconds: \(describeError(error))")
-            }, available: {
-                memory.isAvailable(reserving: platform.memoryReservationBytes)
-            }, blocked: {
-                control?.update(worker: workerID, phase: .waitingForMemory)
-                output.info("Waiting for host memory for \(platform.rawValue). Local capacity is not being advertised; hosted fallback remains available.")
-            }, paused: { control?.isPaused ?? false }, beginAssignment: {
-                control?.beginAssignment(worker: workerID) ?? true
-            }, finishAssignment: {
-                control?.finishAssignment(worker: workerID)
-            })
+            runner.onQuotaApplied = {
+                if let id = activeRunnerID.withLock({ $0 }) {
+                    control?.recordQuotaWarning(nil, worker: workerID, runner: id.value)
+                }
+            }
+            let quotaLock = runner.quotaLock
+            let slotHandler = AgentSlotControlHandler(
+                abort: { reason, expected in authorization.abort(reason: reason, expectedRunner: expected) },
+                severNetwork: { deadline in
+                    if let id = activeRunnerID.withLock({ $0 }) {
+                        backend.severNetwork(id, deadline: deadline)
+                    }
+                },
+                applyCPUQuota: { expectedRunner, resolveCPUs in
+                    quotaLock.withLock {
+                        guard let id = activeRunnerID.withLock({ $0 }) else { return }
+                        if let expectedRunner, id.value != expectedRunner { return }
+                        do {
+                            var requested = false
+                            try backend.applyResolvedCPUQuota({
+                                let target = resolveCPUs()
+                                requested = target != nil
+                                return target
+                            }, on: id)
+                            if requested { control?.recordQuotaWarning(nil, worker: workerID, runner: id.value) }
+                        } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
+                            let message = "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
+                            output.warning(message)
+                            control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                        } catch AppleContainerBackendError.notReady {
+                            // Guest has not finished booting yet; startup will apply the latest quota under quotaLock.
+                        } catch {
+                            let message = "Failed to apply Linux CPU quota for \(id.value): \(describeError(error))"
+                            output.warning(message)
+                            control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                        }
+                    }
+                }
+            )
+            sleepCoordinator.register(worker: workerID, handler: slotHandler)
+            defer { sleepCoordinator.unregister(worker: workerID) }
+            let slotReservation = ConnectedSlotReservation()
+            var platformBackoff: TimeInterval = 5
+            var quarantined = false
+            func quarantine(for error: any Error, duringAssignment: Bool) {
+                guard !quarantined, !isFatalConnectedServiceError(error),
+                      faults.shouldQuarantine(error, attemptingAssignment: duringAssignment) else { return }
+                quarantined = true
+                let message = "Slot disabled. Repair the reported fault and restart yieldd. " + describeError(error)
+                control?.recordSlotFault(message, worker: workerID)
+                output.warning("\(workerID): \(message)")
+            }
+            runner.preStartFailed = { quarantine(for: $0, duringAssignment: true) }
+            while true {
+                try stop.check()
+                do {
+                    try runConnectedClient(checkCancellation: stop.check, recover: {
+                        control?.update(worker: workerID, phase: .recovering)
+                        try runner.recover { slotReservation.release(using: memory.release) }
+                        if !quarantined {
+                            output.info("Connected \(platform.rawValue) ARM64 slot \(worker.slot) ready. Idle polling reserves no RAM and starts no guest.")
+                        }
+                    }, acquire: {
+                        try memory.tryAcquire(reserving: platform.memoryReservationBytes)
+                    }, release: memory.release, prepareToPoll: {
+                        try archiveService?.ensureRunning()
+                    }, poll: {
+                        control?.update(worker: workerID, phase: .idle)
+                        do {
+                            let offer = try client.poll()
+                            if offer == nil { platformBackoff = 5 }
+                            return offer
+                        } catch {
+                            quarantine(for: error, duringAssignment: false)
+                            throw error
+                        }
+                    }, decline: client.decline, run: { offer, allocation, release in
+                        output.info("Accepting local \(platform.rawValue) runner \(offer.runner) for \(offer.repository).")
+                        try runner.run(offer, memory: allocation, releaseCapacity: release)
+                        platformBackoff = 5
+                    }, wait: stop.wait, retrying: { error in
+                        output.info("Retrying \(platform.rawValue) slot \(worker.slot) in five seconds: \(describeError(error))")
+                    }, available: {
+                        memory.isAvailable(reserving: platform.memoryReservationBytes)
+                    }, blocked: {
+                        control?.update(worker: workerID, phase: .waitingForMemory)
+                        output.info("Waiting for host memory for \(platform.rawValue). Local capacity is not being advertised; hosted fallback remains available.")
+                    }, paused: {
+                        if let control { return !control.canPoll(platform: platform) }
+                        return sleepCoordinator.isPausedForWake() || SystemPowerMonitor.isDarkWake()
+                    }, beginOfferAssignment: { offer in
+                        // Register the runner UUID and authorization target BEFORE exposing the slot
+                        // as active so a concurrent sleep or reclaim can never be dropped.
+                        let id = RunnerID(value: offer.runner)
+                        activeRunnerID.withLock { $0 = id }
+                        authorization.prepare(runner: offer.runner)
+                        let admitted: Bool
+                        if let control {
+                            admitted = control.beginAssignment(worker: workerID, platform: platform, offer: offer)
+                        } else {
+                            admitted = !SystemPowerMonitor.isDarkWake() && sleepCoordinator.beginAssignment()
+                        }
+                        if !admitted {
+                            authorization.stop()
+                            activeRunnerID.withLock { $0 = nil }
+                        }
+                        return admitted
+                    }, finishAssignment: {
+                        authorization.stop()
+                        activeRunnerID.withLock { $0 = nil }
+                        control?.finishAssignment(worker: workerID)
+                        if quarantined { stop.waitUntilRequested() }
+                    }, slotReservation: slotReservation)
+                    return
+                } catch where isCancellation(error) {
+                    throw error
+                } catch where isFatalConnectedServiceError(error) {
+                    throw error
+                } catch {
+                    // Contain platform/pre-start errors (e.g., macOS 2-VM limit) to this slot
+                    // instead of tearing down healthy sibling slots across the pool.
+                    // Release capacity only when store.load() succeeds and confirms no persisted lease.
+                    do {
+                        if try store.load() == nil {
+                            slotReservation.release(using: memory.release)
+                            authorization.stop()
+                            activeRunnerID.withLock { $0 = nil }
+                            control?.finishAssignment(worker: workerID)
+                            if quarantined {
+                                stop.waitUntilRequested()
+                                continue
+                            }
+                        }
+                    } catch {}
+                    let action = quarantined ? "Retrying cleanup for disabled" : "Retrying"
+                    let message = "\(action) \(platform.rawValue) slot \(worker.slot) in \(Int(platformBackoff))s after error: \(describeError(error))"
+                    output.warning(message)
+                    control?.recordError(message)
+                    try stop.wait(for: platformBackoff)
+                    platformBackoff = min(60, platformBackoff * 2)
+                }
+            }
+        }
+    }
+}
+
+// Linux workers share the same Container service. One worker starts and validates it
+// while the other Linux workers wait. macOS workers can already run assignments.
+final class ConnectedLinuxSetup: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, any Error>?
+
+    func prepare(wait: (TimeInterval) throws -> Void, retrying: (any Error) -> Void, start: () throws -> Void) throws {
+        try lock.withLock {
+            if let result { return try result.get() }
+            var delay: TimeInterval = 5
+            var startRejections = 0
+            while true {
+                do {
+                    try start()
+                    result = .success(())
+                    return
+                } catch {
+                    let retry: Bool
+                    switch error {
+                    case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable, ProcessExecutionError.timedOut:
+                        startRejections = 0
+                        retry = true
+                    case let ProcessExecutionError.nonZeroExit(request, _) where request.arguments.starts(with: ["system", "start"]):
+                        startRejections += 1
+                        retry = startRejections < 3
+                    default:
+                        retry = false
+                    }
+                    guard retry else {
+                        result = .failure(error)
+                        throw error
+                    }
+                    retrying(error)
+                    try wait(delay)
+                    delay = min(60, delay * 2)
+                }
+            }
         }
     }
 }
@@ -193,7 +427,68 @@ func connectedWorkers(backends: [RunnerSlotBackend], memory: RunnerMemoryAdmissi
                       report: (RunnerPlatform, Int) -> Void) -> [ConnectedWorker] {
     backends.flatMap { backend in
         let count = memory.connectedWorkerCount(for: backend.platform)
+        if case .unavailable = backend { return [ConnectedWorker(backend: backend, slot: 0)] }
         report(backend.platform, count)
         return (0..<count).map { ConnectedWorker(backend: backend, slot: $0) }
+    }
+}
+
+private func isFatalConnectedServiceError(_ error: any Error) -> Bool {
+    if case let RunnerSessionError.operationAndCleanupFailed(operation, cleanup) = error {
+        return isFatalConnectedServiceError(operation) || cleanup.contains { isFatalConnectedServiceError($0.error) }
+    }
+    if let connected = error as? ConnectedRunnerError {
+        switch connected {
+        case .previousVersionState, .invalidState, .invalidToken, .identityChanged, .registrationReconciliationRequired,
+             .confirmationMismatch, .http(401, _, _), .http(403, _, _):
+            return true
+        default:
+            return false
+        }
+    }
+    return false
+}
+
+struct ConnectedSlotFailures {
+    private var consecutive = 0
+
+    mutating func shouldQuarantine(_ error: any Error, attemptingAssignment: Bool) -> Bool {
+        if case let RunnerSessionError.operationAndCleanupFailed(operation, _) = error {
+            return shouldQuarantine(operation, attemptingAssignment: attemptingAssignment)
+        }
+        if !attemptingAssignment {
+            if case ConnectedRunnerError.invalidOffer = error { return true }
+            // Malformed HTTP responses can originate at a shared proxy. Keep retrying
+            // the poll unless validation identifies a specific invalid offer.
+            return false
+        }
+        switch error {
+        case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
+             RunnerSessionError.cleanupFailed, ConnectedRunnerError.invalidResponse, ConnectedRunnerError.responseTooLarge, is CancellationError:
+            return false
+        case let MacOSVirtualizationProbeError.virtualMachineFailed(cause),
+             let MacOSVirtualizationProbeError.operationAndCleanupFailed(cause, _):
+            return shouldQuarantine(cause, attemptingAssignment: attemptingAssignment)
+        case ConnectedRunnerError.invalidOffer, ConnectedRunnerError.invalidJIT,
+             is DecodingError, RunnerGuestProtocolError.incompatible, RunnerGuestProtocolError.incompatibleCache,
+             is RunnerStorageError, RunnerAssignmentError.invalidStatus,
+             AppleContainerBackendError.unsupportedCLI, AppleContainerBackendError.unsupportedConfiguration, AppleContainerBackendError.invalidInspection,
+             MacOSVirtualizationProbeError.unsupportedHardwareModel, MacOSVirtualizationProbeError.invalidHardwareModel,
+             MacOSVirtualizationProbeError.cloneRequiresSameVolume, MacOSVirtualizationProbeError.cloneUnsupported:
+            return true
+        case RunnerAssignmentError.pickupTimedOut, RunnerAssignmentError.exitedWithoutJob:
+            consecutive = 0
+            return false
+        case is ConnectedExecutionError:
+            return false
+        case let error as VZError where error.code == .virtualMachineLimitExceeded:
+            return false
+        case let error as ConnectedRunnerError:
+            return error.httpStatus.map { (400..<500).contains($0) && !isTransientConnectedFailure(error) && $0 != 410 } ?? false
+        default:
+            guard !isContainedConnectedFailure(error), !isTransientConnectedFailure(error) else { return false }
+            consecutive += 1
+            return consecutive >= 3
+        }
     }
 }

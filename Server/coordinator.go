@@ -35,8 +35,10 @@ type bootstrapAPI interface {
 
 const (
 	maximumAssignments            = 16
+	maximumLeases                 = maximumAssignments * 2
 	defaultMaxFallbackRunners     = 1
 	verificationMaximumRetryDelay = time.Minute
+	hostedMaximumBackoffDelay     = 10 * time.Minute
 )
 
 var bootstrapIdentityMismatch = errors.New("bootstrap run identity does not match its lease")
@@ -58,7 +60,13 @@ type coordinator struct {
 	verificationRetryDelay time.Duration
 	maxFallbackRunners     int
 	demandRetryAt          time.Time
+	fenceRetryAt           map[string]time.Time
+	fenceBlockedOffer      string
 	hostedCleanupRetry     map[string]time.Time
+	localCleanupDelay      map[string]time.Duration
+	hostedBackoffUntil     time.Time
+	hostedBackoffDelay     time.Duration
+	busyConfirmedAt        map[string]time.Time
 }
 
 type assignment struct {
@@ -113,6 +121,58 @@ func (c *coordinator) hasIssuedLocal() bool {
 	return false
 }
 
+func (l *lease) countsAsSupply() bool {
+	if l == nil {
+		return false
+	}
+	if l.CleanupIntent {
+		// Until completion or fencing is confirmed, an issued runner may account
+		// for one assigned job even if its start event has not arrived yet.
+		return l.Local != nil && l.Local.Phase == localIssued && !l.Local.JobCompleted && !l.Local.Fenced
+	}
+	if local := l.Local; local != nil && local.Phase == localIssued {
+		return !local.retired()
+	}
+	return true
+}
+
+func (c *coordinator) supplyCount() int {
+	count := 0
+	for _, l := range c.state.Leases {
+		if l.countsAsSupply() {
+			count++
+		}
+	}
+	return count
+}
+
+func (c *coordinator) hostedBackoffActive() bool {
+	return time.Now().Before(c.hostedBackoffUntil)
+}
+
+func (c *coordinator) nextLocalRetryDelay(name string) time.Duration {
+	if c.localCleanupDelay == nil {
+		c.localCleanupDelay = make(map[string]time.Duration)
+	}
+	delay := min(max(cleanupRetryDelay, c.localCleanupDelay[name]*2), verificationMaximumRetryDelay)
+	c.localCleanupDelay[name] = delay
+	return delay
+}
+
+func (c *coordinator) scheduleLocalCleanupRetry(name string) {
+	if c.hostedCleanupRetry == nil {
+		c.hostedCleanupRetry = make(map[string]time.Time)
+	}
+	c.hostedCleanupRetry[name] = time.Now().Add(c.nextLocalRetryDelay(name))
+}
+
+func (c *coordinator) scheduleRetryAfterLocalCleanup(ctx context.Context, name string, err error) {
+	if !errors.Is(err, runnerStillBusy) && ctx.Err() != context.DeadlineExceeded {
+		delete(c.localCleanupDelay, name)
+	}
+	c.scheduleLocalCleanupRetry(name)
+}
+
 func (c *coordinator) needsDemandRefresh() bool {
 	if c.refreshDemand {
 		return true
@@ -133,19 +193,27 @@ func (c *coordinator) names() []string {
 	return slices.Sorted(maps.Keys(c.state.Leases))
 }
 
-func (c *coordinator) surplusAssignments(count int) map[string]bool {
+func (c *coordinator) surplusAssignments(count int, reserveExpired bool) map[string]bool {
 	count = max(count, 0)
 	var idle, pending []string
+	uncertain := 0
 	for _, name := range c.names() {
 		l := c.state.Leases[name]
+		if !l.countsAsSupply() {
+			if reserveExpired && l.needsFence() {
+				uncertain++
+			}
+			continue
+		}
 		if l.CleanupIntent {
+			if !l.Local.JobStarted {
+				uncertain++
+				continue
+			}
+			count--
 			continue
 		}
 		if local := l.Local; local != nil && local.Phase == localIssued {
-			// Retired workers still hold their slots, but no longer satisfy demand.
-			if local.JobCompleted || (!local.JobStarted && local.expired()) {
-				continue
-			}
 			if !local.JobStarted {
 				idle = append(idle, name)
 				continue
@@ -160,7 +228,15 @@ func (c *coordinator) surplusAssignments(count int) map[string]bool {
 	}
 	retire := make(map[string]bool)
 	// Keep issued idle workers before offers or undispatched provisioning.
-	for _, name := range append(idle, pending...) {
+	// Unconfirmed starts constrain new placements, but cannot revoke issued credentials.
+	for _, name := range idle {
+		if count <= 0 {
+			retire[name] = true
+		}
+		count--
+	}
+	count -= uncertain
+	for _, name := range pending {
 		if count > 0 {
 			count--
 		} else {
@@ -190,6 +266,18 @@ func (a *assignment) replace(nextLease *lease) error {
 	if err := a.save(&next); err != nil {
 		return &journalWriteError{err}
 	}
+	if a.lease != nil && !a.fenceRetryAt[a.lease.Name].IsZero() && (nextLease == nil || !nextLease.needsFence()) {
+		delete(a.fenceRetryAt, a.lease.Name)
+		delete(a.localCleanupDelay, a.lease.Name)
+		a.refreshDemand = true
+		a.fenceBlockedOffer = ""
+		a.device.redrive(a.state.Owner)
+	}
+	if nextLease == nil {
+		delete(a.busyConfirmedAt, a.lease.Name)
+		delete(a.hostedCleanupRetry, a.lease.Name)
+		delete(a.localCleanupDelay, a.lease.Name)
+	}
 	*a.state = next
 	a.lease = nextLease
 	a.device.update(a.state)
@@ -197,7 +285,7 @@ func (a *assignment) replace(nextLease *lease) error {
 }
 
 func (c *coordinator) HandleJobStarted(_ context.Context, job *scaleset.JobStarted) error {
-	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, jobStarted); err != nil {
+	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, jobStarted); err != nil {
 		return err
 	}
 	c.logger.Info("Job started", "runner", job.RunnerName, "workflow_run", job.WorkflowRunID)
@@ -209,7 +297,7 @@ func (c *coordinator) HandleJobCompleted(_ context.Context, job *scaleset.JobCom
 	if strings.EqualFold(job.Result, "succeeded") || strings.EqualFold(job.Result, "success") {
 		event = jobSucceeded
 	}
-	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, event); err != nil {
+	if err := c.assigned(job.RunnerName).recordLocalJob(job.RunnerID, job.WorkflowRunID, event); err != nil {
 		return err
 	}
 	c.logger.Info("Job completed", "runner", job.RunnerName, "workflow_run", job.WorkflowRunID, "result", job.Result)
@@ -268,10 +356,12 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.fallbackCount() != 0 {
-		// A queue already using fallback must not hold FIFO priority while
-		// blocked on GitHub. Rejoin after reconciliation if it still needs a Mac.
+	if count == 0 {
 		c.device.forget(c.state.Owner)
+	}
+	if c.fallbackCount() != 0 && !c.device.canClaim(c.state.Owner) {
+		c.device.setVerifying(c.state.Owner, true)
+		defer c.device.setVerifying(c.state.Owner, false)
 	}
 	if a := c.nextHostedCleanup(); a != nil {
 		done, err := a.finishCleanup(ctx, false)
@@ -294,7 +384,8 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	// A full hosted-only queue can observe and clean up its existing runs
 	// without a separate demand read. Cleanup wakes it when capacity returns.
 	fullHosted := c.state.Config.DeviceID == "" && c.fallbackFull()
-	if count > 0 && !fullHosted && !c.demandUnavailable && c.paused == nil && c.needsDemandRefresh() {
+	demandRefreshed := false
+	if count > 0 && !fullHosted && !c.demandUnavailable && c.paused == nil && (c.needsDemandRefresh() || !c.demandRetryAt.IsZero()) {
 		var err error
 		count, err = c.readPlacementDemand(ctx)
 		if err != nil {
@@ -303,10 +394,13 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if ctx.Err() == context.DeadlineExceeded && !c.demandRetryAt.IsZero() {
 			return nil
 		}
+		if c.demandRetryAt.IsZero() {
+			demandRefreshed = true
+		}
 	}
 	var surplus map[string]bool
 	if !c.demandUnavailable && c.demandRetryAt.IsZero() && (c.paused == nil || count == 0) {
-		surplus = c.surplusAssignments(count)
+		surplus = c.surplusAssignments(count, false)
 	}
 	var runs map[string]*bootstrapRunResult
 	if !retryLater {
@@ -332,22 +426,27 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 		}
 	}
-	// Verify dispatched identities before any sibling can resume provisioning.
+	// Verify dispatched identities first, then reconcile cleanup obligations before offers
+	// so placement uses the latest known supply regardless of UUID order.
 	names := c.names()
-	slices.SortStableFunc(names, func(a, b string) int {
-		first, second := c.state.Leases[a].DispatchIntent, c.state.Leases[b].DispatchIntent
-		if first == second {
+	reconcilePriority := func(name string) int {
+		l := c.state.Leases[name]
+		if l.DispatchIntent {
 			return 0
 		}
-		if first {
-			return -1
+		if l.CleanupIntent {
+			return 1
 		}
-		return 1
+		return 2
+	}
+	slices.SortStableFunc(names, func(a, b string) int {
+		return reconcilePriority(a) - reconcilePriority(b)
 	})
 	provisioningPaused := c.paused != nil
+	cleanupRetryScheduled := false
 	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			break
 		}
 		a := c.assigned(name)
 		a.deferHostedCleanup = hostedCleanupAttempted || time.Now().Before(c.hostedCleanupRetry[name])
@@ -361,7 +460,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			continue
 		}
 		if local != nil && !l.CleanupIntent && (local.Phase == localOffered || local.Phase == localDeclined) &&
-			(!c.demandRetryAt.IsZero() || completed && !provisioningPaused) {
+			(!c.demandRetryAt.IsZero() || (!surplus[name] && completed && !provisioningPaused)) {
+			continue
+		}
+		if local != nil && l.CleanupIntent && time.Now().Before(c.hostedCleanupRetry[name]) {
 			continue
 		}
 		if surplus[name] && local != nil && local.Phase == localIssued {
@@ -372,7 +474,11 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 		}
 		recoverOnly := (surplus[name] || provisioningPaused || c.demandUnavailable) && !l.DispatchIntent && (local == nil || local.Phase != localIssued)
-		done, err := a.reconcileWithRun(ctx, recoverOnly, runs[name])
+		var liveDemand *int
+		if demandRefreshed {
+			liveDemand = &count
+		}
+		done, err := a.reconcileWithRun(ctx, recoverOnly, runs[name], liveDemand)
 		if local == nil && !a.deferHostedCleanup && (done || a.lease != nil && a.lease.CleanupIntent) {
 			hostedCleanupAttempted, hostedCleanupCompleted = true, done
 		}
@@ -381,11 +487,17 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if retryableBootstrapVerification(err) {
 			unverifiedRunners = append(unverifiedRunners, name)
 		}
-		if err != nil && !isJournalWrite(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && transientFailure(err) {
-			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", cleanupRetryDelay, "error", err)
+		var sdkErr *sdkError
+		if err != nil && !isJournalWrite(err) && !onlyCancellation(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && (transientFailure(err) || errors.As(err, &sdkErr)) {
+			cleanupRetryScheduled = true
+			c.scheduleRetryAfterLocalCleanup(ctx, name, err)
+			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", c.localCleanupDelay[name], "error", err)
 			continue
 		}
 		if err != nil {
+			if local != nil && l.CleanupIntent && !isJournalWrite(err) && !onlyCancellation(err) {
+				c.scheduleLocalCleanupRetry(name)
+			}
 			failures = append(failures, err)
 			if isJournalWrite(err) {
 				return errors.Join(failures...)
@@ -399,10 +511,23 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 			continue
 		}
+		if done && local != nil && (local.Phase == localOffered || local.Phase == localDeclined) && local.expired() && !c.state.Config.LocalOnly &&
+			count > 0 && !provisioningPaused && !c.demandUnavailable && (c.hostedBackoffActive() || c.fallbackFull()) {
+			c.refreshDemand = true
+			c.device.wait(c.state.Owner)
+		}
 		completed = completed || (done && !(c.state.Config.LocalOnly && local != nil && local.Phase != localIssued))
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		if ctx.Err() == context.DeadlineExceeded {
+			c.device.forget(c.state.Owner)
+			if !cleanupRetryScheduled && len(c.fenceRetryAt) == 0 && c.demandRetryAt.IsZero() && len(failures) == 0 {
+				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			}
+			c.unverifiedRunners = unverifiedRunners
+			return errors.Join(failures...)
+		}
+		return errors.Join(append(failures, ctx.Err())...)
 	}
 	if hostedCleanupCompleted && c.nextHostedCleanup() != nil {
 		c.device.redrive(c.state.Owner)
@@ -450,7 +575,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	countsAgree := count == listenerCount
 	count = min(count, maximumAssignments)
-	if count <= len(c.state.Leases) {
+	if count <= c.supplyCount() {
 		// The listener can repeat a stale positive count on every empty poll.
 		if count > 0 && countsAgree {
 			c.refreshDemand = false
@@ -460,11 +585,57 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	// Registration runs on this queue's event loop. Offer the next worker only
 	// after issuance so slow GitHub I/O cannot consume another offer's five seconds.
-	if c.hasPendingOffer() {
+	if c.hasPendingOffer() || len(c.state.Leases) >= maximumLeases {
 		return nil
 	}
+	c.device.setVerifying(c.state.Owner, false)
+	localAvailable := c.state.Config.DeviceID != "" && c.device.canClaim(c.state.Owner)
+	if !localAvailable {
+		if c.state.Config.LocalOnly {
+			c.device.wait(c.state.Owner)
+			return nil
+		}
+		if c.fallbackFull() || c.hostedBackoffActive() {
+			if countsAgree && c.fallbackFull() {
+				c.refreshDemand = false
+			}
+			if c.state.Config.DeviceID != "" {
+				c.device.wait(c.state.Owner)
+			}
+			return nil
+		}
+	}
+	if !demandRefreshed && c.supplyCount() < len(c.state.Leases) {
+		// Confirm real GitHub demand before provisioning replacement capacity
+		// alongside an unacknowledged completed or expired local lease.
+		refreshed, err := c.readPlacementDemand(ctx)
+		if err != nil {
+			return err
+		}
+		if !c.demandRetryAt.IsZero() {
+			return nil
+		}
+		count = min(refreshed, maximumAssignments)
+		if count <= c.supplyCount() {
+			c.device.forget(c.state.Owner)
+			return nil
+		}
+	}
 	if err := ctx.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			c.device.forget(c.state.Owner)
+			c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			return nil
+		}
 		return err
+	}
+	ready, err := c.fenceExpiredLocalForOverflow(ctx, count)
+	if err != nil {
+		return err
+	}
+	if !ready || count <= c.possibleSupply() {
+		c.device.forget(c.state.Owner)
+		return nil
 	}
 	if c.state.Config.LocalOnly {
 		c.device.wait(c.state.Owner)
@@ -478,8 +649,8 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		l.Local = &localLease{DeviceID: c.state.Config.DeviceID, Slot: slot, Phase: localOffered, Expires: time.Now().UTC().Add(offerLifetime)}
 	} else if c.state.Config.LocalOnly {
 		return nil
-	} else if c.fallbackFull() {
-		if countsAgree {
+	} else if c.fallbackFull() || c.hostedBackoffActive() {
+		if countsAgree && c.fallbackFull() {
 			c.refreshDemand = false
 		}
 		if c.state.Config.DeviceID != "" {
@@ -501,6 +672,115 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	// Give device requests a turn before the next provisioning operation.
 	c.device.redrive(c.state.Owner)
 	return nil
+}
+
+func (l *lease) needsFence() bool {
+	local := l.Local
+	return !l.CleanupIntent && local != nil && local.Phase == localIssued && !local.JobStarted &&
+		!local.JobCompleted && !local.Fenced && (local.expired() || local.FenceIntent)
+}
+
+func (c *coordinator) possibleSupply() int {
+	total := 0
+	for _, l := range c.state.Leases {
+		if l.countsAsSupply() || l.needsFence() {
+			total++
+		}
+	}
+	return total
+}
+
+// Demand includes any offer already being converted. Fence only while its replacement
+// could duplicate an existing runner and there is still an unmet job to place.
+func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand int) (bool, error) {
+	for _, name := range c.names() {
+		if ctx.Err() != nil || demand <= c.supplyCount() || demand > c.possibleSupply() {
+			break
+		}
+		l := c.state.Leases[name]
+		if !l.needsFence() {
+			continue
+		}
+		if time.Now().Before(c.fenceRetryAt[name]) {
+			continue
+		}
+		delete(c.fenceRetryAt, name)
+		busy, err := c.bootstrap.runnerBusy(ctx, c.state.Config.Repository, l.RunnerID)
+		if err != nil {
+			if ctx.Err() == context.Canceled {
+				return false, ctx.Err()
+			}
+			if transientFailure(err) {
+				delay := c.scheduleFenceRetry(name)
+				c.logger.Warn("Transient error checking expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", err)
+				continue
+			}
+			return false, err
+		}
+		if busy {
+			if err := c.assigned(name).promoteToStarted(); err != nil {
+				return false, err
+			}
+			delete(c.localCleanupDelay, name)
+			continue
+		}
+		if !l.Local.FenceIntent {
+			// Persist pending fence intent before RemoveRunner so a lost response cannot
+			// allow a delayed JobStarted event to reauthorize a deleted runner.
+			intent := *l.Local
+			intent.FenceIntent = true
+			if err := c.assigned(name).saveLocal(&intent); err != nil {
+				return false, err
+			}
+			delete(c.busyConfirmedAt, name)
+			l = c.state.Leases[name]
+		}
+		if err := c.runners.RemoveRunner(ctx, int64(l.RunnerID)); err != nil && !errors.Is(err, scaleset.RunnerNotFoundError) {
+			if errors.Is(err, scaleset.JobStillRunningError) {
+				if saveErr := c.assigned(name).promoteToStarted(); saveErr != nil {
+					return false, saveErr
+				}
+				delete(c.localCleanupDelay, name)
+				continue
+			}
+			if ctx.Err() == context.Canceled {
+				return false, ctx.Err()
+			}
+			// Scale Set SDK HTTP errors (including 5xx) are untyped errors; retry this runner
+			// instead of permanently pausing the queue while local siblings are active.
+			delay := c.scheduleFenceRetry(name)
+			c.logger.Warn("Failed to fence expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", &sdkError{"fence expired local runner", err})
+			continue
+		}
+		next := *l.Local
+		next.Fenced = true
+		next.FenceIntent = false
+		if err := c.assigned(name).saveLocal(&next); err != nil {
+			return false, err
+		}
+		delete(c.busyConfirmedAt, name)
+		delete(c.localCleanupDelay, name)
+		c.logger.Warn("Expired unstarted local runner fenced before overflow", "runner", name, "device", l.Local.DeviceID)
+	}
+	if err := ctx.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			if len(c.fenceRetryAt) == 0 {
+				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	return demand <= c.supplyCount() || demand > c.possibleSupply(), nil
+}
+
+func (c *coordinator) scheduleFenceRetry(name string) time.Duration {
+	if c.fenceRetryAt == nil {
+		c.fenceRetryAt = make(map[string]time.Time)
+	}
+	delay := c.nextLocalRetryDelay(name)
+	c.fenceRetryAt[name] = time.Now().Add(delay)
+	return delay
 }
 
 // A failed read cannot authorize a new runner. Keep the queue available for
@@ -628,10 +908,10 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 }
 
 func (a *assignment) reconcile(ctx context.Context, recoverOnly bool) (bool, error) {
-	return a.reconcileWithRun(ctx, recoverOnly, nil)
+	return a.reconcileWithRun(ctx, recoverOnly, nil, nil)
 }
 
-func (a *assignment) reconcileWithRun(ctx context.Context, recoverOnly bool, observed *bootstrapRunResult) (bool, error) {
+func (a *assignment) reconcileWithRun(ctx context.Context, recoverOnly bool, observed *bootstrapRunResult, liveDemand *int) (bool, error) {
 	l := a.lease
 	if l == nil {
 		return true, nil
@@ -640,7 +920,7 @@ func (a *assignment) reconcileWithRun(ctx context.Context, recoverOnly bool, obs
 		return a.finishCleanup(ctx, recoverOnly)
 	}
 	if l.Local != nil {
-		return a.reconcileLocal(ctx, recoverOnly)
+		return a.reconcileLocal(ctx, recoverOnly, liveDemand)
 	}
 	if !l.DispatchIntent {
 		if err := a.beginCleanup(""); err != nil {
@@ -761,8 +1041,17 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	} else {
 		a.logger.Info("Bootstrap cleaned up", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion)
 	}
-	if l.RunID != 0 && l.Conclusion != "success" && !recoverOnly {
-		return true, fmt.Errorf("bootstrap %d concluded %s; stopped after cleanup rather than automatically retrying the workload", l.RunID, l.Conclusion)
+	if l.RunID != 0 && !recoverOnly {
+		if l.Conclusion == "success" {
+			a.hostedBackoffDelay = 0
+			a.hostedBackoffUntil = time.Time{}
+		} else if a.state.Config.DeviceID == "" || l.Conclusion == "startup_failure" {
+			return true, fmt.Errorf("bootstrap workflow %d for %s concluded %s; fix the bootstrap workflow or runner configuration before restarting", l.RunID, l.Name, l.Conclusion)
+		} else {
+			a.hostedBackoffDelay = min(max(cleanupRetryDelay, a.hostedBackoffDelay*2), hostedMaximumBackoffDelay)
+			a.hostedBackoffUntil = time.Now().Add(a.hostedBackoffDelay)
+			a.logger.Warn("Bootstrap concluded unsuccessfully; backing off hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion, "retry_delay", a.hostedBackoffDelay)
+		}
 	}
 	return true, nil
 }
@@ -785,9 +1074,18 @@ func (a *assignment) cleanup(ctx context.Context) error {
 			return err
 		}
 		if busy {
+			if saveErr := a.promoteToStarted(); saveErr != nil {
+				return saveErr
+			}
 			return runnerStillBusy
 		}
 		if err := a.runners.RemoveRunner(ctx, int64(runner.ID)); err != nil && !errors.Is(err, scaleset.RunnerNotFoundError) {
+			if errors.Is(err, scaleset.JobStillRunningError) {
+				if saveErr := a.promoteToStarted(); saveErr != nil {
+					return saveErr
+				}
+				return runnerStillBusy
+			}
 			return &sdkError{"remove runner", err}
 		}
 	}
@@ -802,6 +1100,16 @@ func (a *assignment) cleanup(ctx context.Context) error {
 	delete(a.reportedLocalHold, l.Name)
 	if l.Local == nil || runner != nil || l.Local.Phase == localIssued {
 		a.refreshDemand = true
+	}
+	return nil
+}
+
+func (a *assignment) promoteToStarted() error {
+	if a.lease != nil && a.lease.Local != nil && a.lease.Local.Phase == localIssued && (!a.lease.Local.JobStarted || a.lease.Local.FenceIntent) && !a.lease.Local.Fenced {
+		next := *a.lease.Local
+		next.JobStarted = true
+		next.FenceIntent = false
+		return a.saveLocal(&next)
 	}
 	return nil
 }

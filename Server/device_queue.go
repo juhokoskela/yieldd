@@ -16,6 +16,8 @@ type deviceSlot struct {
 	runner         string
 	offer          *deviceOffer
 	lease          localLease
+	polling        bool
+	recheck        bool
 	changed        chan struct{}
 }
 
@@ -25,14 +27,15 @@ func (s *deviceSlot) idle(now time.Time) bool {
 
 // Capacity is advertised by idle Mac workers, not inferred from repository demand.
 type deviceQueue struct {
-	mu      sync.Mutex
-	slots   [maximumAssignments]deviceSlot
-	waiting []string
-	wake    map[string]chan struct{}
+	mu        sync.Mutex
+	slots     [maximumAssignments]deviceSlot
+	waiting   []string
+	verifying map[string]bool
+	wake      map[string]chan struct{}
 }
 
 func newDeviceQueue(wake map[string]chan struct{}) *deviceQueue {
-	q := &deviceQueue{wake: wake}
+	q := &deviceQueue{wake: wake, verifying: make(map[string]bool)}
 	for i := range q.slots {
 		q.slots[i].changed = make(chan struct{}, 1)
 	}
@@ -48,10 +51,25 @@ func (q *deviceQueue) wait(owner string) {
 	q.wakeNext()
 }
 
+func (q *deviceQueue) canClaim(owner string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if first := q.firstWaiter(); first != "" && first != owner {
+		return false
+	}
+	now := time.Now()
+	for i := range q.slots {
+		if q.slots[i].idle(now) {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) != 0 && q.waiting[0] != owner {
+	if first := q.firstWaiter(); first != "" && first != owner {
 		return 0, false
 	}
 	now := time.Now()
@@ -60,9 +78,7 @@ func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 		if !slot.idle(now) {
 			continue
 		}
-		if len(q.waiting) != 0 {
-			q.waiting = q.waiting[1:]
-		}
+		q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
 		slot.owner, slot.runner, slot.availableUntil = owner, runner, time.Time{}
 		q.wakeNext()
 		return i, true
@@ -77,6 +93,31 @@ func (q *deviceQueue) forget(owner string) {
 	q.wakeNext()
 }
 
+// Keep the queue's place while another repository uses a slot that arrives
+// during hosted verification. All callers of firstWaiter hold mu.
+func (q *deviceQueue) firstWaiter() string {
+	for _, owner := range q.waiting {
+		if !q.verifying[owner] {
+			return owner
+		}
+	}
+	return ""
+}
+
+func (q *deviceQueue) setVerifying(owner string, active bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.verifying[owner] == active {
+		return
+	}
+	if active {
+		q.verifying[owner] = true
+	} else {
+		delete(q.verifying, owner)
+	}
+	q.wakeNext()
+}
+
 func (q *deviceQueue) redrive(owner string) {
 	select {
 	case q.wake[owner] <- struct{}{}:
@@ -85,13 +126,14 @@ func (q *deviceQueue) redrive(owner string) {
 }
 
 func (q *deviceQueue) wakeNext() {
-	if len(q.waiting) == 0 {
+	owner := q.firstWaiter()
+	if owner == "" {
 		return
 	}
 	now := time.Now()
 	for i := range q.slots {
 		if q.slots[i].idle(now) {
-			q.redrive(q.waiting[0])
+			q.redrive(owner)
 			return
 		}
 	}
@@ -114,6 +156,56 @@ func (q *deviceQueue) restore(s *state) error {
 	return nil
 }
 
+func (q *deviceQueue) clearAvailability(index int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot := &q.slots[index]
+	if slot.owner == "" {
+		slot.availableUntil = time.Time{}
+	}
+}
+
+func (q *deviceQueue) expireAllAvailability() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.slots {
+		slot := &q.slots[i]
+		if slot.owner == "" {
+			slot.availableUntil = time.Time{}
+			if slot.polling {
+				// Wake any live long-poll with 204 so a healthy sibling slot immediately
+				// re-polls and re-advertises itself, while a dead/sleeping Mac stays quiet.
+				slot.recheck = true
+				select {
+				case slot.changed <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (q *deviceQueue) setPolling(index int, active bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot := &q.slots[index]
+	slot.polling = active
+	if !active {
+		slot.recheck = false
+	}
+}
+
+func (q *deviceQueue) consumeRecheck(index int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot := &q.slots[index]
+	if !slot.recheck {
+		return false
+	}
+	slot.recheck = false
+	return true
+}
+
 func (q *deviceQueue) update(s *state) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -128,15 +220,25 @@ func (q *deviceQueue) publish(s *state) {
 		}
 		previousOffer, previousLease := slot.offer, slot.lease
 		slot.offer = nil
+		released := false
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
+			released = true
 			slot.releasedOwner = slot.owner
 			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
+			if slot.polling {
+				// A live long-poll is already waiting on this slot after async cleanup;
+				// make it immediately claimable and wake the queue.
+				slot.availableUntil = time.Now().Add(availabilityLifetime)
+				q.wakeNext()
+				q.redrive(slot.releasedOwner)
+				slot.releasedOwner = ""
+			}
 		} else if !l.CleanupIntent && l.Local.Phase == localOffered {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
-		if (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
+		if (released && slot.polling) || (previousOffer == nil) != (slot.offer == nil) || (previousOffer != nil && slot.offer != nil && (*previousOffer != *slot.offer || previousLease != slot.lease)) {
 			select {
 			case slot.changed <- struct{}{}:
 			default:
@@ -149,6 +251,9 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	slot := &q.slots[index]
+	if slot.recheck {
+		return nil
+	}
 	if slot.owner == "" {
 		slot.availableUntil = time.Now().Add(availabilityLifetime)
 		q.wakeNext()
@@ -194,10 +299,13 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 	if request.DeviceID == "" || request.DeviceID != d.device {
 		return nil, &deviceError{status: http.StatusForbidden, message: "device identity does not match"}
 	}
+	d.queue.setPolling(request.Slot, true)
+	defer d.queue.setPolling(request.Slot, false)
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
+			d.queue.clearAvailability(request.Slot)
 			return nil, err
 		}
 		if offer := d.queue.pollNow(request.Slot); offer != nil {
@@ -205,10 +313,14 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 		}
 		select {
 		case <-ctx.Done():
+			d.queue.clearAvailability(request.Slot)
 			return nil, ctx.Err()
 		case <-timer.C:
 			return nil, nil
 		case <-d.queue.slots[request.Slot].changed:
+			if d.queue.consumeRecheck(request.Slot) {
+				return nil, nil
+			}
 		}
 	}
 }

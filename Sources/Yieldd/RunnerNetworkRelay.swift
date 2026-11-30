@@ -1,6 +1,65 @@
 import Darwin
 import Foundation
 
+private final class RelayStopSignal: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var exited = false
+    private var stopDeadlines: [DispatchTime] = []
+
+    func signalExited() {
+        condition.lock()
+        exited = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func enterStop(deadline: DispatchTime?) {
+        condition.lock()
+        if let deadline {
+            stopDeadlines.append(deadline)
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    func leaveStop(deadline: DispatchTime?) {
+        condition.lock()
+        if let deadline, let index = stopDeadlines.firstIndex(of: deadline) {
+            stopDeadlines.remove(at: index)
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    func waitForExit(defaultSeconds: TimeInterval, stageFraction: Double?, callerDeadline: DispatchTime? = nil) {
+        let stageStart = DispatchTime.now()
+        condition.lock()
+        defer { condition.unlock() }
+        while !exited {
+            let now = DispatchTime.now()
+            let stageLimit: DispatchTime
+            if let deadline = (stageFraction == nil ? callerDeadline : stopDeadlines.min()) {
+                if let fraction = stageFraction {
+                    let budget = max(0, Self.seconds(from: stageStart, to: deadline)) * fraction
+                    stageLimit = min(stageStart + min(defaultSeconds, budget), deadline)
+                } else {
+                    stageLimit = min(stageStart + defaultSeconds, deadline)
+                }
+            } else {
+                stageLimit = stageStart + defaultSeconds
+            }
+            let remaining = Self.seconds(from: now, to: stageLimit)
+            if remaining <= 0 { return }
+            condition.wait(until: Date(timeIntervalSinceNow: remaining))
+        }
+    }
+
+    private static func seconds(from start: DispatchTime, to end: DispatchTime) -> TimeInterval {
+        guard end > start else { return 0 }
+        return Double(end.uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000_000
+    }
+}
+
 // Process and descriptor operations are serialized by lock. The relay's stdin
 // is a lifetime pipe: only this owner holds its write end, marked close-on-exec.
 final class RunnerNetworkRelay: @unchecked Sendable {
@@ -11,7 +70,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
     private let lifetime = Pipe()
     private let readiness = Pipe()
     private let lock = NSLock()
-    private let exited = DispatchSemaphore(value: 0)
+    private let stopSignal = RelayStopSignal()
     private var launched = false
     private var removed = false
 
@@ -63,7 +122,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         process.standardOutput = readiness
         // The trusted relay emits bounded per-reason summaries, not packet contents.
         process.standardError = FileHandle.standardError
-        process.terminationHandler = { [exited] _ in exited.signal() }
+        process.terminationHandler = { [stopSignal] _ in stopSignal.signalExited() }
     }
 
     private func launch(timeout: TimeInterval, checkCancellation: () throws -> Void) throws {
@@ -79,7 +138,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         try lifetime.fileHandleForReading.close()
         try readiness.fileHandleForWriting.close()
 
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let deadline = Self.monotonicSeconds() + timeout
         var payload = Data()
         var buffer = [UInt8](repeating: 0, count: 1_025)
         while true {
@@ -102,7 +161,7 @@ final class RunnerNetworkRelay: @unchecked Sendable {
             } else if errno != EAGAIN && errno != EINTR {
                 throw Self.posixError()
             }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { throw RunnerNetworkRelayError.startupTimedOut }
+            guard Self.monotonicSeconds() < deadline else { throw RunnerNetworkRelayError.startupTimedOut }
             var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
             if poll(&descriptorState, 1, 20) < 0, errno != EINTR { throw Self.posixError() }
         }
@@ -119,21 +178,33 @@ final class RunnerNetworkRelay: @unchecked Sendable {
     }
 
     func stop(deadline: DispatchTime? = nil) throws {
-        try lock.withLock {
-            guard !removed else { return }
+        // Tighten any in-flight stop's deadline before waiting on lock so a sleep
+        // callback can immediately shorten an ordinary teardown's wait stages, and
+        // remove that caller's deadline before the next teardown takes the lock.
+        stopSignal.enterStop(deadline: deadline)
+        let awaitingExit = try lock.withLock {
+            defer { stopSignal.leaveStop(deadline: deadline) }
+            guard !removed else { return false }
             try? lifetime.fileHandleForWriting.close()
             if launched, process.isRunning {
-                waitForExit(seconds: 1, deadline: deadline)
+                stopSignal.waitForExit(defaultSeconds: 1, stageFraction: 0.25)
                 if process.isRunning {
                     process.terminate()
-                    waitForExit(seconds: 1, deadline: deadline)
+                    stopSignal.waitForExit(defaultSeconds: 1, stageFraction: 0.35)
                 }
                 if process.isRunning {
                     guard kill(process.processIdentifier, SIGKILL) == 0 || errno == ESRCH else { throw Self.posixError() }
-                    waitForExit(seconds: 2, deadline: deadline)
+                    return true
                 }
-                guard !process.isRunning else { throw RunnerNetworkRelayError.stopTimedOut }
             }
+            return false
+        }
+        // All callers may observe exit concurrently after escalation. A short sleep budget
+        // must not prevent ordinary teardown from confirming death on its own budget.
+        if awaitingExit { stopSignal.waitForExit(defaultSeconds: 2, stageFraction: nil, callerDeadline: deadline) }
+        try lock.withLock {
+            guard !removed else { return }
+            guard !launched || !process.isRunning else { throw RunnerNetworkRelayError.stopTimedOut }
             try? lifetime.fileHandleForReading.close()
             try? readiness.fileHandleForReading.close()
             try? readiness.fileHandleForWriting.close()
@@ -141,10 +212,6 @@ final class RunnerNetworkRelay: @unchecked Sendable {
             catch CocoaError.fileNoSuchFile {}
             removed = true
         }
-    }
-
-    private func waitForExit(seconds: TimeInterval, deadline: DispatchTime?) {
-        _ = exited.wait(timeout: min(.now() + seconds, deadline ?? .distantFuture))
     }
 
     deinit { try? stop() }
@@ -166,6 +233,11 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         guard lstat(url.path, &info) == 0 else { throw posixError() }
         guard info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700,
               info.st_uid == getuid() else { throw POSIXError(.EACCES) }
+    }
+
+    // Self-contained because RunnerNetworkRelay.swift is also compiled standalone by network probes.
+    private static func monotonicSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
     }
 
     private static func posixError() -> POSIXError {

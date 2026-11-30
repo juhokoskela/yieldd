@@ -52,45 +52,67 @@ final class ConnectedHTTPClient {
     }
 
     func poll() throws -> ConnectedOffer? {
-        let (status, data) = try request("poll", offer: nil, checkCancellation: checkCancellation)
-        if status == 204 { return nil }
-        let offer = try JSONDecoder().decode(ConnectedOffer.self, from: data)
-        guard offer.runnerPlatform == platform, offer.slot == slot else { throw ConnectedRunnerError.invalidOffer }
-        return offer
+        try request("poll", offer: nil, checkCancellation: checkCancellation) { status, data in
+            if status == 204 { return nil }
+            let offer = try JSONDecoder().decode(ConnectedOffer.self, from: data)
+            guard offer.runnerPlatform == platform, offer.slot == slot else { throw ConnectedRunnerError.invalidOffer }
+            return offer
+        }
     }
 
     func accept(_ offer: ConnectedOffer) throws -> String {
         struct Credential: Decodable { let jit: String }
-        let (_, data) = try request("accept", offer: offer, checkCancellation: checkCancellation)
-        return try JSONDecoder().decode(Credential.self, from: data).jit
+        return try request("accept", offer: offer, checkCancellation: checkCancellation) { _, data in
+            try JSONDecoder().decode(Credential.self, from: data).jit
+        }
     }
 
     func complete(_ offer: ConnectedOffer) throws {
-        _ = try request("complete", offer: offer, checkCancellation: {})
+        try request("complete", offer: offer, checkCancellation: {}) { _, _ in }
     }
 
     func decline(_ offer: ConnectedOffer) throws {
-        _ = try request("decline", offer: offer, checkCancellation: checkCancellation)
+        try request("decline", offer: offer, checkCancellation: checkCancellation) { _, _ in }
     }
 
     func renew(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> Bool {
-        struct Authorization: Decodable { let `continue`: Bool }
-        let (_, data) = try request("renew", offer: offer, checkCancellation: {
-            try self.checkCancellation()
-            try checkDeadline()
-        })
-        return try JSONDecoder().decode(Authorization.self, from: data).continue
+        try renewWithMetadata(offer, checkDeadline: checkDeadline).shouldContinue
     }
 
-    private func request(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void) throws -> (Int, Data) {
+    func renewWithMetadata(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> ConnectedAuthorizationRenewal {
+        struct Authorization: Decodable {
+            let `continue`: Bool
+            let workflowRunID: Int64?
+
+            enum CodingKeys: String, CodingKey {
+                case `continue`
+                case workflowRunID = "workflow_run_id"
+            }
+        }
+        return try request("renew", offer: offer, checkCancellation: {
+            try self.checkCancellation()
+            try checkDeadline()
+        }) { _, data in
+            let decoded = try JSONDecoder().decode(Authorization.self, from: data)
+            return ConnectedAuthorizationRenewal(shouldContinue: decoded.continue, workflowRunID: decoded.workflowRunID)
+        }
+    }
+
+    private func request<T>(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void,
+                            read: (Int, Data) throws -> T) throws -> T {
         do {
-            let result = try performRequest(action, offer: offer, checkCancellation: check)
+            let (status, data) = try performRequest(action, offer: offer, checkCancellation: check)
+            let result = try read(status, data)
             connectionChanged(.connected, nil)
             return result
+        } catch is DecodingError {
+            let error = ConnectedRunnerError.invalidResponse
+            connectionChanged(.retrying, describeError(error))
+            throw error
         } catch {
             if (error as? ConnectedRunnerError)?.httpStatus == 410 {
                 connectionChanged(.connected, nil)
-            } else if !isCancellation(error) {
+            } else if !isCancellation(error), (error as? ConnectedExecutionError)?.isOwnerInterruption != true {
                 connectionChanged(isTransientConnectedFailure(error) ? .retrying : .failed, describeError(error))
             }
             throw error
