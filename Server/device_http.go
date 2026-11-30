@@ -181,15 +181,27 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasIssuedLocal()
 }
 
-func (s *coordinatorLoop) redrive() error {
-	if s.worker.fenceContinuation {
+func (s *coordinatorLoop) yieldToRenewals() error {
+	if !s.worker.fenceContinuation {
+		return nil
+	}
+	// Bound each batch by the slot limit so fencing progresses under renewal load.
+	for range maximumAssignments {
 		select {
 		case call := <-s.renewals:
 			if err := s.runCall(call); err != nil {
 				return err
 			}
 		default:
+			return nil
 		}
+	}
+	return nil
+}
+
+func (s *coordinatorLoop) redrive() error {
+	if err := s.yieldToRenewals(); err != nil {
+		return err
 	}
 	if s.ctx.Err() != nil {
 		return nil
@@ -253,6 +265,9 @@ func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCa
 func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
 	var actual int
 	err := s.invoke(ctx, func(ctx context.Context) (err error) {
+		if err := s.yieldToRenewals(); err != nil {
+			return err
+		}
 		s.demandObserved = true
 		s.desiredCount = count
 		s.worker.demandUnavailable = false

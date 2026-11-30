@@ -1087,7 +1087,7 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	}
 	if err := a.cleanup(ctx); err != nil {
 		// An issued sibling keeps this queue serving after a cleanup failure.
-		if a.state.Config.DeviceID != "" && l.terminalHostedFault() && retryableCleanupFailure(err) {
+		if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() && retryableCleanupFailure(err) {
 			a.scheduleLocalCleanupRetry(l.Name)
 			a.logger.Warn("Hosted cleanup retained for retry", "runner", l.Name, "error", err)
 			return false, nil

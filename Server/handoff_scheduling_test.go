@@ -104,17 +104,17 @@ func (b fenceGate) runnerBusy(ctx context.Context, repository string, id int) (b
 
 func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, w, _ := concurrentFixture(t, 3)
+		c, w, _ := concurrentFixture(t, 4)
 		issued := make(map[string]deviceRequest)
-		for slot := range 3 {
-			request := issueLocal(t, c, slot, 3)
+		for slot := range 4 {
+			request := issueLocal(t, c, slot, 4)
 			issued[request.Runner] = request
 		}
 		names := c.names()
 		for _, name := range names[:2] {
 			c.state.Leases[name].Local.Expires = time.Now().Add(-time.Second)
 		}
-		w.assignedJobs = 2
+		w.assignedJobs = 3
 		gate := fenceGate{w, c.state.Leases[names[0]].RunnerID, c.state.Leases[names[1]].RunnerID, make(chan struct{}), make(chan struct{})}
 		c.bootstrap = gate
 		ctx, cancel := context.WithCancel(t.Context())
@@ -126,25 +126,30 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 		startLoops(t, cancel, []*coordinatorLoop{loop})
 		scaled := make(chan error, 1)
 		go func() {
-			_, err := loop.HandleDesiredRunnerCount(t.Context(), 2)
+			_, err := loop.HandleDesiredRunnerCount(t.Context(), 3)
 			scaled <- err
 		}()
 		<-gate.firstEntered
 		event := make(chan error, 1)
-		go func() { event <- loop.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerName: "unrelated"}) }()
-		synctest.Wait()
-		renewed := make(chan error, 1)
 		go func() {
-			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-			defer cancel()
-			renewed <- loop.submit(ctx, loop.renewals, func(ctx context.Context) error {
-				auth, err := c.renewDevice(ctx, issued[names[2]])
-				if err == nil && !auth.Continue {
-					return fmt.Errorf("renewal denied")
-				}
-				return err
-			})
+			_, err := loop.HandleDesiredRunnerCount(t.Context(), 3)
+			event <- err
 		}()
+		synctest.Wait()
+		renewed := make(chan error, 2)
+		for _, name := range names[2:] {
+			go func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+				defer cancel()
+				renewed <- loop.submit(ctx, loop.renewals, func(ctx context.Context) error {
+					auth, err := c.renewDevice(ctx, issued[name])
+					if err == nil && !auth.Continue {
+						return fmt.Errorf("renewal denied")
+					}
+					return err
+				})
+			}()
+		}
 		synctest.Wait()
 		close(gate.releaseFirst)
 		if err := <-scaled; err != nil {
@@ -153,8 +158,10 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 		if err := <-event; err != nil {
 			t.Fatal(err)
 		}
-		if err := <-renewed; err != nil {
-			t.Fatalf("queued renewal waited behind second fence: %v", err)
+		for range 2 {
+			if err := <-renewed; err != nil {
+				t.Fatalf("queued renewal waited behind second fence: %v", err)
+			}
 		}
 	})
 }
