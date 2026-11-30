@@ -1229,3 +1229,56 @@ func TestFullHybridQueuesKeepTheirTurnForReturningSlot(t *testing.T) {
 		}
 	})
 }
+
+func TestFenceBackoffYieldsIdleSlotToAnotherQueue(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 2)
+	first := issueLocal(t, c, 0, 1)
+	c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
+	w.assignedJobs = 1
+	c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+	c.device.wait(c.state.Owner)
+	c.device.wait("other")
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if slot, ok := c.device.claim("other", "sibling"); !ok || slot != 1 {
+		t.Fatal("queue waiting on GitHub blocked an independent queue", slot, ok)
+	}
+}
+
+func TestIndependentOfferCanExpireBeforeSiblingFenceRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 1)
+		c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
+		w.assignedJobs = 1
+		c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+		c.localCleanupDelay = map[string]time.Duration{first.Runner: 30 * time.Second}
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.invoke(t.Context(), func(context.Context) error { w.assignedJobs = 2; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		router.queue.pollNow(1)
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		if offer := router.queue.pollNow(1); offer == nil {
+			t.Fatal("missing independent offer")
+		}
+		time.Sleep(offerLifetime)
+		synctest.Wait()
+		if w.dispatched != 1 || !c.fenceRetryAt[first.Runner].After(time.Now()) {
+			t.Fatal("missed independent offer expiry during fence backoff", w.dispatched, c.fenceRetryAt)
+		}
+	})
+}

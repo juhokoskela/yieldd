@@ -386,6 +386,8 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		return false, err
 	}
 	if !ready {
+		a.fenceBlockedOffer = l.Name
+		a.device.forget(a.state.Owner)
 		return false, nil
 	}
 	if demand <= a.possibleSupply()-1 {

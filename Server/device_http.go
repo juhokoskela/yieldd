@@ -77,7 +77,10 @@ func (s *coordinatorLoop) run() error {
 			if l.Local == nil {
 				continue
 			}
-			if l.Local.Phase == localAccepted || (s.worker.demandRetryAt.IsZero() && fenceDeadline.IsZero() && (l.Local.Phase == localDeclined || (s.demandObserved && l.Local.Phase == localOffered))) {
+			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
+				continue
+			}
+			if l.Local.Phase == localAccepted || (s.worker.demandRetryAt.IsZero() && (l.Local.Phase == localDeclined || (s.demandObserved && l.Local.Phase == localOffered))) {
 				when := l.Local.Expires
 				if l.Local.expired() {
 					when = time.Now()

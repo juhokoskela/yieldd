@@ -61,6 +61,7 @@ type coordinator struct {
 	maxFallbackRunners     int
 	demandRetryAt          time.Time
 	fenceRetryAt           map[string]time.Time
+	fenceBlockedOffer      string
 	hostedCleanupRetry     map[string]time.Time
 	localCleanupDelay      map[string]time.Duration
 	hostedBackoffUntil     time.Time
@@ -622,6 +623,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		return err
 	}
 	if !ready || count <= c.possibleSupply() {
+		c.device.forget(c.state.Owner)
 		return nil
 	}
 	if c.state.Config.LocalOnly {
