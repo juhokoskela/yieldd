@@ -45,6 +45,15 @@ func (s *coordinatorLoop) run() error {
 		var expired <-chan time.Time
 
 		deadline := s.worker.demandRetryAt
+		var fenceDeadline time.Time
+		for _, when := range s.worker.fenceRetryAt {
+			if fenceDeadline.IsZero() || when.Before(fenceDeadline) {
+				fenceDeadline = when
+			}
+		}
+		if !fenceDeadline.IsZero() && (deadline.IsZero() || fenceDeadline.Before(deadline)) {
+			deadline = fenceDeadline
+		}
 		retryPending := false
 		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
 			deadline = s.worker.verificationRetryAt
@@ -68,7 +77,7 @@ func (s *coordinatorLoop) run() error {
 			if l.Local == nil {
 				continue
 			}
-			if l.Local.Phase == localAccepted || (s.worker.demandRetryAt.IsZero() && (l.Local.Phase == localDeclined || (s.demandObserved && l.Local.Phase == localOffered))) {
+			if l.Local.Phase == localAccepted || (s.worker.demandRetryAt.IsZero() && fenceDeadline.IsZero() && (l.Local.Phase == localDeclined || (s.demandObserved && l.Local.Phase == localOffered))) {
 				when := l.Local.Expires
 				if l.Local.expired() {
 					when = time.Now()
@@ -141,6 +150,11 @@ func (s *coordinatorLoop) redrive() error {
 	defer cancel()
 	if !time.Now().Before(s.worker.hostedBackoffUntil) {
 		s.worker.hostedBackoffUntil = time.Time{}
+	}
+	for name, when := range s.worker.fenceRetryAt {
+		if !time.Now().Before(when) {
+			delete(s.worker.fenceRetryAt, name)
+		}
 	}
 	if s.protectColdDevices() {
 		for _, name := range s.worker.names() {

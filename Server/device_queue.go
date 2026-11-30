@@ -27,14 +27,15 @@ func (s *deviceSlot) idle(now time.Time) bool {
 
 // Capacity is advertised by idle Mac workers, not inferred from repository demand.
 type deviceQueue struct {
-	mu      sync.Mutex
-	slots   [maximumAssignments]deviceSlot
-	waiting []string
-	wake    map[string]chan struct{}
+	mu        sync.Mutex
+	slots     [maximumAssignments]deviceSlot
+	waiting   []string
+	verifying map[string]bool
+	wake      map[string]chan struct{}
 }
 
 func newDeviceQueue(wake map[string]chan struct{}) *deviceQueue {
-	q := &deviceQueue{wake: wake}
+	q := &deviceQueue{wake: wake, verifying: make(map[string]bool)}
 	for i := range q.slots {
 		q.slots[i].changed = make(chan struct{}, 1)
 	}
@@ -53,7 +54,7 @@ func (q *deviceQueue) wait(owner string) {
 func (q *deviceQueue) canClaim(owner string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) != 0 && q.waiting[0] != owner {
+	if first := q.firstWaiter(); first != "" && first != owner {
 		return false
 	}
 	now := time.Now()
@@ -68,7 +69,7 @@ func (q *deviceQueue) canClaim(owner string) bool {
 func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) != 0 && q.waiting[0] != owner {
+	if first := q.firstWaiter(); first != "" && first != owner {
 		return 0, false
 	}
 	now := time.Now()
@@ -77,9 +78,7 @@ func (q *deviceQueue) claim(owner, runner string) (int, bool) {
 		if !slot.idle(now) {
 			continue
 		}
-		if len(q.waiting) != 0 {
-			q.waiting = q.waiting[1:]
-		}
+		q.waiting = slices.DeleteFunc(q.waiting, func(value string) bool { return value == owner })
 		slot.owner, slot.runner, slot.availableUntil = owner, runner, time.Time{}
 		q.wakeNext()
 		return i, true
@@ -94,6 +93,31 @@ func (q *deviceQueue) forget(owner string) {
 	q.wakeNext()
 }
 
+// Keep the queue's place while another repository uses a slot that arrives
+// during hosted verification. All callers of firstWaiter hold mu.
+func (q *deviceQueue) firstWaiter() string {
+	for _, owner := range q.waiting {
+		if !q.verifying[owner] {
+			return owner
+		}
+	}
+	return ""
+}
+
+func (q *deviceQueue) setVerifying(owner string, active bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.verifying[owner] == active {
+		return
+	}
+	if active {
+		q.verifying[owner] = true
+	} else {
+		delete(q.verifying, owner)
+	}
+	q.wakeNext()
+}
+
 func (q *deviceQueue) redrive(owner string) {
 	select {
 	case q.wake[owner] <- struct{}{}:
@@ -102,13 +126,14 @@ func (q *deviceQueue) redrive(owner string) {
 }
 
 func (q *deviceQueue) wakeNext() {
-	if len(q.waiting) == 0 {
+	owner := q.firstWaiter()
+	if owner == "" {
 		return
 	}
 	now := time.Now()
 	for i := range q.slots {
 		if q.slots[i].idle(now) {
-			q.redrive(q.waiting[0])
+			q.redrive(owner)
 			return
 		}
 	}

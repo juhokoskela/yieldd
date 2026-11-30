@@ -148,19 +148,19 @@ func TestTransientFenceErrorRetriesWithoutPausingQueue(t *testing.T) {
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatalf("transient fence failure errored queue: %v", err)
 	}
-	if c.paused != nil || c.demandRetryAt.IsZero() || w.dispatched != 0 {
-		t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v dispatched=%d", c.paused, c.demandRetryAt, w.dispatched)
+	if c.paused != nil || c.fenceRetryAt[request.Runner].IsZero() || w.dispatched != 0 {
+		t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v dispatched=%d", c.paused, c.fenceRetryAt[request.Runner], w.dispatched)
 	}
 
 	// Recover API and advance past retry window using an elapsed timestamp (matching production timer expiry).
 	c.bootstrap = w
-	c.demandRetryAt = time.Now().Add(-time.Second)
+	c.fenceRetryAt[request.Runner] = time.Now().Add(-time.Second)
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	if c.paused != nil || w.dispatched != 1 || !c.state.Leases[request.Runner].Local.Fenced || !c.demandRetryAt.IsZero() {
+	if c.paused != nil || w.dispatched != 1 || !c.state.Leases[request.Runner].Local.Fenced || !c.fenceRetryAt[request.Runner].IsZero() {
 		t.Fatalf("expected fence + dispatch after transient recovery: paused=%v dispatched=%d fenced=%v retryAt=%v",
-			c.paused, w.dispatched, c.state.Leases[request.Runner].Local.Fenced, c.demandRetryAt)
+			c.paused, w.dispatched, c.state.Leases[request.Runner].Local.Fenced, c.fenceRetryAt[request.Runner])
 	}
 }
 
@@ -281,12 +281,12 @@ func TestRemoveRunnerUntypedErrorRetriesWithoutPausingQueue(t *testing.T) {
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatalf("untyped RemoveRunner 5xx errored queue: %v", err)
 	}
-	if c.paused != nil || c.demandRetryAt.IsZero() || w.dispatched != 0 {
-		t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v dispatched=%d", c.paused, c.demandRetryAt, w.dispatched)
+	if c.paused != nil || c.fenceRetryAt[request.Runner].IsZero() || w.dispatched != 0 {
+		t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v dispatched=%d", c.paused, c.fenceRetryAt[request.Runner], w.dispatched)
 	}
 	// Restore runners API and let retry timer elapse: fencing succeeds and dispatches hosted.
 	c.runners = origRunners
-	c.demandRetryAt = time.Now().Add(-time.Second)
+	c.fenceRetryAt[request.Runner] = time.Now().Add(-time.Second)
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestLostFenceResponseCannotReauthorizeRemovedRunner(t *testing.T) {
 	}
 	// Next reconciliation completes the fence and dispatches the hosted replacement.
 	c.runners = origRunners
-	c.demandRetryAt = time.Now().Add(-time.Second)
+	c.fenceRetryAt[request.Runner] = time.Now().Add(-time.Second)
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -645,12 +645,12 @@ func TestFenceTimeoutPreservesRetryAndFenceIntentIgnoresBackwardClockStep(t *tes
 		if _, err := c.HandleDesiredRunnerCount(deadlineCtx, 1); err != nil {
 			t.Fatalf("fence timeout errored queue: %v", err)
 		}
-		if c.paused != nil || c.demandRetryAt.IsZero() {
-			t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v", c.paused, c.demandRetryAt)
+		if c.paused != nil || c.fenceRetryAt[slot0.Runner].IsZero() {
+			t.Fatalf("expected retryable backoff without queue pause: paused=%v retryAt=%v", c.paused, c.fenceRetryAt[slot0.Runner])
 		}
 		// Recover API and verify next retry completes fence and dispatches hosted.
 		c.runners = origRunners
-		c.demandRetryAt = time.Now().Add(-time.Second)
+		c.fenceRetryAt[slot0.Runner] = time.Now().Add(-time.Second)
 		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 			t.Fatal(err)
 		}
@@ -1132,6 +1132,13 @@ func TestIndependentJobCanUseLocalSlotWhileSiblingNeedsFence(t *testing.T) {
 	first := issueLocal(t, c, 0, 1)
 	c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
 	c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+	w.assignedJobs = 1
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if !c.fenceRetryAt[first.Runner].After(time.Now()) {
+		t.Fatal("expected pending fence retry")
+	}
 	w.assignedJobs = 2
 	issueLocal(t, c, 1, 2)
 }
@@ -1210,6 +1217,9 @@ func TestFullHybridQueuesKeepTheirTurnForReturningSlot(t *testing.T) {
 			if worlds[i].dispatched != 1 {
 				t.Fatalf("queue %d did not fill its hosted slot", i)
 			}
+		}
+		if _, err := loops[0].HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+			t.Fatal(err)
 		}
 		router.queue.pollNow(0)
 		synctest.Wait()

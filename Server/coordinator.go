@@ -60,6 +60,7 @@ type coordinator struct {
 	verificationRetryDelay time.Duration
 	maxFallbackRunners     int
 	demandRetryAt          time.Time
+	fenceRetryAt           map[string]time.Time
 	hostedCleanupRetry     map[string]time.Time
 	localCleanupDelay      map[string]time.Duration
 	hostedBackoffUntil     time.Time
@@ -265,6 +266,7 @@ func (a *assignment) replace(nextLease *lease) error {
 		return &journalWriteError{err}
 	}
 	if nextLease == nil {
+		delete(a.fenceRetryAt, a.lease.Name)
 		delete(a.busyConfirmedAt, a.lease.Name)
 		delete(a.hostedCleanupRetry, a.lease.Name)
 		delete(a.localCleanupDelay, a.lease.Name)
@@ -348,9 +350,8 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		return err
 	}
 	if c.fallbackCount() != 0 && !c.device.canClaim(c.state.Owner) {
-		// A queue already using fallback must not hold FIFO priority while
-		// blocked on GitHub. Rejoin after reconciliation if it still needs a Mac.
-		c.device.forget(c.state.Owner)
+		c.device.setVerifying(c.state.Owner, true)
+		defer c.device.setVerifying(c.state.Owner, false)
 	}
 	if a := c.nextHostedCleanup(); a != nil {
 		done, err := a.finishCleanup(ctx, false)
@@ -509,7 +510,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	if ctx.Err() != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			if !cleanupRetryScheduled && c.demandRetryAt.IsZero() && len(failures) == 0 {
+			if !cleanupRetryScheduled && len(c.fenceRetryAt) == 0 && c.demandRetryAt.IsZero() && len(failures) == 0 {
 				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
 			}
 			c.unverifiedRunners = unverifiedRunners
@@ -576,6 +577,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if c.hasPendingOffer() || len(c.state.Leases) >= maximumLeases {
 		return nil
 	}
+	c.device.setVerifying(c.state.Owner, false)
 	localAvailable := c.state.Config.DeviceID != "" && c.device.canClaim(c.state.Owner)
 	if !localAvailable {
 		if c.state.Config.LocalOnly {
@@ -686,14 +688,17 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 		if !l.needsFence() {
 			continue
 		}
+		if time.Now().Before(c.fenceRetryAt[name]) {
+			return false, nil
+		}
+		delete(c.fenceRetryAt, name)
 		busy, err := c.bootstrap.runnerBusy(ctx, c.state.Config.Repository, l.RunnerID)
 		if err != nil {
 			if ctx.Err() == context.Canceled {
 				return false, ctx.Err()
 			}
 			if transientFailure(err) {
-				delay := c.nextLocalRetryDelay(name)
-				c.demandRetryAt = time.Now().Add(delay)
+				delay := c.scheduleFenceRetry(name)
 				c.logger.Warn("Transient error checking expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", err)
 				return false, nil
 			}
@@ -728,10 +733,9 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 			if ctx.Err() == context.Canceled {
 				return false, ctx.Err()
 			}
-			// Scale Set SDK HTTP errors (including 5xx) are untyped errors; retry on demandRetryAt
+			// Scale Set SDK HTTP errors (including 5xx) are untyped errors; retry this runner
 			// instead of permanently pausing the queue while local siblings are active.
-			delay := c.nextLocalRetryDelay(name)
-			c.demandRetryAt = time.Now().Add(delay)
+			delay := c.scheduleFenceRetry(name)
 			c.logger.Warn("Failed to fence expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", &sdkError{"fence expired local runner", err})
 			return false, nil
 		}
@@ -746,6 +750,15 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 		c.logger.Warn("Expired unstarted local runner fenced before overflow", "runner", name, "device", l.Local.DeviceID)
 	}
 	return true, nil
+}
+
+func (c *coordinator) scheduleFenceRetry(name string) time.Duration {
+	if c.fenceRetryAt == nil {
+		c.fenceRetryAt = make(map[string]time.Time)
+	}
+	delay := c.nextLocalRetryDelay(name)
+	c.fenceRetryAt[name] = time.Now().Add(delay)
+	return delay
 }
 
 // A failed read cannot authorize a new runner. Keep the queue available for
