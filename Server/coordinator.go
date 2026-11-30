@@ -688,7 +688,7 @@ func (c *coordinator) possibleSupply() int {
 // could duplicate an existing runner and there is still an unmet job to place.
 func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand int) (bool, error) {
 	for _, name := range c.names() {
-		if demand <= c.supplyCount() || demand > c.possibleSupply() {
+		if ctx.Err() != nil || demand <= c.supplyCount() || demand > c.possibleSupply() {
 			break
 		}
 		l := c.state.Leases[name]
@@ -696,7 +696,7 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 			continue
 		}
 		if time.Now().Before(c.fenceRetryAt[name]) {
-			return false, nil
+			continue
 		}
 		delete(c.fenceRetryAt, name)
 		busy, err := c.bootstrap.runnerBusy(ctx, c.state.Config.Repository, l.RunnerID)
@@ -707,7 +707,7 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 			if transientFailure(err) {
 				delay := c.scheduleFenceRetry(name)
 				c.logger.Warn("Transient error checking expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", err)
-				return false, nil
+				continue
 			}
 			return false, err
 		}
@@ -744,7 +744,7 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 			// instead of permanently pausing the queue while local siblings are active.
 			delay := c.scheduleFenceRetry(name)
 			c.logger.Warn("Failed to fence expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", &sdkError{"fence expired local runner", err})
-			return false, nil
+			continue
 		}
 		next := *l.Local
 		next.Fenced = true
@@ -756,7 +756,16 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand i
 		delete(c.localCleanupDelay, name)
 		c.logger.Warn("Expired unstarted local runner fenced before overflow", "runner", name, "device", l.Local.DeviceID)
 	}
-	return true, nil
+	if err := ctx.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			if len(c.fenceRetryAt) == 0 {
+				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	return demand <= c.supplyCount() || demand > c.possibleSupply(), nil
 }
 
 func (c *coordinator) scheduleFenceRetry(name string) time.Duration {

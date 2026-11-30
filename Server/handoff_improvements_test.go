@@ -1282,3 +1282,39 @@ func TestIndependentOfferCanExpireBeforeSiblingFenceRetry(t *testing.T) {
 		}
 	})
 }
+
+type unavailableRunnerLookup struct {
+	bootstrapAPI
+	runnerID int
+}
+
+func (api unavailableRunnerLookup) runnerBusy(ctx context.Context, repository string, id int) (bool, error) {
+	if id == api.runnerID {
+		return false, &apiError{status: 503}
+	}
+	return api.bootstrapAPI.runnerBusy(ctx, repository, id)
+}
+
+func TestFenceFailureLeavesIndependentSiblingRemovable(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 2)
+	issueLocal(t, c, 0, 2)
+	issueLocal(t, c, 1, 2)
+	names := c.names()
+	for _, name := range names {
+		c.state.Leases[name].Local.Expires = time.Now().Add(-time.Second)
+	}
+	c.bootstrap = unavailableRunnerLookup{w, c.state.Leases[names[0]].RunnerID}
+	w.assignedJobs = 2
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if !c.fenceRetryAt[names[0]].After(time.Now()) || !c.state.Leases[names[1]].Local.Fenced || w.dispatched != 1 {
+		t.Fatal("expected one deferred fence and one replacement", c.fenceRetryAt, w.dispatched)
+	}
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if w.dispatched != 1 {
+		t.Fatal("duplicate replacement while the first fence is uncertain")
+	}
+}
