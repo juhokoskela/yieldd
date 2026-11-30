@@ -1411,6 +1411,159 @@ func TestSupervisorReloadPreservesHostedOutcomesAfterSyncFailures(t *testing.T) 
 		})
 	})
 
+	t.Run("hybrid-rejected-dispatch-pre-rename-cleanup-intent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 0)
+			w.dispatchErr = &apiError{422}
+			// Fail save #3 (beginCleanup("rejected")) before rename so state.json still holds
+			// only DispatchIntent=true, CleanupIntent=false, RunID=0.
+			var saves atomic.Int64
+			c.save = func(next *state) error {
+				if saves.Add(1) == 3 {
+					return syscall.ENOSPC
+				}
+				return store.save(next)
+			}
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			reloaded := make(chan struct{}, 1)
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					select {
+					case reloaded <- struct{}{}:
+					default:
+					}
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+			savedBefore, err := store.read()
+			if err != nil || saves.Load() != 3 || len(savedBefore.Leases) != 1 {
+				t.Fatalf("expected pre-rename failure on write #3 leaving dispatch intent on disk: saves=%d saved=%+v err=%v", saves.Load(), savedBefore, err)
+			}
+			for _, l := range savedBefore.Leases {
+				if !l.DispatchIntent || l.CleanupIntent || l.RunID != 0 {
+					t.Fatalf("expected undispatched cleanup-less lease on disk before reload, got %+v", l)
+				}
+			}
+			w.dispatchErr = nil
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			<-reloaded
+			synctest.Wait()
+			if err := p.loop.invoke(ctx, func(context.Context) error {
+				worker := p.loop.worker
+				if !worker.hostedDisabled || len(worker.state.Leases) != 0 || len(w.runners) != 0 || w.secret != "" || w.dispatched != 1 {
+					return fmt.Errorf("rejected dispatch did not clean up or disable hosted after pre-rename reload: disabled=%v leases=%d runners=%d secret=%q dispatched=%d",
+						worker.hostedDisabled, len(worker.state.Leases), len(w.runners), w.secret, w.dispatched)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Verify local Mac provisioning continues normally on the recovered hybrid queue.
+			if offer := router.queue.pollNow(0); offer != nil {
+				t.Fatalf("unexpected pre-existing offer on slot 0: %+v", offer)
+			}
+			synctest.Wait()
+			offer := router.queue.pollNow(0)
+			if offer == nil {
+				t.Fatal("hybrid queue did not offer local work after recovering rejected hosted dispatch")
+			}
+			req := requestFor(offer)
+			if err := router.invoke(ctx, req, func(ctx context.Context, worker *coordinator) error {
+				_, err := worker.acceptDevice(ctx, req)
+				return err
+			}); err != nil {
+				t.Fatalf("local acceptance failed after hosted rejection recovery: %v", err)
+			}
+			if err := p.loop.invoke(ctx, func(context.Context) error {
+				if len(w.runners) != 1 || w.dispatched != 1 {
+					return fmt.Errorf("expected 1 local runner and 1 total hosted dispatch attempt: runners=%d dispatched=%d", len(w.runners), w.dispatched)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("hosted-only-rejected-dispatch-pre-rename-cleanup-intent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := newFixture(t)
+			w.dispatchErr = &apiError{422}
+			var saves atomic.Int64
+			c.save = func(next *state) error {
+				if saves.Add(1) == 3 {
+					return syscall.ENOSPC
+				}
+				return store.save(next)
+			}
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+			p.store = store
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					return &controlledMessages{initial: 1}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter("", []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			synctest.Wait()
+			if saves.Load() != 3 {
+				t.Fatalf("expected pre-rename failure on write #3, got %d", saves.Load())
+			}
+			w.dispatchErr = nil
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "bootstrap dispatch rejected") {
+					t.Fatalf("expected permanent hosted-only stop after cleaning up pre-rename rejected lease, got %v", err)
+				}
+			default:
+				cancel()
+				<-done
+				t.Fatal("hosted-only queue did not stop after cleaning up pre-rename rejected lease")
+			}
+			if saved, err := store.read(); err != nil || len(saved.Leases) != 0 || w.runner != nil || w.secret != "" || w.dispatched != 1 {
+				t.Fatalf("pre-rename rejected hosted-only queue left artifacts or redispatched: leases=%v runner=%v secret=%q dispatched=%d err=%v",
+					saved, w.runner, w.secret, w.dispatched, err)
+			}
+		})
+	})
+
 	t.Run("hybrid-rate-limited-final-deletion-sync", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())

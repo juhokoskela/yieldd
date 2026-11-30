@@ -76,6 +76,7 @@ type coordinator struct {
 	localProbeAfter        map[string]time.Time
 	busyConfirmedAt        map[string]time.Time
 	observedExpired        map[string]time.Time
+	pendingCleanupIntent   map[string]string
 	pendingHostedCleanup   *hostedCleanupOutcome
 }
 
@@ -365,6 +366,7 @@ func (a *assignment) replace(nextLease *lease) error {
 		delete(a.localProbeAfter, a.lease.Name)
 		delete(a.busyConfirmedAt, a.lease.Name)
 		delete(a.observedExpired, a.lease.Name)
+		delete(a.pendingCleanupIntent, a.lease.Name)
 		delete(a.cleanupRetry, a.lease.Name)
 		delete(a.fenceDelay, a.lease.Name)
 	}
@@ -1176,12 +1178,19 @@ func (a *assignment) beginCleanup(conclusion string) error {
 	if l.CleanupIntent {
 		return nil
 	}
+	if l.Local == nil {
+		if a.pendingCleanupIntent == nil {
+			a.pendingCleanupIntent = make(map[string]string)
+		}
+		a.pendingCleanupIntent[l.Name] = conclusion
+	}
 	nextLease := *l
 	nextLease.CleanupIntent = true
 	nextLease.Conclusion = conclusion
 	if err := a.replace(&nextLease); err != nil {
 		return fmt.Errorf("persist cleanup intent: %w", err)
 	}
+	delete(a.pendingCleanupIntent, l.Name)
 	return nil
 }
 

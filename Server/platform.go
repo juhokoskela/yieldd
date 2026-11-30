@@ -320,6 +320,14 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 			saved.Leases[name] = &nextLease
 		}
 	}
+	for name, conclusion := range previous.pendingCleanupIntent {
+		if l := saved.Leases[name]; l != nil && l.Local == nil && !l.CleanupIntent {
+			nextLease := *l
+			nextLease.CleanupIntent = true
+			nextLease.Conclusion = conclusion
+			saved.Leases[name] = &nextLease
+		}
+	}
 	if err := p.store.dropOffers(saved); err != nil {
 		return err
 	}
