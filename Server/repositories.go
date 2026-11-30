@@ -83,8 +83,13 @@ func parseRepositoryRoutes(value string, repositories, localOnly []string) (map[
 	}
 	routes := make(map[string]repositoryRoute, len(entries))
 	for _, entry := range entries {
-		entry.Repository = strings.ToLower(strings.TrimSpace(entry.Repository))
-		entry.Infrastructure = strings.ToLower(strings.TrimSpace(entry.Infrastructure))
+		entry.Repository = strings.TrimSpace(entry.Repository)
+		entry.Infrastructure = strings.TrimSpace(entry.Infrastructure)
+		if !validRepository(entry.Repository) || !validRepository(entry.Infrastructure) {
+			return nil, errors.New("route repository and infrastructure must be OWNER/REPOSITORY")
+		}
+		entry.Repository = strings.ToLower(entry.Repository)
+		entry.Infrastructure = strings.ToLower(entry.Infrastructure)
 		if !slices.Contains(repositories, entry.Repository) {
 			return nil, fmt.Errorf("repository route %q must also appear in --repositories", entry.Repository)
 		}
@@ -106,11 +111,11 @@ func repositoryList(value string) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for i, name := range names {
-		name = strings.ToLower(strings.TrimSpace(name))
-		_, repository, _ := strings.Cut(name, "/")
-		if !repositoryPattern.MatchString(name) || repository == "." || repository == ".." {
+		name = strings.TrimSpace(name)
+		if !validRepository(name) {
 			return nil, errors.New("repositories must be a comma-separated list of OWNER/REPOSITORY names")
 		}
+		name = strings.ToLower(name)
 		if seen[name] {
 			return nil, fmt.Errorf("duplicate repository %s", name)
 		}

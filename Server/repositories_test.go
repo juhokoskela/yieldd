@@ -343,3 +343,31 @@ func TestEmptyQueueAdoptsRoutingAndKeepsIdentity(t *testing.T) {
 		t.Fatalf("old acknowledgement after route change: %v", err)
 	}
 }
+
+func TestRepositoryGrammarBeforeCaseFolding(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		valid bool
+	}{
+		{"A/._-", true}, {strings.Repeat("a", 39) + "/b", true}, {strings.Repeat("a", 40) + "/b", false},
+		{"a/" + strings.Repeat("b", 100), true}, {"a/" + strings.Repeat("b", 101), false},
+		{"-a/b", false}, {"a-/b", false}, {"a/.", false}, {"a/..", false}, {"K/repo", false}, {"a/K", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig
+			cfg.Repository = tc.name
+			if err := cfg.validate(); (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
+			names, err := repositoryList(tc.name)
+			if (err == nil) != tc.valid || tc.valid && names[0] != strings.ToLower(tc.name) {
+				t.Fatal(names, err)
+			}
+		})
+	}
+	for _, route := range []string{`[{"repository":"K/repo","infrastructure":"a/b"}]`, `[{"repository":"k/repo","infrastructure":"K/repo"}]`} {
+		if _, err := parseRepositoryRoutes(route, []string{"k/repo"}, nil); err == nil {
+			t.Fatal("route folded non-ASCII identifier")
+		}
+	}
+}

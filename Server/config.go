@@ -33,7 +33,12 @@ func (c config) scaleSetName() string {
 	return "yieldd"
 }
 
-var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$`)
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}$`)
+
+func validRepository(repository string) bool {
+	_, name, _ := strings.Cut(repository, "/")
+	return repositoryPattern.MatchString(repository) && name != "." && name != ".."
+}
 
 func (c config) validate() error {
 	if c.Platform != "" && c.Platform != "macos" {
@@ -46,8 +51,7 @@ func (c config) validate() error {
 		}
 	}
 	for _, repository := range []string{c.Repository, c.Infrastructure} {
-		_, name, _ := strings.Cut(repository, "/")
-		if !repositoryPattern.MatchString(repository) || name == "." || name == ".." {
+		if !validRepository(repository) {
 			return errors.New("repository and infrastructure must be OWNER/REPOSITORY")
 		}
 	}
