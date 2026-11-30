@@ -136,6 +136,7 @@ func TestLocalCleanupMustConfirmRegistrationIsIdle(t *testing.T) {
 		t.Fatalf("cleanup intent lost or busy registration removed: %v", err)
 	}
 	c.state = saved
+	c.hostedCleanupRetry = nil // A restarted coordinator has no in-memory retry timer.
 	w.busy = false
 	if err := c.completeDevice(t.Context(), request); err != nil {
 		t.Fatal(err)

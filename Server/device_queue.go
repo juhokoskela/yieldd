@@ -226,6 +226,9 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	slot := &q.slots[index]
+	if slot.recheck {
+		return nil
+	}
 	if slot.owner == "" {
 		slot.availableUntil = time.Now().Add(availabilityLifetime)
 		q.wakeNext()

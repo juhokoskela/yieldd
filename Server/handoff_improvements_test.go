@@ -1040,34 +1040,182 @@ func TestUncertainCleanupReservesOnlyItsOwnJob(t *testing.T) {
 	}
 }
 
-func TestHybridExpiredOfferWakesForSiblingDuringHostedBackoff(t *testing.T) {
+func TestHybridRetiredOfferWakesForSiblingDuringHostedBackoff(t *testing.T) {
+	for _, phase := range []string{"expired", "declined"} {
+		t.Run(phase, func(t *testing.T) {
+			c, w, _ := concurrentFixture(t, 2)
+			wake := make(chan struct{}, 1)
+			c.device.wake = map[string]chan struct{}{c.state.Owner: wake}
+			w.assignedJobs = 1
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			offer := c.device.pollNow(0)
+			c.device.clearAvailability(1)
+			if phase == "declined" {
+				if err := c.declineDevice(requestFor(offer)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				c.state.Leases[offer.Runner].Local.Expires = time.Now().Add(-time.Second)
+			}
+			c.hostedBackoffUntil = time.Now().Add(time.Minute)
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-wake:
+			default:
+			} // Drain any redrive caused by retiring the offer.
+			c.device.pollNow(1)
+			select {
+			case <-wake:
+			default:
+				t.Fatal("fresh sibling capacity did not wake its waiting queue")
+			}
+			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			if c.device.pollNow(1) == nil {
+				t.Fatal("no replacement local offer")
+			}
+		})
+	}
+}
+
+func TestAcceptReservesExpiredIssuedSiblingAndUncertainCleanup(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 3)
+	first := issueLocal(t, c, 0, 3)
+	second := issueLocal(t, c, 1, 3)
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 3); err != nil {
+		t.Fatal(err)
+	}
+	offer := c.device.pollNow(2)
+	if offer == nil {
+		t.Fatal("missing third offer")
+	}
+	c.state.Leases[first.Runner].CleanupIntent = true
+	c.state.Leases[second.Runner].Local.Expires = time.Now().Add(-time.Second)
+	w.assignedJobs = 2
+	_, err := c.acceptDevice(t.Context(), requestFor(offer))
+	var rejected *deviceError
+	if !errors.As(err, &rejected) || rejected.status != 410 || len(w.runners) != 2 {
+		t.Fatal(err, w.runners)
+	}
+	w.assignedJobs = 3
+	if _, err := c.acceptDevice(t.Context(), requestFor(offer)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFenceStopsOnceDemandIsCovered(t *testing.T) {
 	c, w, _ := concurrentFixture(t, 2)
-	wake := make(chan struct{}, 1)
-	c.device.wake = map[string]chan struct{}{c.state.Owner: wake}
+	first := issueLocal(t, c, 0, 2)
+	second := issueLocal(t, c, 1, 2)
+	for _, req := range []deviceRequest{first, second} {
+		c.state.Leases[req.Runner].Local.Expires = time.Now().Add(-time.Second)
+	}
+	w.busy = true
 	w.assignedJobs = 1
+	calls := 0
+	c.bootstrap = busyCounter{w, &calls}
 	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	offer := c.device.pollNow(0)
-	c.state.Leases[offer.Runner].Local.Expires = time.Now().Add(-time.Second)
-	c.hostedBackoffUntil = time.Now().Add(time.Minute)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
+	if calls != 1 || len(w.runners) != 2 || w.dispatched != 0 {
+		t.Fatal(calls, len(w.runners), w.dispatched)
 	}
-	select {
-	case <-wake:
-	default:
-	} // Drain any redrive caused by retiring the offer.
-	c.device.pollNow(1)
-	select {
-	case <-wake:
-	default:
-		t.Fatal("fresh sibling capacity did not wake its waiting queue")
+}
+
+func TestIndependentJobCanUseLocalSlotWhileSiblingNeedsFence(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 2)
+	first := issueLocal(t, c, 0, 1)
+	c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
+	c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+	w.assignedJobs = 2
+	issueLocal(t, c, 1, 2)
+}
+
+func TestFinalCleanupSaveConsumesCallbackBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, store := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 2)
+		second := issueLocal(t, c, 1, 2)
+		c.state.Leases[first.Runner].CleanupIntent = true
+		w.assignedJobs = 1
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		c.save = func(s *state) error {
+			if s.Leases[first.Runner] == nil {
+				<-ctx.Done()
+			}
+			return store.save(s)
+		}
+		if _, err := c.HandleDesiredRunnerCount(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		if c.paused != nil || c.state.Leases[first.Runner] != nil || c.state.Leases[second.Runner] == nil || !c.demandRetryAt.After(time.Now()) {
+			t.Fatal("expected a fresh reconciliation turn after cleanup", c.paused, c.demandRetryAt)
+		}
+	})
+}
+
+func TestExpiredPollCannotRepublishAvailability(t *testing.T) {
+	c, _, _ := concurrentFixture(t, 1)
+	q := c.device
+	q.setPolling(0, true)
+	q.expireAllAvailability()
+	q.pollNow(0)
+	if q.canClaim(c.state.Owner) {
+		t.Fatal("invalidated poll republished availability")
 	}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
+	q.setPolling(0, false)
+	q.pollNow(0)
+	if !q.canClaim(c.state.Owner) {
+		t.Fatal("fresh poll did not restore availability")
 	}
-	if c.device.pollNow(1) == nil {
-		t.Fatal("no replacement local offer")
-	}
+}
+
+func TestHostedRetrySurvivesCoordinatorCallCrossingDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		if err := loop.invoke(t.Context(), func(context.Context) error {
+			loop.demandObserved = true
+			loop.desiredCount, w.assignedJobs = 1, 1
+			c.hostedBackoffUntil = time.Now().Add(cleanupRetryDelay)
+			time.Sleep(2 * cleanupRetryDelay)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if w.dispatched != 1 {
+			t.Fatalf("expected dispatch after backoff, got %d", w.dispatched)
+		}
+	})
+}
+
+func TestFullHybridQueuesKeepTheirTurnForReturningSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		router, loops, worlds := routerFixture(t, false)
+		for i, loop := range loops {
+			worlds[i].assignedJobs = 2
+			if _, err := loop.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if worlds[i].dispatched != 1 {
+				t.Fatalf("queue %d did not fill its hosted slot", i)
+			}
+		}
+		router.queue.pollNow(0)
+		synctest.Wait()
+		offer := router.queue.pollNow(0)
+		if offer == nil || offer.Owner != loops[0].worker.state.Owner {
+			t.Fatal("first queue lost its FIFO turn", offer)
+		}
+	})
 }

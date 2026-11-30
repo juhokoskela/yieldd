@@ -148,16 +148,27 @@ func (c *coordinator) hostedBackoffActive() bool {
 	return time.Now().Before(c.hostedBackoffUntil)
 }
 
-func (c *coordinator) scheduleLocalCleanupRetry(name string) {
-	if c.hostedCleanupRetry == nil {
-		c.hostedCleanupRetry = make(map[string]time.Time)
-	}
+func (c *coordinator) nextLocalRetryDelay(name string) time.Duration {
 	if c.localCleanupDelay == nil {
 		c.localCleanupDelay = make(map[string]time.Duration)
 	}
 	delay := min(max(cleanupRetryDelay, c.localCleanupDelay[name]*2), verificationMaximumRetryDelay)
 	c.localCleanupDelay[name] = delay
-	c.hostedCleanupRetry[name] = time.Now().Add(delay)
+	return delay
+}
+
+func (c *coordinator) scheduleLocalCleanupRetry(name string) {
+	if c.hostedCleanupRetry == nil {
+		c.hostedCleanupRetry = make(map[string]time.Time)
+	}
+	c.hostedCleanupRetry[name] = time.Now().Add(c.nextLocalRetryDelay(name))
+}
+
+func (c *coordinator) scheduleRetryAfterLocalCleanup(ctx context.Context, name string, err error) {
+	if !errors.Is(err, runnerStillBusy) && ctx.Err() != context.DeadlineExceeded {
+		delete(c.localCleanupDelay, name)
+	}
+	c.scheduleLocalCleanupRetry(name)
 }
 
 func (c *coordinator) needsDemandRefresh() bool {
@@ -180,13 +191,16 @@ func (c *coordinator) names() []string {
 	return slices.Sorted(maps.Keys(c.state.Leases))
 }
 
-func (c *coordinator) surplusAssignments(count int) map[string]bool {
+func (c *coordinator) surplusAssignments(count int, reserveExpired bool) map[string]bool {
 	count = max(count, 0)
 	var idle, pending []string
 	uncertain := 0
 	for _, name := range c.names() {
 		l := c.state.Leases[name]
 		if !l.countsAsSupply() {
+			if reserveExpired && l.needsFence() {
+				uncertain++
+			}
 			continue
 		}
 		if l.CleanupIntent {
@@ -333,7 +347,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.fallbackCount() != 0 {
+	if c.fallbackCount() != 0 && !c.device.canClaim(c.state.Owner) {
 		// A queue already using fallback must not hold FIFO priority while
 		// blocked on GitHub. Rejoin after reconciliation if it still needs a Mac.
 		c.device.forget(c.state.Owner)
@@ -375,7 +389,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	}
 	var surplus map[string]bool
 	if !c.demandUnavailable && c.demandRetryAt.IsZero() && (c.paused == nil || count == 0) {
-		surplus = c.surplusAssignments(count)
+		surplus = c.surplusAssignments(count, false)
 	}
 	var runs map[string]*bootstrapRunResult
 	if !retryLater {
@@ -418,7 +432,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		return reconcilePriority(a) - reconcilePriority(b)
 	})
 	provisioningPaused := c.paused != nil
-	cleanupTimedOut := false
+	cleanupRetryScheduled := false
 	for _, name := range names {
 		if ctx.Err() != nil {
 			break
@@ -464,15 +478,15 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		var sdkErr *sdkError
 		if err != nil && !isJournalWrite(err) && !onlyCancellation(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && (transientFailure(err) || errors.As(err, &sdkErr)) {
-			cleanupTimedOut = ctx.Err() == context.DeadlineExceeded
-			if !errors.Is(err, runnerStillBusy) && !cleanupTimedOut {
-				delete(c.localCleanupDelay, name)
-			}
-			c.scheduleLocalCleanupRetry(name)
+			cleanupRetryScheduled = true
+			c.scheduleRetryAfterLocalCleanup(ctx, name, err)
 			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", c.localCleanupDelay[name], "error", err)
 			continue
 		}
 		if err != nil {
+			if local != nil && l.CleanupIntent && !isJournalWrite(err) && !onlyCancellation(err) {
+				c.scheduleLocalCleanupRetry(name)
+			}
 			failures = append(failures, err)
 			if isJournalWrite(err) {
 				return errors.Join(failures...)
@@ -486,7 +500,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 			continue
 		}
-		if done && local != nil && local.Phase == localOffered && local.expired() && !c.state.Config.LocalOnly &&
+		if done && local != nil && (local.Phase == localOffered || local.Phase == localDeclined) && local.expired() && !c.state.Config.LocalOnly &&
 			count > 0 && !provisioningPaused && !c.demandUnavailable && (c.hostedBackoffActive() || c.fallbackFull()) {
 			c.refreshDemand = true
 			c.device.wait(c.state.Owner)
@@ -494,7 +508,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		completed = completed || (done && !(c.state.Config.LocalOnly && local != nil && local.Phase != localIssued))
 	}
 	if ctx.Err() != nil {
-		if ctx.Err() == context.DeadlineExceeded && (cleanupTimedOut || !c.demandRetryAt.IsZero()) {
+		if ctx.Err() == context.DeadlineExceeded {
+			if !cleanupRetryScheduled && c.demandRetryAt.IsZero() && len(failures) == 0 {
+				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			}
 			c.unverifiedRunners = unverifiedRunners
 			return errors.Join(failures...)
 		}
@@ -592,13 +609,17 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
+			return nil
+		}
 		return err
 	}
-	ready, _, err := c.fenceExpiredLocalForOverflow(ctx)
+	ready, err := c.fenceExpiredLocalForOverflow(ctx, count)
 	if err != nil {
 		return err
 	}
-	if !ready || count <= c.supplyCount() {
+	if !ready || count <= c.possibleSupply() {
 		return nil
 	}
 	if c.state.Config.LocalOnly {
@@ -638,29 +659,51 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	return nil
 }
 
-func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context) (ready bool, busyPromoted bool, err error) {
+func (l *lease) needsFence() bool {
+	local := l.Local
+	return !l.CleanupIntent && local != nil && local.Phase == localIssued && !local.JobStarted &&
+		!local.JobCompleted && !local.Fenced && (local.expired() || local.FenceIntent)
+}
+
+func (c *coordinator) possibleSupply() int {
+	total := 0
+	for _, l := range c.state.Leases {
+		if l.countsAsSupply() || l.needsFence() {
+			total++
+		}
+	}
+	return total
+}
+
+// Demand includes any offer already being converted. Fence only while its replacement
+// could duplicate an existing runner and there is still an unmet job to place.
+func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context, demand int) (bool, error) {
 	for _, name := range c.names() {
+		if demand <= c.supplyCount() || demand > c.possibleSupply() {
+			break
+		}
 		l := c.state.Leases[name]
-		if l == nil || l.CleanupIntent || l.Local == nil || l.Local.Phase != localIssued || l.Local.JobStarted || l.Local.Fenced || (!l.Local.expired() && !l.Local.FenceIntent) {
+		if !l.needsFence() {
 			continue
 		}
 		busy, err := c.bootstrap.runnerBusy(ctx, c.state.Config.Repository, l.RunnerID)
 		if err != nil {
 			if ctx.Err() == context.Canceled {
-				return false, busyPromoted, ctx.Err()
+				return false, ctx.Err()
 			}
 			if transientFailure(err) {
-				c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
-				c.logger.Warn("Transient error checking expired local runner before overflow; retrying", "runner", name, "retry_delay", cleanupRetryDelay, "error", err)
-				return false, busyPromoted, nil
+				delay := c.nextLocalRetryDelay(name)
+				c.demandRetryAt = time.Now().Add(delay)
+				c.logger.Warn("Transient error checking expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", err)
+				return false, nil
 			}
-			return false, busyPromoted, err
+			return false, err
 		}
 		if busy {
 			if err := c.assigned(name).promoteToStarted(); err != nil {
-				return false, busyPromoted, err
+				return false, err
 			}
-			busyPromoted = true
+			delete(c.localCleanupDelay, name)
 			continue
 		}
 		if !l.Local.FenceIntent {
@@ -669,7 +712,7 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context) (ready b
 			intent := *l.Local
 			intent.FenceIntent = true
 			if err := c.assigned(name).saveLocal(&intent); err != nil {
-				return false, busyPromoted, err
+				return false, err
 			}
 			delete(c.busyConfirmedAt, name)
 			l = c.state.Leases[name]
@@ -677,30 +720,32 @@ func (c *coordinator) fenceExpiredLocalForOverflow(ctx context.Context) (ready b
 		if err := c.runners.RemoveRunner(ctx, int64(l.RunnerID)); err != nil && !errors.Is(err, scaleset.RunnerNotFoundError) {
 			if errors.Is(err, scaleset.JobStillRunningError) {
 				if saveErr := c.assigned(name).promoteToStarted(); saveErr != nil {
-					return false, busyPromoted, saveErr
+					return false, saveErr
 				}
-				busyPromoted = true
+				delete(c.localCleanupDelay, name)
 				continue
 			}
 			if ctx.Err() == context.Canceled {
-				return false, busyPromoted, ctx.Err()
+				return false, ctx.Err()
 			}
 			// Scale Set SDK HTTP errors (including 5xx) are untyped errors; retry on demandRetryAt
 			// instead of permanently pausing the queue while local siblings are active.
-			c.demandRetryAt = time.Now().Add(cleanupRetryDelay)
-			c.logger.Warn("Failed to fence expired local runner before overflow; retrying", "runner", name, "retry_delay", cleanupRetryDelay, "error", &sdkError{"fence expired local runner", err})
-			return false, busyPromoted, nil
+			delay := c.nextLocalRetryDelay(name)
+			c.demandRetryAt = time.Now().Add(delay)
+			c.logger.Warn("Failed to fence expired local runner before overflow; retrying", "runner", name, "retry_delay", delay, "error", &sdkError{"fence expired local runner", err})
+			return false, nil
 		}
 		next := *l.Local
 		next.Fenced = true
 		next.FenceIntent = false
 		if err := c.assigned(name).saveLocal(&next); err != nil {
-			return false, busyPromoted, err
+			return false, err
 		}
 		delete(c.busyConfirmedAt, name)
+		delete(c.localCleanupDelay, name)
 		c.logger.Warn("Expired unstarted local runner fenced before overflow", "runner", name, "device", l.Local.DeviceID)
 	}
-	return true, busyPromoted, nil
+	return true, nil
 }
 
 // A failed read cannot authorize a new runner. Keep the queue available for

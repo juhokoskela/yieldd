@@ -49,7 +49,7 @@ func (s *coordinatorLoop) run() error {
 		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
 			deadline = s.worker.verificationRetryAt
 		}
-		if s.worker.hostedBackoffActive() && (deadline.IsZero() || s.worker.hostedBackoffUntil.Before(deadline)) {
+		if !s.worker.hostedBackoffUntil.IsZero() && (deadline.IsZero() || s.worker.hostedBackoffUntil.Before(deadline)) {
 			deadline = s.worker.hostedBackoffUntil
 		}
 		protectDevices := s.protectColdDevices()
@@ -139,6 +139,9 @@ func (s *coordinatorLoop) redrive() error {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
+	if !time.Now().Before(s.worker.hostedBackoffUntil) {
+		s.worker.hostedBackoffUntil = time.Time{}
+	}
 	if s.protectColdDevices() {
 		for _, name := range s.worker.names() {
 			a := s.worker.assigned(name)
@@ -153,13 +156,11 @@ func (s *coordinatorLoop) redrive() error {
 				if isJournalWrite(err) || onlyCancellation(err) {
 					return err
 				}
-				if errors.Is(err, runnerStillBusy) {
-					s.worker.scheduleLocalCleanupRetry(name)
-				} else {
-					delete(s.worker.hostedCleanupRetry, name)
-					delete(s.worker.localCleanupDelay, name)
-				}
+				s.worker.scheduleRetryAfterLocalCleanup(ctx, name, err)
 				s.worker.logger.Warn("Local cleanup retained during session setup", "runner", name, "error", err)
+			}
+			if ctx.Err() != nil {
+				return s.ctx.Err()
 			}
 		}
 		return nil

@@ -126,12 +126,12 @@ func (a *assignment) accept(ctx context.Context, request deviceRequest) (*device
 	if a.paused != nil || a.demandUnavailable || l == nil || l.Local == nil || l.Local.Slot != request.Slot || l.CleanupIntent || l.Local.Phase != localOffered || l.Local.expired() {
 		return nil, &deviceError{status: http.StatusGone, message: "offer is no longer available; clean up without starting a runner"}
 	}
-	if a.needsDemandRefresh() {
+	if a.needsDemandRefresh() || a.possibleSupply() > a.supplyCount() {
 		count, err := a.readPlacementDemand(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if l.Local.expired() || !a.demandRetryAt.IsZero() || a.surplusAssignments(count)[l.Name] {
+		if l.Local.expired() || !a.demandRetryAt.IsZero() || a.surplusAssignments(count, true)[l.Name] {
 			return nil, &deviceError{status: http.StatusGone, message: "offer no longer has confirmed demand"}
 		}
 	}
@@ -314,6 +314,9 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	if l.Local.Slot != request.Slot {
 		return &deviceError{status: http.StatusConflict, message: "assignment belongs to another worker slot"}
 	}
+	if l.CleanupIntent && time.Now().Before(a.hostedCleanupRetry[l.Name]) {
+		return nil
+	}
 	if err := a.beginCleanup(""); err != nil {
 		return err
 	}
@@ -378,14 +381,14 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		}
 		return a.finishCleanup(ctx, true)
 	}
-	ready, busyPromoted, err := a.fenceExpiredLocalForOverflow(ctx)
+	ready, err := a.fenceExpiredLocalForOverflow(ctx, demand+1)
 	if err != nil {
 		return false, err
 	}
 	if !ready {
 		return false, nil
 	}
-	if busyPromoted && demand <= a.supplyCount()-1 {
+	if demand <= a.possibleSupply()-1 {
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
 		}
