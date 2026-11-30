@@ -259,14 +259,10 @@ func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) 
 }
 
 func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCall, run func(context.Context) error) error {
-	return s.enqueue(calls, coordinatorCall{ctx: ctx, run: run})
-}
-
-func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinatorCall) error {
-	call.result = make(chan error, 1)
+	call := coordinatorCall{ctx: ctx, run: run, result: make(chan error, 1)}
 	select {
-	case <-call.ctx.Done():
-		return call.ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	case calls <- call:
