@@ -102,8 +102,10 @@ func connectedHTTPErrorsIdentifyTheRequestAndCoordinatorReason(_ platform: Runne
     let server = try ConnectedHTTPFixture(response: "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
     defer { server.close() }
     let original = server.client
+    var reportedErrors: [String] = []
     let client = ConnectedHTTPClient(server: original.server, deviceID: original.deviceID,
-        token: original.token, platform: platform, slot: 2, checkCancellation: {})
+        token: original.token, platform: platform, slot: 2, checkCancellation: {},
+        connectionChanged: { _, message in if let message { reportedErrors.append(message) } })
     let offer = try ConnectedOffer(owner: client.deviceID,
         runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo",
         platform: platform == .linux ? "linux" : "macos", architecture: "arm64", slot: 2)
@@ -120,6 +122,7 @@ func connectedHTTPErrorsIdentifyTheRequestAndCoordinatorReason(_ platform: Runne
         let prefix = platform == .linux ? "/v1/" : "/v1/macos/"
         #expect(describeError(error) == "The coordinator returned HTTP 409 for POST \(prefix)\(action) (\(platform.rawValue) ARM64 slot 2): \(reason). Any unacknowledged cleanup remains in the local journal.")
         #expect(isTransientConnectedFailure(error) == (action == "poll"))
+        #expect(reportedErrors.isEmpty == (action == "poll"))
         #expect(!describeError(error).contains(server.token))
     }
 }

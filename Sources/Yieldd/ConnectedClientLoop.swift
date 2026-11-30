@@ -77,7 +77,7 @@ func runConnectedClient(
             let nextOffer: ConnectedOffer?
             do {
                 nextOffer = try poll()
-            } catch ConnectedRunnerError.http(409, _, "one poll per worker slot") where cancelledPoll {
+            } catch let error as ConnectedRunnerError where cancelledPoll && error.isOverlappingPoll {
                 // The server may still be unwinding the poll we just cancelled.
                 cancelledPoll = false
                 try wait(0.2)
@@ -117,6 +117,13 @@ func runConnectedClient(
             // Never retry acceptance or execution. Reconcile the recorded assignment first.
             try recoverWithRetry()
         }
+    }
+}
+
+extension ConnectedRunnerError {
+    var isOverlappingPoll: Bool {
+        if case .http(409, _, "one poll per worker slot") = self { return true }
+        return false
     }
 }
 

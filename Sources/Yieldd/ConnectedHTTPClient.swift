@@ -102,6 +102,9 @@ final class ConnectedHTTPClient {
             let result = try read(status, data)
             connectionChanged(.connected, nil)
             return result
+        } catch let overlap as ConnectedRunnerError where action == "poll" && overlap.isOverlappingPoll {
+            // The slot loop reports this only if it has to enter ordinary retry.
+            throw overlap
         } catch is PollEligibilityChanged {
             throw PollEligibilityChanged()
         } catch is DecodingError {

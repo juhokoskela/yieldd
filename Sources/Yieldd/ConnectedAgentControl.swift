@@ -264,7 +264,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         meetingModeCPUs = configuredCPUs == 4 ? 4 : 2
         sleepCoordinator.setStateCallbacks(
             onWillSleep: { [weak self] in
-                self?.notifyAdmissionChanged()
+                self?.notifyStateChanged()
             },
             onDidWake: { [weak self] in
                 self?.reconcilePolicies(forceTimerReschedule: true, notifyAlways: true)
@@ -560,6 +560,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
         return try lock.withLock { () throws -> AgentControlSnapshot in
             let now = currentDate()
+            let originalPause = paused
+            let originalBatteryPolicy = pauseOnBattery
+            defer {
+                if paused != originalPause || pauseOnBattery != originalBatteryPolicy { stateChanged = true }
+            }
             let wasMeetingModeBeforeExpiry = meetingMode
             if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true

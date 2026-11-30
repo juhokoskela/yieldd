@@ -24,6 +24,33 @@ func powerSourceReadsOnlyOnStartupAndPowerChanges() async throws {
 }
 
 @Test
+func willSleepCanFinishWhileAnotherThreadHoldsThePolicyLock() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let blockNext = Mutex(false)
+    let inPolicy = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let slept = DispatchSemaphore(value: 0)
+    let control = ConnectedAgentControl(directory: fixture.directory, currentDate: {
+        let block = blockNext.withLock { value in defer { value = false }; return value }
+        if block {
+            inPolicy.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        return Date()
+    }, notificationName: nil)
+    blockNext.withLock { $0 = true }
+    DispatchQueue.global().async { control.recordError("test") }
+    defer { release.signal() }
+    try #require(inPolicy.wait(timeout: .now() + 2) == .success)
+    DispatchQueue.global().async {
+        control.sleepCoordinator.handleSystemWillSleep()
+        slept.signal()
+    }
+    #expect(slept.wait(timeout: .now() + 1) == .success)
+}
+
+@Test
 func batteryPolicyGatesNewAssignmentsAndPreservesManualPause() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }

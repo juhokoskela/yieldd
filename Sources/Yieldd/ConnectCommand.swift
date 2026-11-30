@@ -149,7 +149,7 @@ func runConnectedService(
         let powerMonitor = SystemPowerMonitor(
             onWillSleep: {
                 sleepCoordinator.handleSystemWillSleep()
-                if control == nil { stop.wake() }
+                stop.wake()
             },
             onDidWake: {
                 sleepCoordinator.handleSystemDidWake()
@@ -342,6 +342,9 @@ func runConnectedService(
                         try runner.run(offer, memory: allocation, releaseCapacity: release)
                         platformBackoff = 5
                     }, wait: stop.wait, retrying: { error in
+                        if (error as? ConnectedRunnerError)?.isOverlappingPoll == true {
+                            control?.connection(worker: workerID, state: .retrying, error: describeError(error))
+                        }
                         output.info("Retrying \(platform.rawValue) slot \(worker.slot) in five seconds: \(describeError(error))")
                     }, available: {
                         memory.isAvailable(reserving: platform.memoryReservationBytes)
