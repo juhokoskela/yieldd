@@ -440,6 +440,7 @@ func TestDispatchRateLimitResponses(t *testing.T) {
 	}{
 		{"primary", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(reset.Unix())}, "", 2 * time.Minute},
 		{"secondary", 403, nil, "You have exceeded a secondary rate limit.", time.Minute},
+		{"no headers", 429, nil, "", time.Minute},
 		{"retry-after", 429, map[string]string{"Retry-After": "150"}, "", 150 * time.Second},
 		{"permissions", 403, nil, "Resource not accessible by integration", 0},
 	} {
@@ -466,7 +467,7 @@ func TestDispatchRateLimitResponses(t *testing.T) {
 				if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
 					t.Fatal(err)
 				}
-				if c.hostedDisabled || c.hostedRetryAt().Before(limited.retryAt) {
+				if c.hostedDisabled || c.hostedRetryAt().Before(limited.retryAt) || len(c.state.Leases) != 0 {
 					t.Fatal("dispatch did not preserve rate limit deadline")
 				}
 			}

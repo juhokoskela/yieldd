@@ -10,6 +10,13 @@ import (
 	"github.com/actions/scaleset"
 )
 
+func requireDemand(t *testing.T, c *coordinator, count int) {
+	t.Helper()
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), count); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
 	for _, conclusion := range []string{"startup_failure", "rejected"} {
 		t.Run(conclusion, func(t *testing.T) {
@@ -20,28 +27,20 @@ func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
 				if conclusion == "rejected" {
 					w.dispatchErr, w.lookupErr = &apiError{422}, fmt.Errorf("scale set lookup unavailable")
 				}
-				if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-					t.Fatal(err)
-				}
+				requireDemand(t, c, 2)
 				if conclusion == "startup_failure" {
 					w.run.Status, w.run.Conclusion = "completed", conclusion
 					w.deleteErr = &apiError{502}
-					if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-						t.Fatal(err)
-					}
+					requireDemand(t, c, 2)
 				}
 				w.deleteErr, w.lookupErr = nil, nil
 				time.Sleep(cleanupRetryDelay)
-				if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-					t.Fatal(err)
-				}
+				requireDemand(t, c, 2)
 				if !c.hostedDisabled || len(c.state.Leases) != 1 {
 					t.Fatal("expected hosted cleanup to have succeeded")
 				}
 				c.device.pollNow(1)
-				if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-					t.Fatal(err)
-				}
+				requireDemand(t, c, 2)
 				if c.device.pollNow(1) == nil {
 					t.Fatalf("successful cleanup left local unavailable: pause=%v, hostedDisabled=%v", c.paused, c.hostedDisabled)
 				}
@@ -56,22 +55,16 @@ func TestRateLimitedCleanupHonorsProviderDeadline(t *testing.T) {
 		until := time.Now().Add(3 * time.Minute)
 		w.dispatchErr = &rateLimitError{&apiError{403}, until}
 		w.deleteErr = &rateLimitError{&apiError{403}, until}
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		name := c.names()[0]
 		w.deleteErr = nil
 		time.Sleep(cleanupRetryDelay)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		if c.state.Leases[name] == nil {
 			t.Fatal("cleanup retried before provider deadline")
 		}
 		time.Sleep(time.Until(until))
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		if c.state.Leases[name] != nil {
 			t.Fatal("cleanup did not resume at provider deadline")
 		}
@@ -90,13 +83,7 @@ func TestRetiredOfferRequiresFreshPlacementDemand(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, w, _ := concurrentFixture(t, 1)
 				c.device.pollNow(0)
-				desired := func() {
-					t.Helper()
-					if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-						t.Fatal(err)
-					}
-				}
-				desired()
+				requireDemand(t, c, 1)
 				if c.device.pollNow(0) == nil {
 					t.Fatal("expected local offer")
 				}
@@ -104,7 +91,7 @@ func TestRetiredOfferRequiresFreshPlacementDemand(t *testing.T) {
 				w.assignedJobs = 0
 				if test.firstReadErr != nil {
 					w.demandErr = test.firstReadErr
-					desired()
+					requireDemand(t, c, 1)
 					if c.demandRetryAt.IsZero() {
 						t.Fatal("expected demand retry")
 					}
@@ -113,7 +100,7 @@ func TestRetiredOfferRequiresFreshPlacementDemand(t *testing.T) {
 				}
 				for range 3 {
 					reads := w.demandCalls
-					desired()
+					requireDemand(t, c, 1)
 					if len(c.state.Leases) != 0 || w.dispatched != 0 || w.demandCalls == reads {
 						t.Fatal("stale listener demand survived offer retirement", w.dispatched, w.demandCalls)
 					}
@@ -127,16 +114,12 @@ func TestPersistentFailuresKeepMaximumBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 0)
 		for attempt := range 9 {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-				t.Fatal(err)
-			}
+			requireDemand(t, c, 1)
 			if w.dispatched != attempt+1 {
 				t.Fatalf("dispatch %d did not happen", attempt+1)
 			}
 			w.run.Status, w.run.Conclusion = "completed", "failure"
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-				t.Fatal(err)
-			}
+			requireDemand(t, c, 1)
 			want := min(cleanupRetryDelay<<attempt, hostedMaximumBackoffDelay)
 			if c.hostedBackoffDelay != want {
 				t.Fatalf("attempt %d: got backoff %v, want %v", attempt+1, c.hostedBackoffDelay, want)
@@ -144,13 +127,9 @@ func TestPersistentFailuresKeepMaximumBackoff(t *testing.T) {
 			time.Sleep(time.Until(c.hostedBackoffUntil))
 		}
 		time.Sleep(hostedMaximumBackoffDelay)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		w.run.Status, w.run.Conclusion = "completed", "failure"
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		if c.hostedBackoffDelay != cleanupRetryDelay {
 			t.Fatal("quiet interval did not reset backoff", c.hostedBackoffDelay)
 		}
@@ -164,21 +143,15 @@ func TestOverlappingHostedAttemptsKeepCappedBackoff(t *testing.T) {
 		c.hostedBackoffDelay = hostedMaximumBackoffDelay
 		c.hostedBackoffUntil = time.Now().Add(hostedMaximumBackoffDelay)
 		time.Sleep(hostedMaximumBackoffDelay)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		first := w.run
 		time.Sleep(hostedMaximumBackoffDelay)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 2)
 		if w.dispatched != 2 {
 			t.Fatalf("expected two overlapping attempts, got %d", w.dispatched)
 		}
 		first.Status, first.Conclusion = "completed", "failure"
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 2)
 		if c.hostedBackoffDelay != hostedMaximumBackoffDelay {
 			t.Fatalf("active attempts reset cooldown to %v", c.hostedBackoffDelay)
 		}
@@ -346,9 +319,7 @@ func TestStartupExpiryWakesOwner(t *testing.T) {
 func TestRejectedDispatchImmediateCleanupIsolatesHosted(t *testing.T) {
 	c, w, _ := concurrentFixture(t, 0)
 	w.dispatchErr = &apiError{422}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
+	requireDemand(t, c, 1)
 	if !c.hostedDisabled || len(c.state.Leases) != 0 || len(w.runners) != 0 || w.secret != "" {
 		t.Fatal("expected successful cleanup and hosted disablement")
 	}
@@ -364,9 +335,7 @@ func TestFenceContinuationReusesRecentActiveHostedStatus(t *testing.T) {
 		const hosted, local = 8, 8
 		c, w, _ := multipleFallbackFixture(t, hosted+1)
 		for range hosted {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), hosted); err != nil {
-				t.Fatal(err)
-			}
+			requireDemand(t, c, hosted)
 		}
 		for slot := range local {
 			c.device.pollNow(slot)
@@ -481,21 +450,15 @@ func TestReturningSlotRefreshesDemandAfterWait(t *testing.T) {
 	c.refreshDemand = true
 	w.assignedJobs = 1
 	for range 3 {
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 	}
 	if w.demandCalls != 1 {
 		t.Fatalf("waiting made %d demand reads", w.demandCalls)
 	}
 	w.assignedJobs = 0
 	c.device.pollNow(0)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
+	requireDemand(t, c, 1)
+	requireDemand(t, c, 1)
 	if len(c.state.Leases) != 0 || w.demandCalls != 3 {
 		t.Fatal("returning capacity used stale demand")
 	}
@@ -504,25 +467,20 @@ func TestReturningSlotRefreshesDemandAfterWait(t *testing.T) {
 func TestConvertedOfferUsesHostedStartForBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 0)
-		desired := func(count int) {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), count); err != nil {
-				t.Fatal(err)
-			}
-		}
 		fail := func() {
 			w.run.Status, w.run.Conclusion = "completed", "failure"
-			desired(1)
+			requireDemand(t, c, 1)
 		}
-		desired(1)
+		requireDemand(t, c, 1)
 		fail()
 		time.Sleep(time.Until(c.hostedBackoffUntil) + hostedMaximumBackoffDelay - 2*time.Second)
 		c.device.pollNow(0)
-		desired(1)
+		requireDemand(t, c, 1)
 		if w.dispatched != 1 || c.device.pollNow(0) == nil {
 			t.Fatalf("expected fresh local offer at %v", time.Now())
 		}
 		time.Sleep(offerLifetime)
-		desired(1)
+		requireDemand(t, c, 1)
 		if w.dispatched != 2 {
 			t.Fatalf("expected hosted fallback after quiet interval, got %d dispatches", w.dispatched)
 		}
@@ -540,16 +498,11 @@ func TestListenerObservesExpiredCooldownBeforeTimer(t *testing.T) {
 		if err := c.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerName: request.Runner, RunnerID: c.state.Leases[request.Runner].RunnerID}); err != nil {
 			t.Fatal(err)
 		}
-		desired := func(count int) {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), count); err != nil {
-				t.Fatal(err)
-			}
-		}
-		desired(2)
+		requireDemand(t, c, 2)
 		w.run.Status, w.run.Conclusion = "completed", "failure"
 		w.assignedJobs = 1
-		desired(1)
-		desired(1)
+		requireDemand(t, c, 1)
+		requireDemand(t, c, 1)
 		if c.refreshDemand || c.refreshOnPlacement {
 			t.Fatal("test did not reach satisfied queue during cooldown")
 		}
@@ -900,23 +853,10 @@ func TestAdditionalIdleSlotServesAnotherQueueDuringDemandRead(t *testing.T) {
 	})
 }
 
-func TestRateLimitedDispatchAllowsHostedRetry(t *testing.T) {
-	c, w, _ := concurrentFixture(t, 0)
-	w.dispatchErr = &apiError{429}
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if c.hostedDisabled || !c.hostedBackoffActive() || len(c.state.Leases) != 0 {
-		t.Fatal("expected a cleaned registration and a temporary cooldown")
-	}
-}
-
 func TestSelectedAcceptanceRunsBeforeLaterLeaseEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, _, _ := concurrentFixture(t, 1)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		request := requestFor(c.device.pollNow(0))
 		loop := newCoordinatorLoop(t.Context(), c)
 		accepted := make(chan error, 1)
@@ -948,9 +888,7 @@ func TestSelectedAcceptanceRunsBeforeLaterLeaseEvent(t *testing.T) {
 func TestCooldownCrossedDuringHostedReadRequiresFreshDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := multipleFallbackFixture(t, 2)
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		requireDemand(t, c, 1)
 		w.assignedJobs = 1
 		c.refreshDemand = false
 		c.hostedBackoffUntil = time.Now().Add(time.Second)
@@ -959,9 +897,7 @@ func TestCooldownCrossedDuringHostedReadRequiresFreshDemand(t *testing.T) {
 			return w.getRun(ctx, id)
 		}}
 		for range 2 {
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
-				t.Fatal(err)
-			}
+			requireDemand(t, c, 2)
 		}
 		if w.dispatched != 1 || w.demandCalls == 0 {
 			t.Fatalf("dispatches=%d demand reads=%d", w.dispatched, w.demandCalls)

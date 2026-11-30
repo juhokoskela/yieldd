@@ -39,6 +39,14 @@ func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLo
 	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), jobEvents: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
 }
 
+// earliestDeadline ignores unset (zero) deadlines.
+func earliestDeadline(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
 func (s *coordinatorLoop) run() error {
 	timer := time.NewTimer(0)
 	timer.Stop()
@@ -51,20 +59,14 @@ func (s *coordinatorLoop) run() error {
 		deadline := s.worker.demandRetryAt
 		var startupDeadline, fenceDeadline time.Time
 		for _, when := range s.worker.fenceRetryAt {
-			if fenceDeadline.IsZero() || when.Before(fenceDeadline) {
-				fenceDeadline = when
-			}
+			fenceDeadline = earliestDeadline(fenceDeadline, when)
 		}
-		if !fenceDeadline.IsZero() && (deadline.IsZero() || fenceDeadline.Before(deadline)) {
-			deadline = fenceDeadline
-		}
+		deadline = earliestDeadline(deadline, fenceDeadline)
 		retryPending := false
-		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
-			deadline = s.worker.verificationRetryAt
+		if s.worker.verificationPaused() {
+			deadline = earliestDeadline(deadline, s.worker.verificationRetryAt)
 		}
-		if until := s.worker.hostedRetryAt(); !until.IsZero() && (deadline.IsZero() || until.Before(deadline)) {
-			deadline = until
-		}
+		deadline = earliestDeadline(deadline, s.worker.hostedRetryAt())
 		protectDevices := s.protectColdDevices()
 		observeStartup := s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable
 		for name := range observedStartupExpiry {
@@ -79,8 +81,8 @@ func (s *coordinatorLoop) run() error {
 			if l.CleanupIntent {
 				if when := s.worker.cleanupRetry[l.Name].until; when.IsZero() {
 					retryPending = true
-				} else if deadline.IsZero() || when.Before(deadline) {
-					deadline = when
+				} else {
+					deadline = earliestDeadline(deadline, when)
 				}
 				continue
 			}
@@ -88,9 +90,7 @@ func (s *coordinatorLoop) run() error {
 				continue
 			}
 			if local := l.Local; observeStartup && local.awaitingStart() && s.worker.fenceRetryAt[l.Name].IsZero() && !local.Expires.Equal(observedStartupExpiry[l.Name]) {
-				if startupDeadline.IsZero() || local.Expires.Before(startupDeadline) {
-					startupDeadline = local.Expires
-				}
+				startupDeadline = earliestDeadline(startupDeadline, local.Expires)
 			}
 			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
@@ -100,21 +100,15 @@ func (s *coordinatorLoop) run() error {
 				if l.Local.expired() {
 					when = time.Now()
 				}
-				if deadline.IsZero() || when.Before(deadline) {
-					deadline = when
-				}
+				deadline = earliestDeadline(deadline, when)
 			}
 		}
-		if !startupDeadline.IsZero() && (deadline.IsZero() || startupDeadline.Before(deadline)) {
-			deadline = startupDeadline
-		}
+		deadline = earliestDeadline(deadline, startupDeadline)
 		if retryPending {
 			if retryAt.IsZero() {
 				retryAt = time.Now().Add(cleanupRetryDelay)
 			}
-			if deadline.IsZero() || retryAt.Before(deadline) {
-				deadline = retryAt
-			}
+			deadline = earliestDeadline(deadline, retryAt)
 		} else {
 			retryAt = time.Time{}
 		}

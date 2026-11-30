@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -984,8 +983,6 @@ func (a *assignment) provisionHosted(ctx context.Context) error {
 					if limited.retryAt.After(a.hostedRateLimitUntil) {
 						a.hostedRateLimitUntil = limited.retryAt
 					}
-				} else if hasHTTPStatus(err, http.StatusTooManyRequests) {
-					conclusion = "rate_limited"
 				}
 				if saveErr := a.beginCleanup(conclusion); saveErr != nil {
 					return errors.Join(err, saveErr)
