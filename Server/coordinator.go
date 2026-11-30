@@ -60,7 +60,6 @@ type coordinator struct {
 	verificationRetryDelay time.Duration
 	maxFallbackRunners     int
 	demandRetryAt          time.Time
-	offerFallbackRetryAt   time.Time
 	hostedCleanupRetry     map[string]time.Time
 	localCleanupDelay      map[string]time.Duration
 	hostedBackoffUntil     time.Time
@@ -125,9 +124,9 @@ func (l *lease) countsAsSupply() bool {
 		return false
 	}
 	if l.CleanupIntent {
-		// An uncompleted started local job waiting for GitHub to clear runnerBusy
-		// still accounts for 1 unit of TotalAssignedJobs and must not spawn extra runners.
-		return l.Local != nil && l.Local.JobStarted && !l.Local.JobCompleted && !l.Local.Fenced
+		// Until completion or fencing is confirmed, an issued runner may account
+		// for one assigned job even if its start event has not arrived yet.
+		return l.Local != nil && l.Local.Phase == localIssued && !l.Local.JobCompleted && !l.Local.Fenced
 	}
 	if local := l.Local; local != nil && local.Phase == localIssued {
 		return !local.retired()
@@ -184,12 +183,17 @@ func (c *coordinator) names() []string {
 func (c *coordinator) surplusAssignments(count int) map[string]bool {
 	count = max(count, 0)
 	var idle, pending []string
+	uncertain := 0
 	for _, name := range c.names() {
 		l := c.state.Leases[name]
 		if !l.countsAsSupply() {
 			continue
 		}
 		if l.CleanupIntent {
+			if !l.Local.JobStarted {
+				uncertain++
+				continue
+			}
 			count--
 			continue
 		}
@@ -208,7 +212,15 @@ func (c *coordinator) surplusAssignments(count int) map[string]bool {
 	}
 	retire := make(map[string]bool)
 	// Keep issued idle workers before offers or undispatched provisioning.
-	for _, name := range append(idle, pending...) {
+	// Unconfirmed starts constrain new placements, but cannot revoke issued credentials.
+	for _, name := range idle {
+		if count <= 0 {
+			retire[name] = true
+		}
+		count--
+	}
+	count -= uncertain
+	for _, name := range pending {
 		if count > 0 {
 			count--
 		} else {
@@ -390,7 +402,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 	}
 	// Verify dispatched identities first, then reconcile cleanup obligations before offers
-	// so inconclusive busy cleanups block sibling offer conversions regardless of UUID order.
+	// so placement uses the latest known supply regardless of UUID order.
 	names := c.names()
 	reconcilePriority := func(name string) int {
 		l := c.state.Leases[name]
@@ -406,14 +418,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		return reconcilePriority(a) - reconcilePriority(b)
 	})
 	provisioningPaused := c.paused != nil
-	localCleanupInconclusive := false
-	c.offerFallbackRetryAt = time.Time{}
+	cleanupTimedOut := false
 	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && !c.demandRetryAt.IsZero() && len(failures) == 0 {
-				return nil
-			}
-			return err
+		if ctx.Err() != nil {
+			break
 		}
 		a := c.assigned(name)
 		a.deferHostedCleanup = hostedCleanupAttempted || time.Now().Before(c.hostedCleanupRetry[name])
@@ -427,12 +435,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			continue
 		}
 		if local != nil && !l.CleanupIntent && (local.Phase == localOffered || local.Phase == localDeclined) &&
-			(!c.demandRetryAt.IsZero() || localCleanupInconclusive || (!surplus[name] && completed && !provisioningPaused)) {
-			if localCleanupInconclusive && local.expired() && c.offerFallbackRetryAt.IsZero() {
-				// Suppress immediate expired-offer wakeups without touching demandRetryAt so
-				// fresh sibling offers can still confirm demand and be accepted.
-				c.offerFallbackRetryAt = time.Now().Add(cleanupRetryDelay)
-			}
+			(!c.demandRetryAt.IsZero() || (!surplus[name] && completed && !provisioningPaused)) {
 			continue
 		}
 		if local != nil && l.CleanupIntent && time.Now().Before(c.hostedCleanupRetry[name]) {
@@ -461,22 +464,12 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		var sdkErr *sdkError
 		if err != nil && !isJournalWrite(err) && !onlyCancellation(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && (transientFailure(err) || errors.As(err, &sdkErr)) {
-			if errors.Is(err, runnerStillBusy) {
-				c.scheduleLocalCleanupRetry(name)
-			} else {
-				// Clear any expired per-runner retry deadline so the event loop falls back
-				// to bounded cleanupRetryDelay instead of spinning on a past timestamp.
-				delete(c.hostedCleanupRetry, name)
+			cleanupTimedOut = ctx.Err() == context.DeadlineExceeded
+			if !errors.Is(err, runnerStillBusy) && !cleanupTimedOut {
 				delete(c.localCleanupDelay, name)
-				if a.lease.Local.Phase == localIssued && !a.lease.Local.JobCompleted && !a.lease.Local.Fenced {
-					localCleanupInconclusive = true
-				}
 			}
-			delay := c.localCleanupDelay[name]
-			if delay == 0 {
-				delay = cleanupRetryDelay
-			}
-			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", delay, "error", err)
+			c.scheduleLocalCleanupRetry(name)
+			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", c.localCleanupDelay[name], "error", err)
 			continue
 		}
 		if err != nil {
@@ -493,13 +486,19 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			}
 			continue
 		}
+		if done && local != nil && local.Phase == localOffered && local.expired() && !c.state.Config.LocalOnly &&
+			count > 0 && !provisioningPaused && !c.demandUnavailable && (c.hostedBackoffActive() || c.fallbackFull()) {
+			c.refreshDemand = true
+			c.device.wait(c.state.Owner)
+		}
 		completed = completed || (done && !(c.state.Config.LocalOnly && local != nil && local.Phase != localIssued))
 	}
 	if ctx.Err() != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !c.demandRetryAt.IsZero() && len(failures) == 0 {
-			return nil
+		if ctx.Err() == context.DeadlineExceeded && (cleanupTimedOut || !c.demandRetryAt.IsZero()) {
+			c.unverifiedRunners = unverifiedRunners
+			return errors.Join(failures...)
 		}
-		return ctx.Err()
+		return errors.Join(append(failures, ctx.Err())...)
 	}
 	if hostedCleanupCompleted && c.nextHostedCleanup() != nil {
 		c.device.redrive(c.state.Owner)
@@ -537,7 +536,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		return nil
 	}
-	if !c.demandRetryAt.IsZero() || fullHosted || localCleanupInconclusive {
+	if !c.demandRetryAt.IsZero() || fullHosted {
 		return nil
 	}
 	// Verification may just have resumed. Recheck demand before allocating.

@@ -980,3 +980,94 @@ func (r *recordingBusyErrorAPI) runnerBusy(ctx context.Context, name string, run
 	}
 	return r.bootstrapAPI.runnerBusy(ctx, name, runnerID)
 }
+
+func TestLocalCleanupDeadlineRetriesWithoutPausing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _, request := localFixture(t)
+		if _, err := c.acceptDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		w.busy = true
+		if err := c.completeDevice(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(cleanupRetryDelay)
+		w.busy = false
+		runners := c.runners
+		c.runners = blockingRemoveRunnerAPI{runners}
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		if _, err := c.HandleDesiredRunnerCount(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+		if c.paused != nil || !c.state.Leases[request.Runner].CleanupIntent || !c.hostedCleanupRetry[request.Runner].After(time.Now()) {
+			t.Fatalf("cleanup failed to retain a retry on a live queue: %v", c.paused)
+		}
+		c.runners = runners
+		time.Sleep(time.Until(c.hostedCleanupRetry[request.Runner]))
+		if n, err := c.HandleDesiredRunnerCount(t.Context(), 0); n != 0 || err != nil {
+			t.Fatal(n, err)
+		}
+	})
+}
+
+func TestUncertainCleanupReservesOnlyItsOwnJob(t *testing.T) {
+	c, w, store := concurrentFixture(t, 3)
+	first := issueLocal(t, c, 0, 2)
+	second := issueLocal(t, c, 1, 2)
+	c.bootstrap = failingBusyAPI{w, &apiError{status: 503}}
+	for _, request := range []deviceRequest{first, second} {
+		if err := c.completeDevice(t.Context(), request); err == nil {
+			t.Fatal("expected the busy lookup to fail")
+		}
+	}
+	saved, err := store.load(c.state.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.state = saved
+	w.assignedJobs = 3
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 3); err != nil {
+		t.Fatal(err)
+	}
+	offer := c.device.pollNow(2)
+	if offer == nil {
+		t.Fatal("independent third job did not get a local offer")
+	}
+	w.assignedJobs = 2
+	if _, err := c.acceptDevice(t.Context(), requestFor(offer)); err == nil {
+		t.Fatal("accepted an offer without excess demand")
+	}
+}
+
+func TestHybridExpiredOfferWakesForSiblingDuringHostedBackoff(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 2)
+	wake := make(chan struct{}, 1)
+	c.device.wake = map[string]chan struct{}{c.state.Owner: wake}
+	w.assignedJobs = 1
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	offer := c.device.pollNow(0)
+	c.state.Leases[offer.Runner].Local.Expires = time.Now().Add(-time.Second)
+	c.hostedBackoffUntil = time.Now().Add(time.Minute)
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wake:
+	default:
+	} // Drain any redrive caused by retiring the offer.
+	c.device.pollNow(1)
+	select {
+	case <-wake:
+	default:
+		t.Fatal("fresh sibling capacity did not wake its waiting queue")
+	}
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if c.device.pollNow(1) == nil {
+		t.Fatal("no replacement local offer")
+	}
+}
