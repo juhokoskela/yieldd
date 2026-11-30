@@ -295,7 +295,9 @@ func runConnectedService(
                     }, poll: {
                         control?.update(worker: workerID, phase: .idle)
                         do {
-                            return try client.poll()
+                            let offer = try client.poll()
+                            if offer == nil { platformBackoff = 5 }
+                            return offer
                         } catch {
                             quarantine(for: error, duringAssignment: false)
                             throw error
