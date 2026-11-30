@@ -84,14 +84,14 @@ func meetingModeEnforcesSingleLinuxSlotACPowerAndThermalBackoff() throws {
     let power = Mutex(HostPowerStatus(source: .ac, batteryPercent: 100, lowPowerMode: false, drainingOnAC: false))
     let thermal = Mutex(HostThermalState.nominal)
     let darkWake = Mutex(false)
-    let now = Mutex(Date(timeIntervalSince1970: 1_000_000))
+    let now = Mutex<TimeInterval>(0)
 
     let control = ConnectedAgentControl(
         directory: directory,
         powerStatus: { power.withLock { $0 } },
         thermalState: { thermal.withLock { $0 } },
         isDarkWake: { darkWake.withLock { $0 } },
-        currentDate: { now.withLock { $0 } },
+        currentMonotonicTime: { now.withLock { $0 } },
         hardwareProfile: HostHardwareProfile(modelIdentifier: "Mac16,7", logicalCPUs: 16),
         notificationName: nil
     )
@@ -137,7 +137,7 @@ func meetingModeEnforcesSingleLinuxSlotACPowerAndThermalBackoff() throws {
     darkWake.withLock { $0 = false }
 
     // Advance past 10-minute thermal hold-down.
-    now.withLock { $0 = $0.addingTimeInterval(601) }
+    now.withLock { $0 += 601 }
     #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
 }
 
@@ -886,13 +886,13 @@ func meetingModeQuotaWritesAreSerializedBoundToRunnerAndRestoredOnThermalAndTime
     defer { try? FileManager.default.removeItem(at: dir) }
 
     let thermal = Mutex(HostThermalState.nominal)
-    let now = Mutex(Date(timeIntervalSince1970: 4_000_000))
+    let now = Mutex<TimeInterval>(0)
     let control = ConnectedAgentControl(
         directory: dir,
         powerStatus: { HostPowerStatus(source: .ac, batteryPercent: 100, lowPowerMode: false, drainingOnAC: false) },
         thermalState: { thermal.withLock { $0 } },
         isDarkWake: { false },
-        currentDate: { now.withLock { $0 } },
+        currentMonotonicTime: { now.withLock { $0 } },
         notificationName: nil
     )
     control.markReady()
@@ -951,7 +951,7 @@ func meetingModeQuotaWritesAreSerializedBoundToRunnerAndRestoredOnThermalAndTime
     #expect(applied.withLock { $0.last?.0 } == 2)
 
     thermal.withLock { $0 = .nominal }
-    now.withLock { $0 = $0.addingTimeInterval(601) }
+    now.withLock { $0 += 601 }
     control.reconcilePolicies()
     #expect(done.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last?.0 } == 4)
@@ -995,9 +995,37 @@ func timedMeetingModeExpiresAutomaticallyViaScheduledTimer() throws {
 }
 
 @Test
+func wallClockJumpsLeaveWakeAndThermalHoldDownsOnTheirOriginalDeadlines() throws {
+    let fixture = try StorageFixture()
+    defer { fixture.remove() }
+    let wall = Mutex(Date())
+    let elapsed = Mutex<TimeInterval>(0)
+    let thermal = Mutex(HostThermalState.fair)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { thermal.withLock { $0 } },
+        isDarkWake: { false }, currentDate: { wall.withLock { $0 } },
+        currentMonotonicTime: { elapsed.withLock { $0 } }, notificationName: nil)
+    _ = try control.request(AgentControlRequest(action: "meeting-mode", enabled: true, cpus: 4).encodedCommand())
+    control.sleepCoordinator.handleSystemDidWake()
+    thermal.withLock { $0 = .nominal }
+    elapsed.withLock { $0 = 29 }
+    for jump in [86_400.0, -172_800.0] {
+        wall.withLock { $0.addTimeInterval(jump) }
+        #expect(control.snapshot.admissionReasons?.contains(.wakeHoldDown) == true)
+        #expect(control.effectiveLinuxCPUs == 2)
+    }
+    elapsed.withLock { $0 = 30 }
+    #expect(control.snapshot.admissionReasons?.contains(.wakeHoldDown) == false)
+    elapsed.withLock { $0 = 599 }
+    #expect(control.effectiveLinuxCPUs == 2)
+    elapsed.withLock { $0 = 600 }
+    #expect(control.effectiveLinuxCPUs == 4)
+}
+
+@Test
 func foregroundSleepCoordinatorAbortsSeversAndEnforcesWakeHoldDown() throws {
-    let now = Mutex(Date(timeIntervalSince1970: 5_000_000))
-    let coordinator = ConnectedSleepCoordinator(currentDate: { now.withLock { $0 } })
+    let now = Mutex<TimeInterval>(0)
+    let coordinator = ConnectedSleepCoordinator(currentMonotonicTime: { now.withLock { $0 } })
     let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
     let severed = Mutex(false)
     coordinator.register(worker: "linux-0", handler: AgentSlotControlHandler(
@@ -1016,18 +1044,18 @@ func foregroundSleepCoordinatorAbortsSeversAndEnforcesWakeHoldDown() throws {
     #expect(!coordinator.beginAssignment())
 
     // Even after a 1-hour sleep, admission stays closed until didWake arrives.
-    now.withLock { $0 = $0.addingTimeInterval(3600) }
+    now.withLock { $0 += 3600 }
     #expect(coordinator.isPausedForWake())
     #expect(!coordinator.beginAssignment())
 
     // didWake starts the 30s hold-down countdown.
     coordinator.handleSystemDidWake()
-    now.withLock { $0 = $0.addingTimeInterval(15) }
+    now.withLock { $0 += 15 }
     #expect(coordinator.isPausedForWake())
     #expect(!coordinator.beginAssignment())
 
     // Hold-down expires 30s after didWake.
-    now.withLock { $0 = $0.addingTimeInterval(16) }
+    now.withLock { $0 += 16 }
     #expect(!coordinator.isPausedForWake())
     #expect(coordinator.beginAssignment())
 }
@@ -1261,7 +1289,7 @@ func connectedAgentControlSleepDoesNotBlockOnPowerQueryAndHoldsUntilWake() throw
     _ = try RunnerLeaseStore(directory: dir)
     defer { try? FileManager.default.removeItem(at: dir) }
 
-    let now = Mutex(Date(timeIntervalSince1970: 8_000_000))
+    let now = Mutex<TimeInterval>(0)
     let powerEntered = DispatchSemaphore(value: 0)
     let releasePower = DispatchSemaphore(value: 0)
     let blockPower = Mutex(true)
@@ -1278,7 +1306,7 @@ func connectedAgentControlSleepDoesNotBlockOnPowerQueryAndHoldsUntilWake() throw
         },
         thermalState: { .nominal },
         isDarkWake: { false },
-        currentDate: { now.withLock { $0 } },
+        currentMonotonicTime: { now.withLock { $0 } },
         notificationName: nil
     )
     control.markReady()
@@ -1310,14 +1338,14 @@ func connectedAgentControlSleepDoesNotBlockOnPowerQueryAndHoldsUntilWake() throw
     #expect(pollDone.wait(timeout: .now() + 2) == .success)
 
     // Even after 1 hour asleep, admission stays closed until didWake arrives.
-    now.withLock { $0 = $0.addingTimeInterval(3600) }
+    now.withLock { $0 += 3600 }
     #expect(!control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
 
     control.sleepCoordinator.handleSystemDidWake()
-    now.withLock { $0 = $0.addingTimeInterval(15) }
+    now.withLock { $0 += 15 }
     #expect(!control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
 
-    now.withLock { $0 = $0.addingTimeInterval(16) }
+    now.withLock { $0 += 16 }
     #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
 }
 

@@ -366,6 +366,94 @@ func timedPauseInterruptsDrainEvenIfCleanupJustFinished(restoreIndefinitePause: 
 }
 
 @Test
+func timedResumeCommitsEvenWhenPolicyCleanupFails() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let policy = fixture.directory.appendingPathComponent("connected-agent-policy.json")
+    let control = fixture.control
+    let paused = try control.request(AgentControlRequest(action: "pause", durationSeconds: 3600).encodedCommand())
+    let stalePolicy = try Data(contentsOf: policy)
+    try FileManager.default.removeItem(at: policy)
+    try FileManager.default.createDirectory(at: policy, withIntermediateDirectories: false)
+    let resumed = try control.request("resume")
+    #expect(resumed.manuallyPaused == false && resumed.pausedUntil == nil)
+    #expect(resumed.resumeGeneration == paused.resumeGeneration + 1)
+    #expect(resumed.lastError != nil)
+    try FileManager.default.removeItem(at: policy)
+    try writePrivateRunnerFile(stalePolicy, to: policy)
+    let restarted = ConnectedAgentControl(directory: fixture.directory).snapshot
+    #expect(restarted.manuallyPaused == false && restarted.pausedUntil == nil)
+    let reclaimed = try control.request("reclaim")
+    #expect(reclaimed.manuallyPaused == true && reclaimed.pausedUntil == nil)
+    #expect(ConnectedAgentControl(directory: fixture.directory).snapshot.pausedUntil == nil)
+}
+
+@Test
+func failedUnlinkPreservesTimedPauseAndRetriesOnMonotonicTime() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let wall = Mutex(Date())
+    let elapsed = Mutex<TimeInterval>(0)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        currentDate: { wall.withLock { $0 } }, currentMonotonicTime: { elapsed.withLock { $0 } }, notificationName: nil)
+    let paused = try control.request(AgentControlRequest(action: "pause", durationSeconds: 3600).encodedCommand())
+    let expiry = try #require(paused.pausedUntil)
+    let marker = fixture.directory.appendingPathComponent("connected-agent.paused")
+    try FileManager.default.removeItem(at: marker)
+    try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+    #expect(throws: POSIXError.self) { try control.request("resume") }
+    let restarted = ConnectedAgentControl(directory: fixture.directory).snapshot
+    #expect(restarted.manuallyPaused == true && restarted.pausedUntil == expiry)
+
+    wall.withLock { $0 = expiry }
+    let failed = control.snapshot
+    #expect(failed.manuallyPaused == true && failed.lastError != nil && failed.pausedUntil == expiry)
+    try FileManager.default.removeItem(at: marker)
+    try Data().write(to: marker)
+    elapsed.withLock { $0 = 4 }
+    for offset in [7200.0, -7200.0] {
+        wall.withLock { $0 = expiry.addingTimeInterval(offset) }
+        #expect(control.snapshot.manuallyPaused == true)
+    }
+    elapsed.withLock { $0 = 5 }
+    let resumed = control.snapshot
+    #expect(resumed.manuallyPaused == false && resumed.pausedUntil == nil)
+}
+
+@Test
+func timedReclaimStillAbortsAndAutomaticallyExpiresWhenDirectorySyncFails() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let syncFailed = Mutex(false)
+    let expiry = DispatchSemaphore(value: 0)
+    let control = ConnectedAgentControl(directory: fixture.directory,
+        powerStatus: { testPowerStatus(onBattery: false) }, thermalState: { .nominal }, isDarkWake: { false },
+        synchronizePauseDirectory: { directory in
+            let shouldFail = syncFailed.withLock { failed in defer { failed = true }; return !failed }
+            if shouldFail { throw POSIXError(.EIO) }
+            try synchronizeRunnerState(directory)
+            expiry.signal()
+        }, notificationName: nil)
+    control.markReady()
+    let aborted = Mutex<[String]>([])
+    for slot in 0..<2 {
+        let worker = "linux-" + String(slot)
+        try #require(control.beginAssignment(worker: worker, offer: controlOffer(.linux, slot: slot)))
+        control.sleepCoordinator.register(worker: worker, handler: AgentSlotControlHandler(
+            abort: { reason, _ in
+                if reason == .reclaimed { aborted.withLock { $0.append(worker) } }
+                return true
+            }, severNetwork: { _ in }, applyCPUQuota: { _, _ in }))
+    }
+    let command = try AgentControlRequest(action: "reclaim", durationSeconds: 0.2).encodedCommand()
+    #expect(throws: POSIXError(.EIO)) { try control.request(command) }
+    #expect(aborted.withLock { $0.sorted() } == ["linux-0", "linux-1"])
+    // Reading a snapshot would itself reconcile the expiry. Wait for the timer to unlink and sync.
+    #expect(expiry.wait(timeout: .now() + 3) == .success)
+    #expect(control.snapshot.manuallyPaused == false)
+}
+
+@Test
 func connectedControlRejectsMissingInstallationAndKeepsUnexpectedPauseMarkersSafe() throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }

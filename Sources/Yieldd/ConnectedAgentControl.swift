@@ -88,15 +88,15 @@ struct AgentSlotControlHandler: Sendable {
 final class ConnectedSleepCoordinator: @unchecked Sendable {
     static let wakeHoldDownDuration: TimeInterval = 30
     private let lock = NSLock()
-    private let currentDate: @Sendable () -> Date
+    private let currentMonotonicTime: @Sendable () -> TimeInterval
     private var sleeping = false
-    private var wakeHoldDownUntil: Date?
+    private var wakeHoldDownUntil: TimeInterval?
     private var handlers: [String: AgentSlotControlHandler] = [:]
     private var onWillSleepStateChanged: (@Sendable () -> Void)?
     private var onDidWakeStateChanged: (@Sendable () -> Void)?
 
-    init(currentDate: @escaping @Sendable () -> Date = Date.init) {
-        self.currentDate = currentDate
+    init(currentMonotonicTime: @escaping @Sendable () -> TimeInterval = continuousMonotonicSeconds) {
+        self.currentMonotonicTime = currentMonotonicTime
     }
 
     func setStateCallbacks(onWillSleep: (@Sendable () -> Void)?, onDidWake: (@Sendable () -> Void)?) {
@@ -118,11 +118,15 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
         lock.withLock { handlers[worker] }
     }
 
-    func sleepState(now: Date) -> (sleeping: Bool, wakeHoldDownUntil: Date?, clearedWakeHoldDown: Bool) {
+    var wakeDeadline: TimeInterval? {
+        lock.withLock { wakeHoldDownUntil }
+    }
+
+    func sleepState() -> (sleeping: Bool, wakeHoldDownUntil: TimeInterval?, clearedWakeHoldDown: Bool) {
         lock.withLock {
             if sleeping { return (true, nil, false) }
             guard let until = wakeHoldDownUntil else { return (false, nil, false) }
-            if now >= until {
+            if currentMonotonicTime() >= until {
                 wakeHoldDownUntil = nil
                 return (false, nil, true)
             }
@@ -131,7 +135,7 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
     }
 
     func isPausedForWake() -> Bool {
-        let state = sleepState(now: currentDate())
+        let state = sleepState()
         return state.sleeping || state.wakeHoldDownUntil != nil
     }
 
@@ -155,7 +159,7 @@ final class ConnectedSleepCoordinator: @unchecked Sendable {
         SystemPowerMonitor.invalidateDarkWakeCache()
         let callback: (@Sendable () -> Void)? = lock.withLock {
             sleeping = false
-            wakeHoldDownUntil = currentDate().addingTimeInterval(Self.wakeHoldDownDuration)
+            wakeHoldDownUntil = currentMonotonicTime() + Self.wakeHoldDownDuration
             return onDidWakeStateChanged
         }
         callback?()
@@ -200,28 +204,31 @@ final class ConnectedAgentControl: @unchecked Sendable {
     // A second policy change during a write schedules one more resolution under the guest lock.
     private enum QuotaWrite { case scheduled, writing, repeatWrite }
     private var quotaWrites: [String: QuotaWrite] = [:]
-    private let policyTimerQueue = DispatchQueue(label: "dev.yieldd.agent.timer")
     private let pauseFile: URL
     private let batteryPolicyFile: URL
     private let policyFile: URL
     private let powerStatus: @Sendable () -> HostPowerStatus
     private let thermalStateProvider: @Sendable () -> HostThermalState
     private let isDarkWakeProvider: @Sendable () -> Bool
+    private let currentMonotonicTime: @Sendable () -> TimeInterval
+    private let synchronizePauseDirectory: @Sendable (URL) throws -> Void
     private let currentDate: @Sendable () -> Date
     private let hardwareProfile: HostHardwareProfile
     private let stateChangedNotificationName: String?
 
     private var pauseOnBattery: Bool
     private var paused: Bool
-    private var pauseExpiryRetryAt: Date?
+    private var pauseExpiryRetryAt: TimeInterval?
     private var pausedUntil: Date?
     private var meetingMode: Bool
     private var meetingModeUntil: Date?
     private var meetingModeCPUs: Int
-    private var thermalHoldDownUntil: Date?
+    private var thermalHoldDownUntil: TimeInterval?
     private var thermalCappedToTwo = false
-    private var policyTimer: DispatchSourceTimer?
-    private var scheduledTimerDeadline: Date?
+    private let wallTimer: DispatchSourceTimer
+    private let monotonicTimer: DispatchSourceTimer
+    private var scheduledWallDeadline: Date?
+    private var scheduledMonotonicDeadline: TimeInterval?
 
     private let instanceID = UUID()
     private var resumeGeneration: UInt64 = 0
@@ -239,9 +246,16 @@ final class ConnectedAgentControl: @unchecked Sendable {
          thermalState: @escaping @Sendable () -> HostThermalState = { HostThermalState(ProcessInfo.processInfo.thermalState) },
          isDarkWake: @escaping @Sendable () -> Bool = SystemPowerMonitor.isDarkWake,
          currentDate: @escaping @Sendable () -> Date = Date.init,
+         currentMonotonicTime: @escaping @Sendable () -> TimeInterval = continuousMonotonicSeconds,
+         synchronizePauseDirectory: @escaping @Sendable (URL) throws -> Void = synchronizeRunnerState,
          hardwareProfile: HostHardwareProfile = .current,
          notificationName: String? = agentStateChangedNotification) {
-        sleepCoordinator = ConnectedSleepCoordinator(currentDate: currentDate)
+        let timerQueue = DispatchQueue(label: "dev.yieldd.agent.timer")
+        wallTimer = DispatchSource.makeTimerSource(queue: timerQueue)
+        monotonicTimer = DispatchSource.makeTimerSource(queue: timerQueue)
+        self.currentMonotonicTime = currentMonotonicTime
+        self.synchronizePauseDirectory = synchronizePauseDirectory
+        sleepCoordinator = ConnectedSleepCoordinator(currentMonotonicTime: currentMonotonicTime)
         server = configuration?.server.absoluteString
         deviceID = configuration?.deviceID
         pauseFile = directory.appendingPathComponent("connected-agent.paused")
@@ -262,6 +276,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
         meetingModeUntil = persisted?.meetingModeUntil
         let configuredCPUs = persisted?.meetingModeCPUs ?? hardwareProfile.defaultMeetingModeCPUs
         meetingModeCPUs = configuredCPUs == 4 ? 4 : 2
+        for timer in [wallTimer, monotonicTimer] {
+            timer.setEventHandler { [weak self] in self?.reconcilePolicies(forceTimerReschedule: true) }
+            timer.activate()
+        }
         sleepCoordinator.setStateCallbacks(
             onWillSleep: { [weak self] in
                 self?.notifyStateChanged()
@@ -278,12 +296,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
             }
         }
         lock.withLock {
-            reschedulePolicyTimerUnlocked(now: currentDate(), force: true)
+            reschedulePolicyTimerUnlocked(force: true)
         }
     }
 
     deinit {
-        policyTimer?.cancel()
+        wallTimer.cancel()
+        monotonicTimer.cancel()
         for observer in policyObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -327,7 +346,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 stateChanged = true
             }
             guard meetingMode else { return AppleContainerBackend.virtualCPUs }
-            if updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) {
+            if updateThermalGuardUnlocked(thermal: thermal, syncQuotas: &syncQuotas) {
                 stateChanged = true
             }
             return meetingTargetUnlocked
@@ -353,8 +372,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
         withPolicyLock { syncQuotas, stateChanged in
             let now = currentDate()
             let expired = expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
-            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
-            reschedulePolicyTimerUnlocked(now: now, force: forceTimerReschedule)
+            let thermalChanged = updateThermalGuardUnlocked(thermal: thermal, syncQuotas: &syncQuotas)
+            reschedulePolicyTimerUnlocked(force: forceTimerReschedule)
             stateChanged = notifyAlways || expired || thermalChanged
         }
     }
@@ -576,6 +595,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             let originalPause = paused
             let originalBatteryPolicy = pauseOnBattery
             defer {
+                reschedulePolicyTimerUnlocked()
                 if paused != originalPause || pauseOnBattery != originalBatteryPolicy { stateChanged = true }
             }
             switch parsed.action {
@@ -597,15 +617,19 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 // Also confirm durability on retries after an agent restart.
                 try synchronizeRunnerState(batteryPolicyFile.deletingLastPathComponent())
             case "reclaim":
-                let until = parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } ?? pausedUntil
-                try setManualPauseUnlocked(enabled: true, until: until)
-                for id in assignments {
-                    workers[id]?.reclaiming = true
-                    let runner = workers[id]?.runner
-                    if let handler = sleepCoordinator.handler(for: id) {
-                        abortActions.append { _ = handler.abort(.reclaimed, runner) }
+                let until = parsed.durationSeconds.map { now.addingTimeInterval(max(0.05, $0)) } ?? (paused ? pausedUntil : nil)
+                defer {
+                    if paused {
+                        for id in assignments {
+                            workers[id]?.reclaiming = true
+                            let runner = workers[id]?.runner
+                            if let handler = sleepCoordinator.handler(for: id) {
+                                abortActions.append { _ = handler.abort(.reclaimed, runner) }
+                            }
+                        }
                     }
                 }
+                try setManualPauseUnlocked(enabled: true, until: until)
             case "abort-job":
                 guard let worker = parsed.worker, let runner = parsed.runner, !runner.isEmpty else {
                     throw AgentControlError.invalidRequest
@@ -653,7 +677,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 var nextThermalHoldDown = (wasMeetingMode && nextEnabled) ? thermalHoldDownUntil : nil
                 if nextEnabled && (thermal.isSevere || thermal == .fair) {
                     nextThermalCapped = true
-                    nextThermalHoldDown = now.addingTimeInterval(Self.thermalHoldDownDuration)
+                    nextThermalHoldDown = currentMonotonicTime() + Self.thermalHoldDownDuration
                 }
                 let nextPolicy = AgentPersistedPolicy(
                     pausedUntil: pausedUntil,
@@ -680,7 +704,6 @@ final class ConnectedAgentControl: @unchecked Sendable {
             if parsed.action != "status" {
                 stateChanged = true
             }
-            reschedulePolicyTimerUnlocked(now: now)
             return snapshotUnlocked(power: power, thermal: thermal, darkWake: darkWake,
                                     syncQuotas: &syncQuotas, stateChanged: &stateChanged)
         }
@@ -726,50 +749,22 @@ final class ConnectedAgentControl: @unchecked Sendable {
         }
     }
 
-    private func reschedulePolicyTimerUnlocked(now: Date, force: Bool = false) {
-        let wakeHoldDownUntil = sleepCoordinator.sleepState(now: now).wakeHoldDownUntil
-        let nextDeadline = [pauseExpiryRetryAt ?? pausedUntil, meetingModeUntil, wakeHoldDownUntil, thermalHoldDownUntil]
-            .compactMap { $0 }
-            .min()
-        guard let nextDeadline else {
-            policyTimer?.cancel()
-            policyTimer = nil
-            scheduledTimerDeadline = nil
-            return
+    private func reschedulePolicyTimerUnlocked(force: Bool = false) {
+        let wallDeadline = [pauseExpiryRetryAt == nil ? pausedUntil : nil, meetingModeUntil].compactMap { $0 }.min()
+        if force || wallDeadline != scheduledWallDeadline {
+            scheduledWallDeadline = wallDeadline
+            let target = wallDeadline.map { DispatchWallTime.now() + max(0, $0.timeIntervalSince(currentDate())) }
+            wallTimer.schedule(wallDeadline: target ?? .distantFuture, leeway: .milliseconds(50))
         }
-        if !force, let scheduled = scheduledTimerDeadline {
-            if nextDeadline == scheduled { return }
-            // Avoid churn from frequent thermal hold-down bumps slightly pushing out an already-armed timer.
-            if nextDeadline > scheduled && nextDeadline.timeIntervalSince(scheduled) < 15 { return }
-        }
-        scheduledTimerDeadline = nextDeadline
-        let delay = max(0.01, nextDeadline.timeIntervalSince(now))
-        if let timer = policyTimer {
-            timer.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(50))
-        } else {
-            let timer = DispatchSource.makeTimerSource(queue: policyTimerQueue)
-            timer.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(50))
-            timer.setEventHandler { [weak self, weak timer] in
-                guard let self, let timer else { return }
-                self.handlePolicyTimerFired(timer)
-            }
-            policyTimer = timer
-            timer.resume()
-        }
-    }
 
-    private func handlePolicyTimerFired(_ timer: DispatchSourceTimer) {
-        let thermal = thermalStateProvider()
-        withPolicyLock { syncQuotas, stateChanged in
-            if policyTimer === timer {
-                scheduledTimerDeadline = nil
-            }
-            let now = currentDate()
-            let expired = expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
-            let thermalChanged = updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas)
-            reschedulePolicyTimerUnlocked(now: now, force: true)
-            stateChanged = expired || thermalChanged
-        }
+        let deadline = [pauseExpiryRetryAt, sleepCoordinator.wakeDeadline, thermalHoldDownUntil].compactMap { $0 }.min()
+        if !force, deadline == scheduledMonotonicDeadline { return }
+        // Frequent thermal readings can extend the hold-down. Let a nearby earlier timer recheck it.
+        if !force, let deadline, let scheduledMonotonicDeadline, deadline > scheduledMonotonicDeadline,
+           deadline - scheduledMonotonicDeadline < 15 { return }
+        scheduledMonotonicDeadline = deadline
+        let target = deadline.map { DispatchTime.now() + max(0, $0 - currentMonotonicTime()) }
+        monotonicTimer.schedule(deadline: target ?? .distantFuture, leeway: .milliseconds(50))
     }
 
     private func setManualPauseUnlocked(enabled: Bool, until: Date?) throws {
@@ -792,33 +787,37 @@ final class ConnectedAgentControl: @unchecked Sendable {
             }
             pausedUntil = until
             pauseExpiryRetryAt = nil
-            try synchronizeRunnerState(pauseFile.deletingLastPathComponent())
+            try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
         } else {
             if paused {
                 guard Darwin.unlink(pauseFile.path) == 0 || errno == ENOENT else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                try synchronizeRunnerState(pauseFile.deletingLastPathComponent())
-                paused = false
+                try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
                 resumeGeneration += 1
             }
-            if pausedUntil != nil {
-                try savePolicyUnlocked(AgentPersistedPolicy(pausedUntil: nil, meetingMode: meetingMode,
-                    meetingModeUntil: meetingModeUntil, meetingModeCPUs: meetingModeCPUs))
-                pausedUntil = nil
-            }
+            let hadPausedUntil = pausedUntil != nil
+            paused = false
+            pausedUntil = nil
             pauseExpiryRetryAt = nil
+            if hadPausedUntil {
+                do { try savePolicyUnlocked() } catch {
+                    lastError = AgentReportedError(message: describeError(error), occurredAt: currentDate())
+                }
+            }
         }
     }
 
     @discardableResult
     private func expireTimersUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         var changed = false
-        if let until = pauseExpiryRetryAt ?? pausedUntil, now >= until {
+        let monotonicNow = currentMonotonicTime()
+        let pauseExpired = pauseExpiryRetryAt.map { monotonicNow >= $0 } ?? pausedUntil.map { now >= $0 } ?? false
+        if pauseExpired {
             do {
                 try setManualPauseUnlocked(enabled: false, until: nil)
             } catch {
-                pauseExpiryRetryAt = now.addingTimeInterval(5)
+                pauseExpiryRetryAt = currentMonotonicTime() + 5
                 lastError = AgentReportedError(message: "Could not finish timed pause: " + describeError(error), occurredAt: now)
             }
             changed = true
@@ -833,10 +832,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
             syncQuotas = true
             changed = true
         }
-        if sleepCoordinator.sleepState(now: now).clearedWakeHoldDown {
+        if sleepCoordinator.sleepState().clearedWakeHoldDown {
             changed = true
         }
-        if let until = thermalHoldDownUntil, now >= until {
+        if let until = thermalHoldDownUntil, monotonicNow >= until {
             thermalHoldDownUntil = nil
             changed = true
         }
@@ -848,18 +847,18 @@ final class ConnectedAgentControl: @unchecked Sendable {
             changed = true
         }
         if changed {
-            reschedulePolicyTimerUnlocked(now: now)
+            reschedulePolicyTimerUnlocked()
         }
         return changed
     }
 
     @discardableResult
-    private func updateThermalGuardUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
+    private func updateThermalGuardUnlocked(thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         let wasCapped = thermalCappedToTwo
         if meetingMode && (thermal.isSevere || thermal == .fair) {
-            thermalHoldDownUntil = now.addingTimeInterval(Self.thermalHoldDownDuration)
+            thermalHoldDownUntil = currentMonotonicTime() + Self.thermalHoldDownDuration
             thermalCappedToTwo = true
-            reschedulePolicyTimerUnlocked(now: now)
+            reschedulePolicyTimerUnlocked()
         }
         guard !wasCapped && thermalCappedToTwo else { return false }
         syncQuotas = true
@@ -871,8 +870,8 @@ final class ConnectedAgentControl: @unchecked Sendable {
         syncQuotas: inout Bool, stateChanged: inout Bool
     ) -> [AgentAdmissionReason] {
         if expireTimersUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) { stateChanged = true }
-        if updateThermalGuardUnlocked(now: now, thermal: thermal, syncQuotas: &syncQuotas) { stateChanged = true }
-        let sleepState = sleepCoordinator.sleepState(now: now)
+        if updateThermalGuardUnlocked(thermal: thermal, syncQuotas: &syncQuotas) { stateChanged = true }
+        let sleepState = sleepCoordinator.sleepState()
         var reasons: [AgentAdmissionReason] = []
         if paused {
             reasons.append(pausedUntil != nil ? .timedPause : .manual)
