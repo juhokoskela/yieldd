@@ -44,12 +44,9 @@ func recoverConnectedPlatforms(
     func linuxBackend() throws -> AppleContainerBackend {
         if let linux { return linux }
         let container = try resolveContainer()
-        let storage = try RunnerStorage.validated(in: directory, executor: executor)
-        try AppleContainerSystem(containerURL: container, executor: executor, stateDirectory: directory,
-                 loadStorage: { storage }).start()
-        try storage.validateContainer(containerExecutable: container, executor: executor)
+        try AppleContainerSystem(containerURL: container, executor: executor, stateDirectory: directory).start()
         let backend = try AppleContainerBackend(containerURL: container, executor: executor, stateDirectory: directory,
-                          loadStorage: { storage }, maximumExecutionDeadline: stop.executionDeadline)
+                                                maximumExecutionDeadline: stop.executionDeadline)
         linux = backend
         return backend
     }
