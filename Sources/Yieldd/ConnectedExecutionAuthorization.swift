@@ -93,9 +93,11 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
         }
     }
 
-    func markJobStarted() {
-        lock.withLock {
+    func markJobStarted() throws {
+        try lock.withLock {
             guard offer != nil, !jobStarted else { return }
+            if storedFailure == nil, currentTime() >= deadline { storedFailure = .expired }
+            if let storedFailure { throw storedFailure }
             jobStarted = true
             // Anchor the widened post-start grace strictly to the last successful
             // coordinator grant so guest-reported state can never extend past 5 minutes.
@@ -194,6 +196,8 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
 
 enum ConnectedExecutionError: Error, Equatable, LocalizedError {
     case expired, revoked, reclaimed, sleepInterrupted
+
+    var isOwnerInterruption: Bool { self == .reclaimed || self == .sleepInterrupted }
 
     var errorDescription: String? {
         switch self {

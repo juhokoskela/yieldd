@@ -501,6 +501,27 @@ func connectedPreJobFailuresStopPollingInsteadOfReacceptingDemand(_ stage: Conne
 }
 
 @Test
+func lateCombinedStartAndExitCannotCompleteAnExpiredAssignment() throws {
+    let fixture = try ConnectedFixture()
+    defer { fixture.remove() }
+    let backend = ConnectedBackend()
+    var now: TimeInterval = 0
+    var events: [RunnerSessionState] = []
+    let runner = ConnectedRunner(backend: backend, store: fixture.store, server: "https://example.com/",
+        deviceID: connectedOffer.owner, accept: { _ in try connectedJIT() }, complete: { _ in },
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now },
+                             initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace),
+        wait: { _ in }, stateChanged: { events.append($0) }, currentTime: { now })
+    backend.onStatus = { now = ConnectedExecutionAuthorization.preStartOfflineGrace }
+    try runner.run(connectedOffer, memory: .full)
+    let id = RunnerID(value: connectedOffer.runner)
+    #expect(!events.contains(.jobStarted(id)))
+    #expect(events.contains(.executionStopped(id, reason: describeError(ConnectedExecutionError.expired))))
+    #expect(backend.destroyed)
+    #expect(try fixture.store.load() == nil)
+}
+
+@Test
 func connectedPermanentRenewalErrorIsNotContainedAfterJobStart() throws {
     let fixture = try ConnectedFixture()
     defer { fixture.remove() }

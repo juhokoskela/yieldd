@@ -103,7 +103,7 @@ final class ConnectedHTTPClient {
         } catch {
             if (error as? ConnectedRunnerError)?.httpStatus == 410 {
                 connectionChanged(.connected, nil)
-            } else if !isCancellation(error) {
+            } else if !isCancellation(error), (error as? ConnectedExecutionError)?.isOwnerInterruption != true {
                 connectionChanged(isTransientConnectedFailure(error) ? .retrying : .failed, describeError(error))
             }
             throw error

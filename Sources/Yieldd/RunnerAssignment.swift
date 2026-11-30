@@ -4,14 +4,14 @@ struct ReservedRunnerJob {
     let backend: any RunnerBackend
     let checkCancellation: () throws -> Void
     let wait: (TimeInterval) throws -> Void
-    let stateChanged: (RunnerSessionState) -> Void
+    let stateChanged: (RunnerSessionState) throws -> Void
     var currentTime: () -> TimeInterval = continuousMonotonicSeconds
 
     func run(id: RunnerID, pickupTimeout: TimeInterval) throws {
         try checkCancellation()
         try backend.exec(["yieldd-runner-control", "start"], timeout: 30,
                          outputCapture: .tail(maxBytes: 4096), as: .root, on: id)
-        stateChanged(.listenerStarted(id))
+        try stateChanged(.listenerStarted(id))
         var deadline = currentTime() + pickupTimeout
         var jobStarted = false
         while true {
@@ -28,10 +28,10 @@ struct ReservedRunnerJob {
             if status.jobStarted && !jobStarted {
                 jobStarted = true
                 deadline = .infinity
-                stateChanged(.jobStarted(id))
+                try stateChanged(.jobStarted(id))
             }
             if let exitStatus = status.exitStatus {
-                stateChanged(.listenerExited(id, status: exitStatus))
+                try stateChanged(.listenerExited(id, status: exitStatus))
                 if exitStatus == 0 {
                     guard jobStarted else { throw RunnerAssignmentError.exitedWithoutJob }
                     return

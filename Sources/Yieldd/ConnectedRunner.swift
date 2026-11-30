@@ -41,7 +41,7 @@ final class ConnectedRunner {
         self.onWarning = onWarning
     }
 
-    func recover() throws {
+    func recover(releaseCapacity: () -> Void = {}) throws {
         guard store.platform == backend.platform else { throw ConnectedRunnerError.invalidState }
         guard let lease = try store.load() else { return }
         try lease.requireRecoveryIdentity(server: server, deviceID: deviceID)
@@ -51,6 +51,7 @@ final class ConnectedRunner {
                 try backend.destroy(id)
                 absent = id
             }
+            releaseCapacity()
             try acknowledgeConnectedRunner(lease.offer, complete: complete)
             try store.clear()
             absent = nil
@@ -105,8 +106,8 @@ final class ConnectedRunner {
             try ReservedRunnerJob(backend: backend, checkCancellation: authorization.check, wait: wait,
                                   stateChanged: { state in
                                       if case .jobStarted = state {
+                                          try self.authorization.markJobStarted()
                                           jobStarted = true
-                                          self.authorization.markJobStarted()
                                       }
                                       self.stateChanged(state)
                                   }, currentTime: currentTime)
@@ -118,7 +119,7 @@ final class ConnectedRunner {
         let stoppedForReclaimOrShutdown = (failure as? ConnectedExecutionError) == .reclaimed
             || (failure.map(isCancellation) ?? false)
         authorization.stop()
-        if let failure, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
+        if let failure, (failure as? ConnectedExecutionError)?.isOwnerInterruption != true, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
             stateChanged(.executionStopped(id, reason: describeError(failure)))
         }
         if machineMayExist {
