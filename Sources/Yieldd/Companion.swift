@@ -210,14 +210,15 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard let button = item?.button else { return }
         let workers = model.snapshot?.workers ?? []
         let running = model.runningCount
-        let issue = workers.contains { $0.slotFault != nil || $0.connection == .retrying || $0.connection == .failed }
+        let slotFault = workers.contains { $0.slotFault != nil }
+        let issue = workers.contains { $0.connection == .retrying || $0.connection == .failed }
         let symbol: String
-        if issue || (model.snapshot == nil && !model.checking) { symbol = "exclamationmark.triangle" }
+        if issue || slotFault || (model.snapshot == nil && !model.checking) { symbol = "exclamationmark.triangle" }
         else if model.snapshot?.paused == true { symbol = "pause.circle" }
         else if model.snapshot?.meetingMode == true { symbol = "person.wave.2" }
         else if running > 0 { symbol = "play.circle.fill" }
         else { symbol = "square.stack.3d.up" }
-        let description = ["yieldd", model.admission, running > 0 ? "\(running) running" : nil, issue ? "Connection issue" : nil]
+        let description = ["yieldd", model.admission, running > 0 ? "\(running) running" : nil, slotFault ? "Slot disabled" : nil, issue ? "Connection issue" : nil]
             .compactMap { $0 }.joined(separator: ", ")
         guard button.toolTip != description || lastIconSymbol != symbol else { return }
         lastIconSymbol = symbol
@@ -468,6 +469,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         alert.informativeText = "Work on \(targets) may be interrupted and need a manual rerun in GitHub."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Stop")
+        NSApp.activate()
         return alert.runModal() == .alertSecondButtonReturn
     }
     @objc private func allowOnBattery() { send("allow-on-battery") }

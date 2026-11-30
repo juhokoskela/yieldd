@@ -107,24 +107,26 @@ func runConnectedService(
         try storage.validate(stateDirectory: directory, executor: startupExecutor)
         try RunnerNetwork.requireRelay()
         let memory = RunnerMemoryAdmission()
-        for platform in platforms { try memory.validateCapacity(reserving: platform.memoryReservationBytes) }
-        if let template {
-            try storage.validateMacOS(template: template, clones: storage.clonesURL)
-            try MacOSVirtualizationBackend.validateTemplate(at: template)
-            try VirtualizationEntitlement.requireCurrentProcess()
-        }
         let cachePolicy = try loadJobCachePolicy(in: directory)
         let backends = try platforms.map { platform -> RunnerSlotBackend in
-            switch platform {
-            case .linux:
-                let container = try resolveContainer()
-                try AppleContainerBackend.requireNetworkSupport(containerURL: container, executor: startupExecutor)
-                try AppleContainerSystem(containerURL: container, executor: startupExecutor, stateDirectory: directory).start()
-                try storage.validateContainer(containerExecutable: container, executor: startupExecutor)
-                return .linux(containerURL: container)
-            case .macOS:
-                guard let template else { throw ValidationError("A macOS worker requires a template.") }
-                return .macOS(templateURL: template)
+            do {
+                try memory.validateCapacity(reserving: platform.memoryReservationBytes)
+                switch platform {
+                case .linux:
+                    let container = try resolveContainer()
+                    try AppleContainerBackend.requireNetworkSupport(containerURL: container, executor: startupExecutor)
+                    try AppleContainerSystem(containerURL: container, executor: startupExecutor, stateDirectory: directory).start()
+                    try storage.validateContainer(containerExecutable: container, executor: startupExecutor)
+                    return .linux(containerURL: container)
+                case .macOS:
+                    guard let template else { throw ValidationError("A macOS worker requires a template.") }
+                    try storage.validateMacOS(template: template, clones: storage.clonesURL)
+                    try MacOSVirtualizationBackend.validateTemplate(at: template)
+                    try VirtualizationEntitlement.requireCurrentProcess()
+                    return .macOS(templateURL: template)
+                }
+            } catch where !isCancellation(error) {
+                return .unavailable(platform, reason: "Repair the platform configuration and restart yieldd. " + describeError(error))
             }
         }
         let slots = connectedWorkers(backends: backends, memory: memory) { platform, count in
@@ -174,6 +176,11 @@ func runConnectedService(
             let network = try RunnerNetwork(stateDirectory: directory, platform: platform, cacheSocket: cacheSocket)
             let backend: any RunnerBackend & Sendable
             switch worker.backend {
+            case let .unavailable(_, reason):
+                control?.recordSlotFault(reason, worker: workerID)
+                output.warning("\(workerID) disabled. \(reason)")
+                stop.waitUntilRequested()
+                return
             case let .linux(containerURL):
                 backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
@@ -187,10 +194,12 @@ func runConnectedService(
             }
             let store = ConnectedRunnerStore(directory: directory, platform: platform, slot: worker.slot)
             let activeRunnerID = OSAllocatedUnfairLock<RunnerID?>(initialState: nil)
+            var faults = ConnectedSlotFailures()
             let runner = ConnectedRunner(backend: backend, store: store,
                 server: serverURL.absoluteString, deviceID: deviceID, accept: client.accept, complete: client.complete,
                 authorization: authorization, wait: stop.wait, localCache: cacheSocket != nil,
                 stateChanged: {
+                    if case .jobStarted = $0 { faults = ConnectedSlotFailures() }
                     control?.session(worker: workerID, state: $0)
                     reportRunnerServiceState($0, output: output)
                 },
@@ -201,6 +210,12 @@ func runConnectedService(
                         control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
                     }
                 })
+            runner.onQuotaApplied = {
+                if let id = activeRunnerID.withLock({ $0 }) {
+                    control?.recordQuotaWarning(nil, worker: workerID, runner: id.value)
+                }
+            }
+            let quotaLock = runner.quotaLock
             let slotHandler = AgentSlotControlHandler(
                 abort: { reason, expected in authorization.abort(reason: reason, expectedRunner: expected) },
                 severNetwork: { deadline in
@@ -209,20 +224,28 @@ func runConnectedService(
                     }
                 },
                 applyCPUQuota: { expectedRunner, resolveCPUs in
-                    guard let id = activeRunnerID.withLock({ $0 }) else { return }
-                    if let expectedRunner, id.value != expectedRunner { return }
-                    do {
-                        try backend.applyResolvedCPUQuota(resolveCPUs, on: id)
-                    } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
-                        let message = "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
-                        output.warning(message)
-                        control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
-                    } catch AppleContainerBackendError.notReady {
-                        // Guest has not finished booting yet; startup will apply the latest quota under quotaLock.
-                    } catch {
-                        let message = "Failed to apply Linux CPU quota for \(id.value): \(describeError(error))"
-                        output.warning(message)
-                        control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                    quotaLock.withLock {
+                        guard let id = activeRunnerID.withLock({ $0 }) else { return }
+                        if let expectedRunner, id.value != expectedRunner { return }
+                        do {
+                            var requested = false
+                            try backend.applyResolvedCPUQuota({
+                                let target = resolveCPUs()
+                                requested = target != nil
+                                return target
+                            }, on: id)
+                            if requested { control?.recordQuotaWarning(nil, worker: workerID, runner: id.value) }
+                        } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
+                            let message = "Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps."
+                            output.warning(message)
+                            control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                        } catch AppleContainerBackendError.notReady {
+                            // Guest has not finished booting yet; startup will apply the latest quota under quotaLock.
+                        } catch {
+                            let message = "Failed to apply Linux CPU quota for \(id.value): \(describeError(error))"
+                            output.warning(message)
+                            control?.recordQuotaWarning(message, worker: workerID, runner: id.value)
+                        }
                     }
                 }
             )
@@ -230,7 +253,6 @@ func runConnectedService(
             defer { sleepCoordinator.unregister(worker: workerID) }
             let slotReservation = ConnectedSlotReservation()
             var platformBackoff: TimeInterval = 5
-            var faults = ConnectedSlotFailures()
             var quarantined = false
             func quarantine(for error: any Error, duringAssignment: Bool) {
                 guard !quarantined, !isFatalConnectedServiceError(error),
@@ -240,6 +262,7 @@ func runConnectedService(
                 control?.recordSlotFault(message, worker: workerID)
                 output.warning("\(workerID): \(message)")
             }
+            runner.preStartFailed = { quarantine(for: $0, duringAssignment: true) }
             while true {
                 try stop.check()
                 do {
@@ -255,16 +278,17 @@ func runConnectedService(
                         try archiveService?.ensureRunning()
                     }, poll: {
                         control?.update(worker: workerID, phase: .idle)
-                        return try client.poll()
-                    }, decline: client.decline, run: { offer, allocation, release in
-                        output.info("Accepting local \(platform.rawValue) runner \(offer.runner) for \(offer.repository).")
                         do {
-                            try runner.run(offer, memory: allocation, releaseCapacity: release)
+                            let offer = try client.poll()
+                            faults.pollSucceeded()
+                            return offer
                         } catch {
-                            quarantine(for: error, duringAssignment: true)
+                            quarantine(for: error, duringAssignment: false)
                             throw error
                         }
-                        faults = ConnectedSlotFailures()
+                    }, decline: client.decline, run: { offer, allocation, release in
+                        output.info("Accepting local \(platform.rawValue) runner \(offer.runner) for \(offer.repository).")
+                        try runner.run(offer, memory: allocation, releaseCapacity: release)
                         platformBackoff = 5
                     }, wait: stop.wait, retrying: { error in
                         output.info("Retrying \(platform.rawValue) slot \(worker.slot) in five seconds: \(describeError(error))")
@@ -314,10 +338,12 @@ func runConnectedService(
                             authorization.stop()
                             activeRunnerID.withLock { $0 = nil }
                             control?.finishAssignment(worker: workerID)
+                            if quarantined {
+                                stop.waitUntilRequested()
+                                continue
+                            }
                         }
                     } catch {}
-                    // Invalid poll responses can disable a slot before it has an assignment.
-                    quarantine(for: error, duringAssignment: false)
                     let action = quarantined ? "Retrying cleanup for disabled" : "Retrying"
                     let message = "\(action) \(platform.rawValue) slot \(worker.slot) in \(Int(platformBackoff))s after error: \(describeError(error))"
                     output.warning(message)
@@ -344,6 +370,7 @@ func connectedWorkers(backends: [RunnerSlotBackend], memory: RunnerMemoryAdmissi
                       report: (RunnerPlatform, Int) -> Void) -> [ConnectedWorker] {
     backends.flatMap { backend in
         let count = memory.connectedWorkerCount(for: backend.platform)
+        if case .unavailable = backend { return [ConnectedWorker(backend: backend, slot: 0)] }
         report(backend.platform, count)
         return (0..<count).map { ConnectedWorker(backend: backend, slot: $0) }
     }
@@ -367,29 +394,47 @@ private func isFatalConnectedServiceError(_ error: any Error) -> Bool {
 
 struct ConnectedSlotFailures {
     private var consecutive = 0
+    private var badPolls = 0
+
+    mutating func pollSucceeded() { badPolls = 0 }
 
     mutating func shouldQuarantine(_ error: any Error, attemptingAssignment: Bool) -> Bool {
         if case let RunnerSessionError.operationAndCleanupFailed(operation, _) = error {
             return shouldQuarantine(operation, attemptingAssignment: attemptingAssignment)
         }
+        if !attemptingAssignment {
+            if case ConnectedRunnerError.invalidOffer = error { return true }
+            let status = (error as? ConnectedRunnerError)?.httpStatus
+            guard error is DecodingError || (error as? ConnectedRunnerError) == .responseTooLarge
+                    || (status.map { (400..<500).contains($0) && $0 != 410 } == true && !isTransientConnectedFailure(error)) else { return false }
+            badPolls += 1
+            return badPolls >= 3
+        }
         switch error {
         case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
              RunnerSessionError.cleanupFailed, is CancellationError:
             return false
-        case let MacOSVirtualizationProbeError.virtualMachineFailed(cause):
+        case let MacOSVirtualizationProbeError.virtualMachineFailed(cause),
+             let MacOSVirtualizationProbeError.operationAndCleanupFailed(cause, _):
             return shouldQuarantine(cause, attemptingAssignment: attemptingAssignment)
         case ConnectedRunnerError.invalidOffer, ConnectedRunnerError.invalidJIT, ConnectedRunnerError.responseTooLarge,
              is DecodingError, RunnerGuestProtocolError.incompatible, RunnerGuestProtocolError.incompatibleCache,
-             is RunnerStorageError, RunnerAssignmentError.invalidStatus:
+             is RunnerStorageError, RunnerAssignmentError.invalidStatus,
+             AppleContainerBackendError.unsupportedCLI, AppleContainerBackendError.unsupportedConfiguration, AppleContainerBackendError.invalidInspection,
+             MacOSVirtualizationProbeError.unsupportedHardwareModel, MacOSVirtualizationProbeError.invalidHardwareModel,
+             MacOSVirtualizationProbeError.cloneRequiresSameVolume, MacOSVirtualizationProbeError.cloneUnsupported:
             return true
-        case RunnerAssignmentError.pickupTimedOut, RunnerAssignmentError.exitedWithoutJob, is ConnectedExecutionError:
+        case RunnerAssignmentError.pickupTimedOut, RunnerAssignmentError.exitedWithoutJob:
+            consecutive = 0
+            return false
+        case is ConnectedExecutionError:
             return false
         case let error as VZError where error.code == .virtualMachineLimitExceeded:
             return false
         case let error as ConnectedRunnerError:
             return error.httpStatus.map { (400..<500).contains($0) && !isTransientConnectedFailure(error) && $0 != 410 } ?? false
         default:
-            guard attemptingAssignment, !isContainedConnectedFailure(error), !isTransientConnectedFailure(error) else { return false }
+            guard !isContainedConnectedFailure(error), !isTransientConnectedFailure(error) else { return false }
             consecutive += 1
             return consecutive >= 3
         }

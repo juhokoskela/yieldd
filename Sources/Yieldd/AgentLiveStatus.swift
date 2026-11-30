@@ -175,7 +175,7 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
 
 extension AgentControlSnapshot {
     var admissionSummary: String {
-        let reasons = (admissionReasons ?? []).compactMap { reason -> String? in
+        var reasons = (admissionReasons ?? []).compactMap { reason -> String? in
             switch reason {
             case .battery: meetingMode == true ? "Meeting Mode requires AC power" : "on battery"
             case .unknownPower: "power source unknown"
@@ -189,11 +189,14 @@ extension AgentControlSnapshot {
             }
         }
         if paused {
+            if manuallyPaused == true && pausedUntil == nil && !reasons.isEmpty { reasons.insert("manual pause", at: 0) }
             if !reasons.isEmpty { return "New jobs paused (\(reasons.joined(separator: ", ")))" }
             return pausedByBattery == true ? "New jobs paused on battery" : "New jobs paused"
         }
         switch phase {
         case .ready:
+            let eligible = workers.filter { meetingMode != true || $0.platform == .linux }
+            if !workers.isEmpty && !eligible.contains(where: { $0.slotFault == nil }) { return "No eligible workers available" }
             if meetingMode == true { return "Meeting mode · 1 Linux (target \(meetingModeCPUs ?? 2) vCPUs)" }
             return "Accepting new jobs"
         case .starting: return "Agent starting"

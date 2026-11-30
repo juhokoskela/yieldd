@@ -38,7 +38,7 @@ struct CompanionSettings: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 150)
-                    .disabled(model.snapshot == nil || model.changing)
+                    .disabled(model.snapshot?.meetingModeCPUs == nil || model.changing)
                 }
                 Text("Meeting Mode admits one Linux runner on AC power. macOS jobs use configured hosted overflow or wait for local capacity.")
                     .font(.subheadline)

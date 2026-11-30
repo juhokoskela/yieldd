@@ -177,23 +177,29 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
         }
     }
 
-    func destroy(_ id: RunnerID) throws {
+    func destroy(_ id: RunnerID) throws { try destroy(id, guestRemoved: {}) }
+
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
         try lock.withLock {
             var failures: [RunnerSessionCleanupFailure] = []
             // Clear boot eligibility immediately so concurrent quota/stop calls cannot target a
             // guest being deleted, while retaining the relay reference until cleanup completes.
-            let guest: Guest? = stateLock.withLock {
-                guard var entry = guests[id] else { return nil }
-                entry.booted = false
-                guests[id] = entry
-                return entry
+            let guest: Guest? = quotaLock.withLock {
+                stateLock.withLock {
+                    guard var entry = guests[id] else { return nil }
+                    entry.booted = false
+                    guests[id] = entry
+                    return entry
+                }
             }
             if let guest {
                 do { try guest.relay.stop(deadline: maximumExecutionDeadline()) }
                 catch { failures.append(.init(step: .network, error: error)) }
             }
-            do { try deleteMachine(id, storage: loadStorage()) }
-            catch { failures.append(.init(step: .machine, error: error)) }
+            do {
+                try deleteMachine(id, storage: loadStorage())
+                guestRemoved()
+            } catch { failures.append(.init(step: .machine, error: error)) }
             if failures.count == 1 && failures[0].step == .machine { throw failures[0].error }
             guard failures.isEmpty else { throw RunnerSessionError.cleanupFailed(failures) }
             // After an owner crash there is no relay object, only its socket directory.

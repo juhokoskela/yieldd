@@ -57,6 +57,8 @@ func connectedRunnerHoldsSleepAssertionThroughCleanup(_ stage: String) throws {
         if stage == "cancel" { throw CancellationError() }
     })
     #expect(try runnerSleepAssertions(id).isEmpty)
+    var preStartFailures = 0
+    runner.preStartFailed = { _ in preStartFailures += 1 }
     switch stage {
     case "success": try runner.run(offer, memory: .constrained)
     case "cancel": #expect(throws: CancellationError.self) { try runner.run(offer, memory: .constrained) }
@@ -64,6 +66,7 @@ func connectedRunnerHoldsSleepAssertionThroughCleanup(_ stage: String) throws {
     case "acknowledge": #expect(throws: TestFailure.githubCleanup) { try runner.run(offer, memory: .constrained) }
     default: #expect(throws: TestFailure.runnerJob) { try runner.run(offer, memory: .constrained) }
     }
+    if ["destroy", "acknowledge", "success"].contains(stage) { #expect(preStartFailures == 0) }
     #expect(try runnerSleepAssertions(id).isEmpty)
 }
 

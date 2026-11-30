@@ -12,7 +12,10 @@ final class ConnectedRunner {
     let wait: (TimeInterval) throws -> Void
     var stateChanged: (RunnerSessionState) -> Void
     var currentTime: () -> TimeInterval
+    var preStartFailed: (any Error) -> Void = { _ in }
     var initialLinuxCPUs: () -> Int
+    let quotaLock = NSLock()
+    var onQuotaApplied: () -> Void = {}
     var onWarning: (String) -> Void
 
     // Valid only for this worker process. A restart must prove absence again.
@@ -48,10 +51,11 @@ final class ConnectedRunner {
         try withConnectedRunnerActivity(lease.offer.runner) {
             let id = RunnerID(value: lease.offer.runner)
             if absent != id {
-                try backend.destroy(id)
+                try backend.destroy(id, guestRemoved: releaseCapacity)
                 absent = id
+            } else {
+                releaseCapacity()
             }
-            releaseCapacity()
             try acknowledgeConnectedRunner(lease.offer, complete: complete)
             try store.clear()
             absent = nil
@@ -64,7 +68,10 @@ final class ConnectedRunner {
         guard offer.runnerPlatform == backend.platform, offer.slot == store.slot else { throw ConnectedRunnerError.invalidOffer }
         guard try store.load() == nil else { throw ConnectedRunnerError.recoveryRequired }
         absent = nil
-        try backend.prepare()
+        do { try backend.prepare() } catch {
+            preStartFailed(error)
+            throw error
+        }
         let id = RunnerID(value: offer.runner)
         let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "yieldd runner \(id.value)")
         defer { ProcessInfo.processInfo.endActivity(activity) }
@@ -87,17 +94,22 @@ final class ConnectedRunner {
             try authorization.check()
             try RunnerGuestProtocol.validate(backend: backend, id: id, localCache: localCache)
             if backend.platform == .linux {
-                do {
-                    // Resolve the authoritative CPU target inside the backend's serialized quota lock
-                    // so startup and live Meeting Mode updates can never apply out of order.
-                    try backend.applyResolvedCPUQuota({
-                        let cpus = self.initialLinuxCPUs()
-                        return cpus < AppleContainerBackend.virtualCPUs ? cpus : nil
-                    }, on: id)
-                } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
-                    onWarning("Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps.")
-                } catch {
-                    onWarning("Failed to apply initial Linux CPU quota for \(id.value); continuing with default vCPUs: \(describeError(error))")
+                quotaLock.withLock {
+                    do {
+                        // Resolve the authoritative CPU target inside the backend's serialized quota lock
+                        // so startup and live Meeting Mode updates can never apply out of order.
+                        var requested = false
+                        try backend.applyResolvedCPUQuota({
+                            let cpus = self.initialLinuxCPUs()
+                            requested = cpus < AppleContainerBackend.virtualCPUs
+                            return requested ? cpus : nil
+                        }, on: id)
+                        if requested { onQuotaApplied() }
+                    } catch let ProcessExecutionError.nonZeroExit(_, result) where result.terminationStatus == 2 {
+                        onWarning("Guest image for \(id.value) does not support runtime CPU quotas (yieldd-runner-control cpu exited 2); rebuild the Linux guest image to enable Meeting Mode CPU caps.")
+                    } catch {
+                        onWarning("Failed to apply initial Linux CPU quota for \(id.value); continuing with default vCPUs: \(describeError(error))")
+                    }
                 }
             }
             let configure = ["yieldd-configure-runner", "--jit"] + (localCache ? ["--local-cache"] : [])
@@ -115,11 +127,14 @@ final class ConnectedRunner {
         } catch {
             let operation: any Error = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error
             failure = authorization.failure ?? operation
+            if !jobStarted { preStartFailed(authorization.failure ?? operation) }
         }
         let stoppedForReclaimOrShutdown = (failure as? ConnectedExecutionError) == .reclaimed
             || (failure.map(isCancellation) ?? false)
         authorization.stop()
-        if let failure, (failure as? ConnectedExecutionError)?.isOwnerInterruption != true, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
+        if let interruption = failure as? ConnectedExecutionError, interruption.isOwnerInterruption {
+            stateChanged(.interrupted(id, reason: interruption))
+        } else if let failure, !isCancellation(failure), (failure as? ConnectedRunnerError)?.httpStatus != 410 {
             stateChanged(.executionStopped(id, reason: describeError(failure)))
         }
         if machineMayExist {
@@ -128,11 +143,12 @@ final class ConnectedRunner {
                 // marks the runner idle in seconds instead of waiting for a 5-10m timeout.
                 backend.gracefulStopRunner(id)
             }
-            try cleanUp(step: .machine, after: failure) { try backend.destroy(id) }
+            try cleanUp(step: .machine, after: failure) { try backend.destroy(id, guestRemoved: releaseCapacity) }
+        } else {
+            releaseCapacity()
         }
         absent = id
         releaseOnExit = false
-        releaseCapacity()
         stateChanged(.capacityReleased(id))
         try cleanUp(step: .githubRunner, after: failure) { try acknowledgeConnectedRunner(offer, complete: complete) }
         try cleanUp(step: .leaseRecord, after: failure) { try store.clear() }

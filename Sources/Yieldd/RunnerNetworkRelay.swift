@@ -31,14 +31,14 @@ private final class RelayStopSignal: @unchecked Sendable {
         condition.unlock()
     }
 
-    func waitForExit(defaultSeconds: TimeInterval, stageFraction: Double?) {
+    func waitForExit(defaultSeconds: TimeInterval, stageFraction: Double?, callerDeadline: DispatchTime? = nil) {
         let stageStart = DispatchTime.now()
         condition.lock()
         defer { condition.unlock() }
         while !exited {
             let now = DispatchTime.now()
             let stageLimit: DispatchTime
-            if let deadline = stopDeadlines.min() {
+            if let deadline = (stageFraction == nil ? callerDeadline : stopDeadlines.min()) {
                 if let fraction = stageFraction {
                     let budget = max(0, Self.seconds(from: stageStart, to: deadline)) * fraction
                     stageLimit = min(stageStart + min(defaultSeconds, budget), deadline)
@@ -182,9 +182,9 @@ final class RunnerNetworkRelay: @unchecked Sendable {
         // callback can immediately shorten an ordinary teardown's wait stages, and
         // remove that caller's deadline before the next teardown takes the lock.
         stopSignal.enterStop(deadline: deadline)
-        try lock.withLock {
+        let awaitingExit = try lock.withLock {
             defer { stopSignal.leaveStop(deadline: deadline) }
-            guard !removed else { return }
+            guard !removed else { return false }
             try? lifetime.fileHandleForWriting.close()
             if launched, process.isRunning {
                 stopSignal.waitForExit(defaultSeconds: 1, stageFraction: 0.25)
@@ -194,10 +194,17 @@ final class RunnerNetworkRelay: @unchecked Sendable {
                 }
                 if process.isRunning {
                     guard kill(process.processIdentifier, SIGKILL) == 0 || errno == ESRCH else { throw Self.posixError() }
-                    stopSignal.waitForExit(defaultSeconds: 2, stageFraction: nil)
+                    return true
                 }
-                guard !process.isRunning else { throw RunnerNetworkRelayError.stopTimedOut }
             }
+            return false
+        }
+        // All callers may observe exit concurrently after escalation. A short sleep budget
+        // must not prevent ordinary teardown from confirming death on its own budget.
+        if awaitingExit { stopSignal.waitForExit(defaultSeconds: 2, stageFraction: nil, callerDeadline: deadline) }
+        try lock.withLock {
+            guard !removed else { return }
+            guard !launched || !process.isRunning else { throw RunnerNetworkRelayError.stopTimedOut }
             try? lifetime.fileHandleForReading.close()
             try? readiness.fileHandleForReading.close()
             try? readiness.fileHandleForWriting.close()

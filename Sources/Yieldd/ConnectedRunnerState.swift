@@ -17,7 +17,7 @@ struct ConnectedOffer: Codable, Equatable, Sendable {
               ["linux", "macos"].contains(platform), architecture == "arm64" else {
             throw ConnectedRunnerError.invalidOffer
         }
-        try validateGitHubRepository(repository)
+        do { try validateGitHubRepository(repository) } catch { throw ConnectedRunnerError.invalidOffer }
         self.slot = slot
         self.owner = owner
         self.runner = runner

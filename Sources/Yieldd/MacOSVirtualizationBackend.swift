@@ -168,14 +168,14 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
         on id: RunnerID
     ) throws -> ProcessResult {
         try checkCancellation()
-        let ssh = try stateLock.withLock { () throws -> MacOSGuestSSH in
+        let (ssh, relay, machine) = try stateLock.withLock {
             guard let guest = guests[id], case let .ready(machine) = guest.phase else {
                 throw MacOSVirtualizationBackendError.notReady(id)
             }
-            try guest.relay.check()
-            try MacOSVirtualMachineLifecycle.requireRunning(machine)
-            return guest.ssh
+            return (guest.ssh, guest.relay, machine)
         }
+        try relay.check()
+        try MacOSVirtualMachineLifecycle.requireRunning(machine)
         let command: [String]
         if let executable = arguments.first,
            executable == "yieldd-configure-runner" || executable == "yieldd-runner-control" {
@@ -196,14 +196,11 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
     }
 
     func gracefulStopRunner(_ id: RunnerID) {
-        let ssh: MacOSGuestSSH? = stateLock.withLock {
-            guard let guest = guests[id], case let .ready(machine) = guest.phase,
-                  case .running = machine.state, guest.relay.isRunning else {
-                return nil
-            }
-            return guest.ssh
+        let target: (MacOSGuestSSH, any RunnerNetworkRelaying, any MacOSVirtualMachineControlling)? = stateLock.withLock {
+            guard let guest = guests[id], case let .ready(machine) = guest.phase else { return nil }
+            return (guest.ssh, guest.relay, machine)
         }
-        guard let ssh else { return }
+        guard let (ssh, relay, machine) = target, relay.isRunning, case .running = machine.state else { return }
         _ = try? ssh.execute(
             ["/Users/runner/bin/yieldd-runner-control", "stop"],
             timeout: 4,

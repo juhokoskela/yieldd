@@ -64,25 +64,37 @@ final class AgentPowerSource: Sendable {
         self.currentTime = currentTime
         state = OSAllocatedUnfairLock(initialState: CachedState(status: .unknown, updatedAt: -.infinity))
         let queue = DispatchQueue(label: "dev.yieldd.agent.power")
-        let refreshCache: @Sendable () -> Void = { [refreshLock, state, readStatus, currentTime] in
+        let refreshCache: @Sendable () -> HostPowerStatus = { [refreshLock, state, readStatus, currentTime] in
             refreshLock.withLock {
                 let current = readStatus()
                 state.withLock { $0 = CachedState(status: current, updatedAt: currentTime()) }
+                return current
             }
         }
+        // TTL reads update the cache independently. Compare notifications with the last
+        // published observation so a racing TTL refresh cannot hide a real transition.
+        let published = OSAllocatedUnfairLock<HostPowerStatus?>(initialState: nil)
         var registered: [Int32] = []
         for name in notifications {
             var registration: Int32 = 0
             let result = notify_register_dispatch(name, &registration, queue) { _ in
-                refreshCache()
-                onStatusChange()
+                let current = refreshCache()
+                let changed = published.withLock { previous in
+                    defer { previous = current }
+                    return previous != current
+                }
+                if changed { onStatusChange() }
             }
             if result == NOTIFY_STATUS_OK {
                 registered.append(registration)
             }
         }
         tokens = registered
-        queue.sync(execute: refreshCache)
+        queue.sync {
+            let current = refreshCache()
+            published.withLock { $0 = current }
+        }
+
     }
 
     func status() -> HostPowerStatus {
@@ -151,7 +163,7 @@ final class AgentPowerSource: Sendable {
                 if (desc[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType {
                     hasInternalBattery = true
                 }
-                if percent == nil,
+                if (percent == nil || (desc[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType),
                    let current = desc[kIOPSCurrentCapacityKey] as? Int,
                    let maxCap = desc[kIOPSMaxCapacityKey] as? Int,
                    maxCap > 0 {

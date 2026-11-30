@@ -323,8 +323,8 @@ func drainDetectsResumePauseRaceAndAgentRestart(restart: Bool) throws {
     }
 }
 
-@Test
-func timedPauseInterruptsDrainEvenIfCleanupJustFinished() throws {
+@Test(arguments: [true, false])
+func timedPauseInterruptsDrainEvenIfCleanupJustFinished(restoreIndefinitePause: Bool) throws {
     let fixture = try AgentControlFixture()
     defer { fixture.remove() }
     fixture.control.markReady()
@@ -332,6 +332,7 @@ func timedPauseInterruptsDrainEvenIfCleanupJustFinished() throws {
     #expect(throws: AgentControlError.self) {
         try waitForAgentDrain(request: fixture.control.request, wait: {
             _ = try fixture.control.request(AgentControlRequest(action: "pause", durationSeconds: 60).encodedCommand())
+            if restoreIndefinitePause { _ = try fixture.control.request("pause") }
             fixture.control.finishAssignment(worker: "linux-0")
         })
     }
@@ -419,4 +420,24 @@ func companionControlsTheAgentOverXPCAndRecoversFromLostContact() async throws {
     #expect(!fixture.control.isPaused)
     await model.update("pause-on-battery")
     #expect(model.snapshot?.pauseOnBattery == true)
+}
+
+@Test
+func quarantineSummaryPreservesHealthySiblingAvailability() throws {
+    let fixture = try AgentControlFixture()
+    defer { fixture.remove() }
+    let mem = RunnerMemoryAdmission()
+    let workers = connectedWorkers(backends: [.unavailable(.macOS, reason: "template missing"), .linux(containerURL: fixture.directory)],
+        memory: mem, report: { _, _ in })
+    let control = ConnectedAgentControl(directory: fixture.directory, usingBattery: { false })
+    control.configure(workers: workers, memory: mem)
+    control.markReady()
+    let mac = try #require(workers.first { $0.backend.platform == .macOS })
+    control.recordSlotFault("template missing", worker: mac.id)
+    #expect(control.snapshot.admissionSummary == "Accepting new jobs")
+    for worker in workers where worker.backend.platform == .linux {
+        control.recordSlotFault("guest protocol incompatible", worker: worker.id)
+    }
+    #expect(control.snapshot.ready)
+    #expect(control.snapshot.admissionSummary == "No eligible workers available")
 }

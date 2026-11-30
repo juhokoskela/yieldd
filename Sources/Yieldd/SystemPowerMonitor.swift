@@ -8,7 +8,7 @@ import os
 /// cannot be closed before `IOAllowPowerChange` and the callback context cannot
 /// outlive its owner.
 final class SystemPowerMonitor: @unchecked Sendable {
-    private static let queueKey = DispatchSpecificKey<UInt8>()
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private let queue: DispatchQueue
     private let onWillSleep: @Sendable () -> Void
     private let onDidWake: @Sendable () -> Void
@@ -66,7 +66,7 @@ final class SystemPowerMonitor: @unchecked Sendable {
 
     init(onWillSleep: @escaping @Sendable () -> Void, onDidWake: @escaping @Sendable () -> Void) {
         let q = DispatchQueue(label: "dev.yieldd.agent.system-power")
-        q.setSpecific(key: Self.queueKey, value: 1)
+        q.setSpecific(key: queueKey, value: 1)
         self.queue = q
         self.onWillSleep = onWillSleep
         self.onDidWake = onDidWake
@@ -111,7 +111,7 @@ final class SystemPowerMonitor: @unchecked Sendable {
             // has been detached and destroyed on `queue`, so no callback can ever fire after.
             Unmanaged.passUnretained(activeBox).release()
         }
-        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
             cleanup()
         } else {
             queue.sync(execute: cleanup)
@@ -145,11 +145,16 @@ final class SystemPowerMonitor: @unchecked Sendable {
     /// while display/user session is asleep) from `IOPMrootDomain`, cached briefly
     /// to avoid repeated IOKit registry lookups across 1Hz slot polls.
     static func isDarkWake() -> Bool {
-        let now = continuousMonotonicSeconds()
-        let cached = darkWakeCache.withLock { $0 }
-        if now - cached.updatedAt < darkWakeCacheTTL {
-            return cached.value
+        darkWakeCache.withLock { cache in
+            let now = continuousMonotonicSeconds()
+            if now - cache.updatedAt >= darkWakeCacheTTL {
+                cache = DarkWakeCache(value: readDarkWake(), updatedAt: now)
+            }
+            return cache.value
         }
+    }
+
+    private static func readDarkWake() -> Bool {
         let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         let value: Bool
         if rootDomain != 0 {
@@ -164,7 +169,6 @@ final class SystemPowerMonitor: @unchecked Sendable {
         } else {
             value = false
         }
-        darkWakeCache.withLock { $0 = DarkWakeCache(value: value, updatedAt: now) }
         return value
     }
 }

@@ -276,6 +276,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     private var pauseOnBattery: Bool
     private var paused: Bool
+    private var pauseExpiryRetryAt: Date?
     private var pausedUntil: Date?
     private var meetingMode: Bool
     private var meetingModeUntil: Date?
@@ -504,10 +505,12 @@ final class ConnectedAgentControl: @unchecked Sendable {
         notifyStateChanged()
     }
 
-    func recordQuotaWarning(_ message: String, worker: String, runner: String) {
+    func recordQuotaWarning(_ message: String?, worker: String, runner: String) {
         let changed = lock.withLock {
             guard workers[worker]?.runner == runner else { return false }
-            workers[worker]?.quotaWarning = String(message.prefix(2048))
+            let warning = message.map { String($0.prefix(2048)) }
+            guard workers[worker]?.quotaWarning != warning else { return false }
+            workers[worker]?.quotaWarning = warning
             return true
         }
         if changed { notifyStateChanged() }
@@ -553,7 +556,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 workers[worker]?.jobStartedAt = currentDate()
             }
             notifyStateChanged()
-        case .listenerExited, .capacityReleased: update(worker: worker, phase: .cleaningUp)
+        case .listenerExited, .interrupted, .capacityReleased: update(worker: worker, phase: .cleaningUp)
         case let .executionStopped(_, reason):
             lock.withLock {
                 lastError = AgentReportedError(message: reason, occurredAt: currentDate())
@@ -810,7 +813,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
 
     private func reschedulePolicyTimerUnlocked(now: Date, force: Bool = false) {
         let wakeHoldDownUntil = sleepCoordinator.sleepState(now: now).wakeHoldDownUntil
-        let nextDeadline = [pausedUntil, meetingModeUntil, wakeHoldDownUntil, thermalHoldDownUntil]
+        let nextDeadline = [pauseExpiryRetryAt ?? pausedUntil, meetingModeUntil, wakeHoldDownUntil, thermalHoldDownUntil]
             .compactMap { $0 }
             .min()
         guard let nextDeadline else {
@@ -866,14 +869,14 @@ final class ConnectedAgentControl: @unchecked Sendable {
                     meetingModeCPUs: meetingModeCPUs
                 )
                 try savePolicyUnlocked(nextPolicy)
-                pausedUntil = until
-            } else {
-                pausedUntil = nil
             }
+            if paused && pausedUntil == nil && until != nil { resumeGeneration += 1 }
             if !paused {
                 try Self.createMarker(pauseFile)
                 paused = true
             }
+            pausedUntil = until
+            pauseExpiryRetryAt = nil
             try synchronizeRunnerState(pauseFile.deletingLastPathComponent())
         } else {
             if paused {
@@ -885,24 +888,24 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 resumeGeneration += 1
             }
             if pausedUntil != nil {
+                try savePolicyUnlocked(AgentPersistedPolicy(pausedUntil: nil, meetingMode: meetingMode,
+                    meetingModeUntil: meetingModeUntil, meetingModeCPUs: meetingModeCPUs))
                 pausedUntil = nil
-                try savePolicyUnlocked()
             }
+            pauseExpiryRetryAt = nil
         }
     }
 
     @discardableResult
     private func expireTimersUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         var changed = false
-        if let until = pausedUntil, now >= until {
-            pausedUntil = nil
-            if paused {
-                _ = Darwin.unlink(pauseFile.path)
-                try? synchronizeRunnerState(pauseFile.deletingLastPathComponent())
-                paused = false
-                resumeGeneration += 1
+        if let until = pauseExpiryRetryAt ?? pausedUntil, now >= until {
+            do {
+                try setManualPauseUnlocked(enabled: false, until: nil)
+            } catch {
+                pauseExpiryRetryAt = now.addingTimeInterval(5)
+                lastError = AgentReportedError(message: "Could not finish timed pause: " + describeError(error), occurredAt: now)
             }
-            try? savePolicyUnlocked()
             changed = true
         }
         if let until = meetingModeUntil, now >= until {
@@ -937,11 +940,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
     @discardableResult
     private func updateThermalGuardUnlocked(now: Date, thermal: HostThermalState, syncQuotas: inout Bool) -> Bool {
         let wasCapped = thermalCappedToTwo
-        if thermal.isSevere {
-            thermalHoldDownUntil = now.addingTimeInterval(Self.thermalHoldDownDuration)
-            thermalCappedToTwo = true
-            reschedulePolicyTimerUnlocked(now: now)
-        } else if meetingMode && thermal == .fair {
+        if meetingMode && (thermal.isSevere || thermal == .fair) {
             thermalHoldDownUntil = now.addingTimeInterval(Self.thermalHoldDownDuration)
             thermalCappedToTwo = true
             reschedulePolicyTimerUnlocked(now: now)
@@ -1040,7 +1039,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
         let battery = (pauseOnBattery || meetingMode) && power.source == .battery
         let effectivePaused = reasons.contains { $0 != .reclaiming }
         let displayedReasons = meetingMode ? (reasons + [.meetingMode]) : reasons
-        let effectiveCPUs = thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
+        let effectiveCPUs = meetingMode && thermalCappedToTwo ? min(meetingModeCPUs, 2) : meetingModeCPUs
         return AgentControlSnapshot(
             version: 1, instanceID: instanceID, resumeGeneration: resumeGeneration,
             paused: effectivePaused, ready: phase == .ready, activeAssignments: assignments.count,

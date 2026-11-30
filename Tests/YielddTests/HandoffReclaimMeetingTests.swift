@@ -222,7 +222,16 @@ func onlyAttributableSlotFailuresReachQuarantineThreshold() {
     #expect(!quarantines(listener, assignment: false))
     #expect(!quarantines(listener))
     #expect(!quarantines(listener))
+    #expect(!quarantines(RunnerAssignmentError.pickupTimedOut))
+    #expect(!quarantines(listener))
+    #expect(!quarantines(listener))
     #expect(quarantines(listener))
+    let invalid = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid response"))
+    #expect(!quarantines(invalid, assignment: false))
+    failures.pollSucceeded()
+    #expect(!quarantines(invalid, assignment: false))
+    #expect(!quarantines(invalid, assignment: false))
+    #expect(quarantines(invalid, assignment: false))
     failures = ConnectedSlotFailures()
     #expect(quarantines(ConnectedRunnerError.invalidJIT))
 }
@@ -381,6 +390,33 @@ func agentPowerSourceRefreshesAfterTTLExpiry() {
     #expect(!source.status().drainingOnAC) // Still within 10s TTL
     now.withLock { $0 = 110 }
     #expect(source.status().drainingOnAC)  // Refreshed on TTL expiry
+}
+
+@Test
+func powerNotificationWinsOverSlowTTLRefresh() throws {
+    let name = "dev.yieldd.test.power." + UUID().uuidString
+    let now = Mutex<TimeInterval>(0)
+    let reads = Mutex(0)
+    let ttlReading = DispatchSemaphore(value: 0)
+    let finishTTL = DispatchSemaphore(value: 0)
+    let published = DispatchSemaphore(value: 0)
+    let source = AgentPowerSource(notifications: [name], currentTime: { now.withLock { $0 } },
+        onStatusChange: { published.signal() }, readStatus: {
+            let read = reads.withLock { $0 += 1; return $0 }
+            if read == 2 {
+                ttlReading.signal()
+                _ = finishTTL.wait(timeout: .now() + 3)
+            }
+            return HostPowerStatus(source: read <= 2 ? .ac : .battery, batteryPercent: 90,
+                lowPowerMode: false, drainingOnAC: false)
+        })
+    now.withLock { $0 = 20 }
+    DispatchQueue.global().async { _ = source.status() }
+    try #require(ttlReading.wait(timeout: .now() + 2) == .success)
+    try #require(notify_post(name) == NOTIFY_STATUS_OK)
+    finishTTL.signal()
+    try #require(published.wait(timeout: .now() + 2) == .success)
+    #expect(source.status().source == .battery)
 }
 
 @Test
@@ -1416,8 +1452,8 @@ func singlePassRecoveryDestroysLocalGuestBeforeRequiringToken() throws {
     #expect(steps.withLock { $0 } == ["destroyLocal", "loadToken"])
 }
 
-@Test
-func sleepDeadlineShortensInFlightOrdinaryRelayStop() throws {
+@Test(arguments: [true, false])
+func sleepDeadlineShortensInFlightOrdinaryRelayStop(expired: Bool) throws {
     let shortID = String(UUID().uuidString.prefix(8))
     let dir = URL(fileURLWithPath: "/tmp/yr2-\(shortID)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1439,19 +1475,24 @@ func sleepDeadlineShortensInFlightOrdinaryRelayStop() throws {
 
     // Start an ordinary teardown (deadline: nil, 1s stage1 + 1s stage2) FIRST.
     let ordinaryDone = DispatchSemaphore(value: 0)
+    let ordinaryError = Mutex<String?>(nil)
     Thread.detachNewThread {
-        _ = try? relay.stop(deadline: nil)
+        do { try relay.stop(deadline: nil) } catch { ordinaryError.withLock { $0 = String(describing: error) } }
         ordinaryDone.signal()
     }
     Thread.sleep(forTimeInterval: 0.1)
 
     // Sleep arrives while ordinary stop holds relay.lock; sleep must shorten it and exit with relay dead.
     let start = continuousMonotonicSeconds()
-    try relay.stop(deadline: .now() + .milliseconds(800))
+    do {
+        try relay.stop(deadline: expired ? .now() : .now() + .milliseconds(800))
+    } catch RunnerNetworkRelayError.stopTimedOut where expired {}
     let elapsed = continuousMonotonicSeconds() - start
     #expect(elapsed < 0.9)
+    #expect(ordinaryDone.wait(timeout: .now() + 2) == .success)
+    #expect(ordinaryError.withLock { $0 } == nil)
     #expect(!relay.isRunning)
-    #expect(ordinaryDone.wait(timeout: .now() + 1) == .success)
+    #expect(!FileManager.default.fileExists(atPath: dir.path))
 }
 
 @Test
