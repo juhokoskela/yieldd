@@ -189,7 +189,7 @@ final class ConnectedHTTPClient {
         // Only echo fixed protocol errors; other response bodies can contain credentials.
         switch message {
         case "unauthorized", "POST required", "invalid request", "invalid worker slot", "not found", "404 page not found",
-             "one poll per worker slot",
+             "one poll per worker slot", "offer no longer has confirmed demand",
              "device identity does not match",
              "device or coordinator identity does not match",
              "coordinator queue identity does not match; retain local recovery state",

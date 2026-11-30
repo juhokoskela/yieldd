@@ -63,6 +63,19 @@ func connectedHTTPRoutesMacOSAndRejectsLinuxOffers(wrongPlatform: Bool) throws {
     #expect(server.request.contains("POST /v1/macos/poll HTTP/1.1"))
 }
 
+@Test
+func connectedHTTPPreservesExpiredDemandReason() throws {
+    let reason = "offer no longer has confirmed demand"
+    let server = try ConnectedHTTPFixture(response: "HTTP/1.1 410 Gone\r\nContent-Length: \(reason.utf8.count)\r\nConnection: close\r\n\r\n\(reason)")
+    defer { server.close() }
+    let client = server.client
+    let offer = try ConnectedOffer(owner: client.deviceID, runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef",
+                                   repository: "owner/repo", platform: "linux", architecture: "arm64")
+    #expect(throws: ConnectedRunnerError.http(410, request: "POST /v1/accept (linux ARM64 slot 0)", reason: reason)) {
+        try client.accept(offer)
+    }
+}
+
 @Test(arguments: [302, 401, 503])
 func connectedHTTPRejectsRedirectsAndErrorsWithoutLeakingBodies(_ status: Int) throws {
     let body = "private-jit secret-token"
