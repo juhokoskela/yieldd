@@ -284,8 +284,8 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, event localJobE
 		next.JobCompleted = true
 		next.JobSucceeded = event == jobSucceeded
 		// Job completion unblocks any pending local busy-cleanup backoff immediately.
-		delete(a.hostedCleanupRetry, l.Name)
-		delete(a.localCleanupDelay, l.Name)
+		delete(a.cleanupRetry, l.Name)
+		delete(a.fenceDelay, l.Name)
 	}
 	if event == jobStarted && !l.CleanupIntent {
 		if a.busyConfirmedAt == nil {
@@ -314,7 +314,7 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	if l.Local.Slot != request.Slot {
 		return &deviceError{status: http.StatusConflict, message: "assignment belongs to another worker slot"}
 	}
-	if l.CleanupIntent && time.Now().Before(a.hostedCleanupRetry[l.Name]) {
+	if l.CleanupIntent && time.Now().Before(a.cleanupRetry[l.Name].until) {
 		return nil
 	}
 	if err := a.beginCleanup(""); err != nil {
@@ -322,7 +322,7 @@ func (a *assignment) complete(ctx context.Context, request deviceRequest) error 
 	}
 	_, err := a.finishCleanup(ctx, true)
 	if errors.Is(err, runnerStillBusy) {
-		a.scheduleLocalCleanupRetry(l.Name)
+		a.scheduleCleanupRetry(l.Name)
 		a.logger.Info("Local cleanup recorded; waiting asynchronously for GitHub runner to become idle before removal", "runner", l.Name)
 		return nil
 	}
@@ -342,7 +342,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	if l.Local.Phase == localOffered && expired && !recoverOnly {
 		a.device.expireAllAvailability()
 	}
-	retire := recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.fallbackFull() || a.hostedBackoffActive()))
+	retire := recoverOnly || (expired && (l.Local.Phase == localAccepted || a.state.Config.LocalOnly || a.hostedBlocked()))
 	if retire {
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
@@ -376,6 +376,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	// Supply count includes this expired offer, so subtract 1 to check whether
 	// remaining active runners already cover live demand.
 	if demand <= a.supplyCount()-1 {
+		a.refreshOnPlacement = true
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
 		}
@@ -391,6 +392,7 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		return false, nil
 	}
 	if demand <= a.possibleSupply()-1 {
+		a.refreshOnPlacement = true
 		if err := a.beginCleanup(""); err != nil {
 			return false, err
 		}
@@ -401,7 +403,8 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 		return false, err
 	}
 	a.logger.Info("Local offer expired; using hosted fallback", "runner", l.Name, "device", a.state.Config.DeviceID, "offer_age", time.Since(l.Created))
-	return false, a.provisionHosted(ctx)
+	err = a.provisionHosted(ctx)
+	return a.lease == nil && err == nil, err
 }
 
 func (a *assignment) saveLocal(local *localLease) error {

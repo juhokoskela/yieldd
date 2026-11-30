@@ -428,3 +428,49 @@ func TestInvalidDispatchSuccessRemainsAmbiguous(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchRateLimitResponses(t *testing.T) {
+	reset := time.Now().Add(3 * time.Minute)
+	for _, tc := range []struct {
+		name    string
+		status  int
+		headers map[string]string
+		message string
+		minimum time.Duration
+	}{
+		{"primary", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(reset.Unix())}, "", 2 * time.Minute},
+		{"secondary", 403, nil, "You have exceeded a secondary rate limit.", time.Minute},
+		{"no headers", 429, nil, "", time.Minute},
+		{"retry-after", 429, map[string]string{"Retry-After": "150"}, "", 150 * time.Second},
+		{"permissions", 403, nil, "Resource not accessible by integration", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				for key, value := range tc.headers {
+					w.Header().Set(key, value)
+				}
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": tc.message})
+			})
+			before := time.Now()
+			_, err := api.dispatch(t.Context(), &lease{Name: fixtureRunner}, "linux")
+			var limited *rateLimitError
+			if !dispatchRejected(err) || errors.As(err, &limited) != (tc.minimum != 0) {
+				t.Fatalf("unexpected classification: %v", err)
+			}
+			if limited != nil {
+				if limited.retryAt.Before(before.Add(tc.minimum)) {
+					t.Fatalf("early retry %v", limited.retryAt)
+				}
+				c, w, _ := concurrentFixture(t, 0)
+				w.dispatchErr = err
+				if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+					t.Fatal(err)
+				}
+				if c.hostedDisabled || c.hostedRetryAt().Before(limited.retryAt) || len(c.state.Leases) != 0 {
+					t.Fatal("dispatch did not preserve rate limit deadline")
+				}
+			}
+		})
+	}
+}

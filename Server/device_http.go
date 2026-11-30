@@ -17,9 +17,10 @@ import (
 const cleanupRetryDelay = 5 * time.Second
 
 type coordinatorCall struct {
-	ctx    context.Context
-	run    func(context.Context) error
-	result chan error
+	placement bool
+	ctx       context.Context
+	run       func(context.Context) error
+	result    chan error
 }
 
 // One event loop owns all coordinator state, including writes that span remote API calls.
@@ -27,13 +28,23 @@ type coordinatorLoop struct {
 	worker          *coordinator
 	ctx             context.Context
 	calls           chan coordinatorCall
+	jobEvents       chan coordinatorCall
+	renewals        chan coordinatorCall
 	capacityChanged chan struct{}
 	demandObserved  bool
 	desiredCount    int
 }
 
 func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLoop {
-	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
+	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), jobEvents: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
+}
+
+// earliestDeadline ignores unset (zero) deadlines.
+func earliestDeadline(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
 }
 
 func (s *coordinatorLoop) run() error {
@@ -41,41 +52,45 @@ func (s *coordinatorLoop) run() error {
 	timer.Stop()
 	defer timer.Stop()
 	var retryAt time.Time
+	observedStartupExpiry := make(map[string]time.Time)
 	for {
 		var expired <-chan time.Time
 
 		deadline := s.worker.demandRetryAt
-		var fenceDeadline time.Time
+		var startupDeadline, fenceDeadline time.Time
 		for _, when := range s.worker.fenceRetryAt {
-			if fenceDeadline.IsZero() || when.Before(fenceDeadline) {
-				fenceDeadline = when
+			fenceDeadline = earliestDeadline(fenceDeadline, when)
+		}
+		deadline = earliestDeadline(deadline, fenceDeadline)
+		retryPending := false
+		if s.worker.verificationPaused() {
+			deadline = earliestDeadline(deadline, s.worker.verificationRetryAt)
+		}
+		deadline = earliestDeadline(deadline, s.worker.hostedRetryAt())
+		protectDevices := s.protectColdDevices()
+		observeStartup := s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable
+		for name := range observedStartupExpiry {
+			if l := s.worker.state.Leases[name]; l == nil || !l.Local.awaitingStart() {
+				delete(observedStartupExpiry, name)
 			}
 		}
-		if !fenceDeadline.IsZero() && (deadline.IsZero() || fenceDeadline.Before(deadline)) {
-			deadline = fenceDeadline
-		}
-		retryPending := false
-		if s.worker.verificationPaused() && (deadline.IsZero() || s.worker.verificationRetryAt.Before(deadline)) {
-			deadline = s.worker.verificationRetryAt
-		}
-		if !s.worker.hostedBackoffUntil.IsZero() && (deadline.IsZero() || s.worker.hostedBackoffUntil.Before(deadline)) {
-			deadline = s.worker.hostedBackoffUntil
-		}
-		protectDevices := s.protectColdDevices()
 		for _, l := range s.worker.state.Leases {
 			if protectDevices && l.Local == nil {
 				continue
 			}
 			if l.CleanupIntent {
-				if when := s.worker.hostedCleanupRetry[l.Name]; when.IsZero() {
+				if when := s.worker.cleanupRetry[l.Name].until; when.IsZero() {
 					retryPending = true
-				} else if deadline.IsZero() || when.Before(deadline) {
-					deadline = when
+				} else {
+					deadline = earliestDeadline(deadline, when)
 				}
 				continue
 			}
 			if l.Local == nil {
 				continue
+			}
+			if local := l.Local; observeStartup && local.awaitingStart() && s.worker.fenceRetryAt[l.Name].IsZero() && !local.Expires.Equal(observedStartupExpiry[l.Name]) {
+				startupDeadline = earliestDeadline(startupDeadline, local.Expires)
 			}
 			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
@@ -85,18 +100,15 @@ func (s *coordinatorLoop) run() error {
 				if l.Local.expired() {
 					when = time.Now()
 				}
-				if deadline.IsZero() || when.Before(deadline) {
-					deadline = when
-				}
+				deadline = earliestDeadline(deadline, when)
 			}
 		}
+		deadline = earliestDeadline(deadline, startupDeadline)
 		if retryPending {
 			if retryAt.IsZero() {
 				retryAt = time.Now().Add(cleanupRetryDelay)
 			}
-			if deadline.IsZero() || retryAt.Before(deadline) {
-				deadline = retryAt
-			}
+			deadline = earliestDeadline(deadline, retryAt)
 		} else {
 			retryAt = time.Time{}
 		}
@@ -115,25 +127,29 @@ func (s *coordinatorLoop) run() error {
 				}
 			}
 		case <-expired:
+			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
+				now := time.Now()
+				for name, l := range s.worker.state.Leases {
+					if l.Local.awaitingStart() && !l.Local.Expires.After(now) {
+						observedStartupExpiry[name] = l.Local.Expires
+					}
+				}
+				s.worker.refreshDemand = true
+			}
 			retryAt = time.Time{}
 			if err := s.redrive(); err != nil {
 				return err
 			}
+		case call := <-s.jobEvents:
+			if err := s.runCall(call); err != nil {
+				return err
+			}
+		case call := <-s.renewals:
+			if err := s.runRenewal(call); err != nil {
+				return err
+			}
 		case call := <-s.calls:
-			ctx, cancel := context.WithTimeout(call.ctx, 60*time.Second)
-			// The upstream listener detaches callback cancellation; restore shutdown here.
-			stop := context.AfterFunc(s.ctx, cancel)
-			err := s.ctx.Err()
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err == nil {
-				err = call.run(ctx)
-			}
-			stop()
-			cancel()
-			call.result <- err
-			if isJournalWrite(err) {
+			if err := s.runOrdinaryCall(call); err != nil {
 				return err
 			}
 		}
@@ -141,19 +157,88 @@ func (s *coordinatorLoop) run() error {
 	}
 }
 
+func (s *coordinatorLoop) runOrdinaryCall(call coordinatorCall) error {
+	// Lease events run on their own budgets before the listener callback starts its turn.
+	if call.placement && call.ctx.Err() == nil && s.ctx.Err() == nil {
+		if err := s.yieldToLeaseEvents(); err != nil {
+			call.result <- err
+			return err
+		}
+	}
+	return s.runCall(call)
+}
+
+func (s *coordinatorLoop) runCall(call coordinatorCall) error {
+	ctx, cancel := context.WithTimeout(call.ctx, 60*time.Second)
+	// The upstream listener detaches callback cancellation; restore shutdown here.
+	stop := context.AfterFunc(s.ctx, cancel)
+	err := s.ctx.Err()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = call.run(ctx)
+	}
+	stop()
+	cancel()
+	call.result <- err
+	if isJournalWrite(err) {
+		return err
+	}
+	return nil
+}
+
 func (s *coordinatorLoop) protectColdDevices() bool {
 	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasIssuedLocal()
 }
 
+func (s *coordinatorLoop) yieldToLeaseEvents() error {
+	// Renewals and job events have separate budgets so a full batch of renewals
+	// cannot hide a start that the next fence needs to see.
+	for range maximumAssignments {
+		select {
+		case call := <-s.renewals:
+			if err := s.runRenewal(call); err != nil {
+				return err
+			}
+		default:
+			return s.runPendingJobEvents()
+		}
+	}
+	return s.runPendingJobEvents()
+}
+
+func (s *coordinatorLoop) runRenewal(call coordinatorCall) error {
+	if err := s.runPendingJobEvents(); err != nil {
+		call.result <- err
+		return err
+	}
+	return s.runCall(call)
+}
+
+func (s *coordinatorLoop) runPendingJobEvents() error {
+	for range maximumAssignments {
+		select {
+		case call := <-s.jobEvents:
+			if err := s.runCall(call); err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 func (s *coordinatorLoop) redrive() error {
+	if err := s.yieldToLeaseEvents(); err != nil {
+		return err
+	}
 	if s.ctx.Err() != nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
-	if !time.Now().Before(s.worker.hostedBackoffUntil) {
-		s.worker.hostedBackoffUntil = time.Time{}
-	}
 	for name, when := range s.worker.fenceRetryAt {
 		if !time.Now().Before(when) {
 			delete(s.worker.fenceRetryAt, name)
@@ -161,13 +246,14 @@ func (s *coordinatorLoop) redrive() error {
 		}
 	}
 	if s.protectColdDevices() {
+		s.worker.expireHostedBackoff()
 		for _, name := range s.worker.names() {
 			a := s.worker.assigned(name)
 			l := a.lease
 			if l.Local == nil || !(l.CleanupIntent || ((l.Local.Phase == localAccepted || l.Local.Phase == localDeclined) && l.Local.expired())) {
 				continue
 			}
-			if l.CleanupIntent && time.Now().Before(s.worker.hostedCleanupRetry[name]) {
+			if l.CleanupIntent && time.Now().Before(s.worker.cleanupRetry[name].until) {
 				continue
 			}
 			if _, err := a.reconcile(ctx, true); err != nil {
@@ -188,13 +274,21 @@ func (s *coordinatorLoop) redrive() error {
 }
 
 func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) error) error {
-	call := coordinatorCall{ctx: ctx, run: run, result: make(chan error, 1)}
+	return s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run})
+}
+
+func (s *coordinatorLoop) invokeRenewal(ctx context.Context, run func(context.Context) error) error {
+	return s.enqueue(s.renewals, coordinatorCall{ctx: ctx, run: run})
+}
+
+func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinatorCall) error {
+	call.result = make(chan error, 1)
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-call.ctx.Done():
+		return call.ctx.Err()
 	case <-s.ctx.Done():
 		return s.ctx.Err()
-	case s.calls <- call:
+	case calls <- call:
 	}
 	// Once accepted, wait for the owner to finish before the caller can read its result values.
 	return <-call.result
@@ -202,13 +296,14 @@ func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) 
 
 func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
 	var actual int
-	err := s.invoke(ctx, func(ctx context.Context) (err error) {
+	run := func(ctx context.Context) (err error) {
 		s.demandObserved = true
 		s.desiredCount = count
 		s.worker.demandUnavailable = false
 		actual, err = s.worker.HandleDesiredRunnerCount(ctx, count)
 		return err
-	})
+	}
+	err := s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run, placement: true})
 	if err != nil {
 		return actual, &callbackError{err}
 	}
@@ -224,14 +319,14 @@ func (s *coordinatorLoop) suspendProvisioning() error {
 }
 
 func (s *coordinatorLoop) HandleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
-	err := s.invoke(ctx, func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) })
+	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) }})
 	if err != nil {
 		return &callbackError{err}
 	}
 	return nil
 }
 func (s *coordinatorLoop) HandleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
-	err := s.invoke(ctx, func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) })
+	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) }})
 	if err != nil {
 		return &callbackError{err}
 	}
@@ -336,7 +431,7 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 				return resultErr
 			})
 		case "/v1/renew":
-			err = d.invoke(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
+			err = d.invokeRenewal(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
 				var renewalErr error
 				response, renewalErr = worker.renewDevice(ctx, request)
 				return renewalErr
