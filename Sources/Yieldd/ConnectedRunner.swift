@@ -130,6 +130,7 @@ final class ConnectedRunner {
             if !jobStarted { preStartFailed(authorization.failure ?? operation) }
         }
         let stoppedForReclaimOrShutdown = (failure as? ConnectedExecutionError) == .reclaimed
+            || (failure as? ConnectedExecutionError) == .operatorAborted
             || (failure.map(isCancellation) ?? false)
         authorization.stop()
         if let interruption = failure as? ConnectedExecutionError, interruption.isOwnerInterruption {

@@ -44,15 +44,19 @@ struct AgentReportedError: Codable, Equatable, Sendable {
 }
 
 struct AgentRunnerInterruption: Codable, Equatable, Sendable {
-    enum Reason: String, Codable, Sendable { case reclaim, sleep }
+    enum Reason: String, Codable, Sendable { case reclaim, sleep, operatorAbort }
     let runner: String
     let reason: Reason
     let occurredAt: Date
     let runURL: URL?
 
     var summary: String {
-        let cause = reason == .sleep ? "system sleep" : "local reclaim"
-        return "Stopped \(runner) for \(cause) at \(occurredAt.formatted())."
+        let cause = switch reason {
+        case .sleep: "system sleep"
+        case .reclaim: "local reclaim"
+        case .operatorAbort: "an operator request"
+        }
+        return "Stopped \(runner) for \(cause) at \(occurredAt.ISO8601Format())."
     }
 }
 

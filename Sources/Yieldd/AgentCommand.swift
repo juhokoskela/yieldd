@@ -162,6 +162,7 @@ struct AgentBatteryCommand: ParsableCommand {
 
     func run() throws {
         try requireInstalledConnectedAgent()
-        print(try requestAgentControl(policy == .pause ? "pause-on-battery" : "allow-on-battery").admissionSummary)
+        let state = try requestAgentControl(policy == .pause ? "pause-on-battery" : "allow-on-battery")
+        print(state.pauseOnBattery == true ? "New jobs pause on battery." : "New jobs are allowed on battery.")
     }
 }

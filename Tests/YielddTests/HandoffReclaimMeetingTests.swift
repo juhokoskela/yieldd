@@ -181,7 +181,7 @@ func reclaimPausesAndAbortsAllWhileAbortJobTargetsExactRunnerWithoutPausing() th
     let afterAbort = try control.request(validAbort)
     #expect(!afterAbort.paused)
     #expect(done.wait(timeout: .now() + 2) == .success)
-    #expect(aborted.withLock { $0.last?.0 == .reclaimed && $0.last?.1 == testOfferLinux.runner })
+    #expect(aborted.withLock { $0.last?.0 == .operatorAborted && $0.last?.1 == testOfferLinux.runner })
 
     // Global reclaim pauses durably and aborts active jobs.
     let afterReclaim = try control.request("reclaim")
@@ -1112,6 +1112,7 @@ func throwingRequestAfterMeetingModeExpiryStillDispatchesQuotaRestore() throws {
     #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last } == 2)
 
+    #expect(control.snapshot.workers.first?.finishingForMeeting == true)
     // Expire meetingModeUntil, then hit a throwing request (stale abort-job).
     now.withLock { $0 = $0.addingTimeInterval(61) }
     let staleAbort = try AgentControlRequest(action: "abort-job", worker: "linux-0", runner: testOfferLinuxSecond.runner).encodedCommand()
@@ -1120,6 +1121,12 @@ func throwingRequestAfterMeetingModeExpiryStillDispatchesQuotaRestore() throws {
     // The 4-vCPU restore triggered by expiry must still have been dispatched!
     #expect(quotaEvent.wait(timeout: .now() + 2) == .success)
     #expect(applied.withLock { $0.last } == 4)
+    #expect(control.snapshot.workers.first?.finishingForMeeting == nil)
+    _ = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 60, enabled: true).encodedCommand())
+    now.withLock { $0 = $0.addingTimeInterval(61) }
+    let renewed = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: true).encodedCommand())
+    #expect(renewed.workers.first?.finishingForMeeting == true)
+
 }
 
 @Test
