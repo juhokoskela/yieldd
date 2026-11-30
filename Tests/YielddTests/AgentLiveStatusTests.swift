@@ -158,10 +158,10 @@ func transientACDischargeResetsOnRecoveryOrMissingSamples() {
     #expect(!observation.observe(discharge, at: 100).drainingOnAC)
 }
 
-@Test
-func dischargeSamplingPublishesWithoutStatusPolls() throws {
+@Test(arguments: [75, nil] as [Int?])
+func dischargeSamplingPublishesWithoutStatusPolls(percent: Int?) throws {
     let now = Mutex<TimeInterval>(0)
-    let draining = Mutex(false)
+    let draining = Mutex(percent == nil)
     let sampledDrain = DispatchSemaphore(value: 0)
     let changed = DispatchSemaphore(value: 0)
     let source = AgentPowerSource(notifications: [], refreshTTL: 0.02, sampleDischarge: true,
@@ -169,7 +169,7 @@ func dischargeSamplingPublishesWithoutStatusPolls() throws {
         readStatus: {
             let active = draining.withLock { $0 }
             if active { sampledDrain.signal() }
-            return HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: active)
+            return HostPowerStatus(source: .ac, batteryPercent: percent, lowPowerMode: false, drainingOnAC: active)
         })
     draining.withLock { $0 = true }
     try #require(sampledDrain.wait(timeout: .now() + 2) == .success)

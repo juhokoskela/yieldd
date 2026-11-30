@@ -313,8 +313,20 @@ func companionSurfacesUnavailableDiagnosticsAndReclaimMenu() async throws {
     control.recordWorkflowRun(worker: "linux-0", runID: 777)
     control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: testOfferLinux.runner)))
 
-    let onlineModel = CompanionModel(request: { try control.request($0) }, loadDiagnostics: { nil })
+    let releaseHistory = DispatchSemaphore(value: 0)
+    let onlineModel = CompanionModel(request: { try control.request($0) }, loadRecordedFailure: {
+        _ = releaseHistory.wait(timeout: .now() + 3)
+        return report.lastFailure
+    })
     await onlineModel.update()
+    #expect(onlineModel.snapshot?.instanceID == control.snapshot.instanceID)
+    #expect(onlineModel.visibleFailure == nil)
+    releaseHistory.signal()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while onlineModel.visibleFailure == nil && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(onlineModel.visibleFailure == report.lastFailure)
     let delegate = CompanionDelegate(model: onlineModel)
     let menu = NSMenu()
     delegate.menuNeedsUpdate(menu)
@@ -408,6 +420,36 @@ func agentPowerSourceRefreshesAfterTTLExpiry() {
     #expect(!source.status().drainingOnAC) // Still within 10s TTL
     now.withLock { $0 = 110 }
     #expect(source.status().drainingOnAC)  // Refreshed on TTL expiry
+}
+
+@Test
+func admissionWaitsForPowerChangeAlreadyBeingSampled() throws {
+    let name = "dev.yieldd.test.power." + UUID().uuidString
+    let reads = Mutex(0)
+    let sampling = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    let result = Mutex<HostPowerSource?>(nil)
+    let source = AgentPowerSource(notifications: [name], readStatus: {
+        let first = reads.withLock { $0 += 1; return $0 == 1 }
+        if !first {
+            sampling.signal()
+            _ = release.wait(timeout: .now() + 3)
+        }
+        return HostPowerStatus(source: first ? .ac : .battery, batteryPercent: 80,
+                               lowPowerMode: false, drainingOnAC: false)
+    })
+    try #require(notify_post(name) == NOTIFY_STATUS_OK)
+    try #require(sampling.wait(timeout: .now() + 2) == .success)
+    DispatchQueue.global().async {
+        let power = source.status().source
+        result.withLock { $0 = power }
+        finished.signal()
+    }
+    #expect(finished.wait(timeout: .now() + 0.05) == .timedOut)
+    release.signal()
+    try #require(finished.wait(timeout: .now() + 2) == .success)
+    #expect(result.withLock { $0 } == .battery)
 }
 
 @Test

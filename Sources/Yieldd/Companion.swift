@@ -36,14 +36,23 @@ final class CompanionModel {
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
 
-    init(request: @escaping @Sendable (String) throws -> AgentControlSnapshot = {
-        try requestAgentControl($0, timeout: 3)
-    }, loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = CompanionModel.defaultDiagnostics,
-       defaults: UserDefaults = .standard) {
+    private let loadRecordedFailure: @Sendable () -> AgentReportedError?
+
+    convenience init() {
+        self.init(request: { try requestAgentControl($0, timeout: 3) },
+                  loadDiagnostics: Self.defaultDiagnostics,
+                  loadRecordedFailure: { try? AgentFailureStore(directory: yielddApplicationSupportDirectory()).load() })
+    }
+
+    init(request: @escaping @Sendable (String) throws -> AgentControlSnapshot,
+         loadDiagnostics: @escaping @Sendable () -> AgentStatusReport? = { nil },
+         loadRecordedFailure: @escaping @Sendable () -> AgentReportedError? = { nil },
+         defaults: UserDefaults = .standard) {
         self.defaults = defaults
         dismissedFailure = defaults.object(forKey: "dismissedAgentFailureDate") as? Date
         self.request = request
         self.loadDiagnostics = loadDiagnostics
+        self.loadRecordedFailure = loadRecordedFailure
     }
 
     private nonisolated static func defaultDiagnostics() -> AgentStatusReport? {
@@ -90,10 +99,8 @@ final class CompanionModel {
                 checking = false
                 if changedInstance {
                     historyTask?.cancel()
-                    historyTask = Task { [weak self] in
-                        let failure = await Task.detached(priority: .utility) {
-                            try? AgentFailureStore(directory: yielddApplicationSupportDirectory()).load()
-                        }.value
+                    historyTask = Task { [weak self, loadRecordedFailure] in
+                        let failure = await Task.detached(priority: .utility, operation: loadRecordedFailure).value
                         guard !Task.isCancelled, let self, let snapshot = self.snapshot,
                               snapshot.instanceID == value.instanceID, recordedFailure != failure else { return }
                         recordedFailure = failure
@@ -231,11 +238,16 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             stateChangeToken = token
         }
 
+        restartPolling()
+    }
+
+    private func restartPolling() {
+        polling?.cancel()
         polling = Task {
             while !Task.isCancelled {
                 await refreshPresentation()
                 let visible = openMenu != nil || settings?.window?.isVisible == true
-                let delay = visible && !model.receivesNotifications ? .seconds(5) : model.idleRefreshInterval
+                let delay = visible ? .seconds(5) : model.idleRefreshInterval
                 do { try await Task.sleep(for: delay, tolerance: .seconds(1)) } catch { return }
             }
         }
@@ -293,7 +305,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         RunLoop.main.add(timer, forMode: .common)
         menuTimer = timer
-        Task { await refreshPresentation() }
+        restartPolling()
     }
 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
@@ -585,7 +597,6 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc func showSettings() {
-        Task { await refreshPresentation() }
         presentSettings()
     }
 
@@ -612,6 +623,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         NSApp.activate()
         settings?.showWindow(nil)
         settings?.window?.makeKeyAndOrderFront(nil)
+        restartPolling()
     }
 }
 

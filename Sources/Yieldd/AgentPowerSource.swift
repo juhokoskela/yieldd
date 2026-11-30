@@ -31,7 +31,7 @@ final class AgentPowerSource: @unchecked Sendable {
     private let publication = DispatchQueue(label: "dev.yieldd.agent.power.changes")
     private struct Reading {
         let power: HostPowerStatus
-        let time: TimeInterval
+        var time: TimeInterval?
     }
     private let cache = OSAllocatedUnfairLock<Reading?>(initialState: nil)
     private var discharge = ACDischargeObservation()
@@ -71,7 +71,11 @@ final class AgentPowerSource: @unchecked Sendable {
         queue.sync {
             for name in notifications {
                 var token: Int32 = 0
-                if notify_register_dispatch(name, &token, queue, { [weak self] _ in _ = self?.sample() }) == NOTIFY_STATUS_OK {
+                if notify_register_dispatch(name, &token, queue, { [weak self] _ in
+                    guard let self else { return }
+                    cache.withLock { $0?.time = nil }
+                    sample()
+                }) == NOTIFY_STATUS_OK {
                     tokens.append(token)
                 }
             }
@@ -84,7 +88,7 @@ final class AgentPowerSource: @unchecked Sendable {
         let raw = readStatus()
         let now = currentTime()
         let next = sampleDischarge ? discharge.observe(raw, at: now) : raw
-        if sampleDischarge && raw.source == .ac && raw.batteryPercent != nil {
+        if sampleDischarge && raw.source == .ac && (raw.batteryPercent != nil || raw.drainingOnAC) {
             if sampler == nil {
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 let interval = refreshTTL ?? 10
@@ -107,8 +111,8 @@ final class AgentPowerSource: @unchecked Sendable {
 
     func status() -> HostPowerStatus {
         func fresh() -> HostPowerStatus? {
-            guard !tokens.isEmpty, let value = cache.withLock({ $0 }) else { return nil }
-            if let refreshTTL, currentTime() - value.time >= refreshTTL { return nil }
+            guard !tokens.isEmpty, let value = cache.withLock({ $0 }), let time = value.time else { return nil }
+            if let refreshTTL, currentTime() - time >= refreshTTL { return nil }
             return value.power
         }
         let base = fresh() ?? queue.sync {
