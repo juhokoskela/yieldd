@@ -1318,3 +1318,25 @@ func TestFenceFailureLeavesIndependentSiblingRemovable(t *testing.T) {
 		t.Fatal("duplicate replacement while the first fence is uncertain")
 	}
 }
+
+func TestDueFenceRefreshesDemandEvenWhenSiblingCoversListenerCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 2)
+		second := issueLocal(t, c, 1, 2)
+		c.state.Leases[first.Runner].Local.Expires = time.Now().Add(-time.Second)
+		c.state.Leases[second.Runner].Local.JobStarted = true
+		c.scheduleFenceRetry(first.Runner)
+		c.refreshDemand = false
+		w.assignedJobs = 2
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		loop.desiredCount, loop.demandObserved = 1, true
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		time.Sleep(cleanupRetryDelay)
+		synctest.Wait()
+		if w.dispatched != 1 || !c.state.Leases[first.Runner].Local.Fenced {
+			t.Fatal("stale listener count covered by sibling suppressed the fence retry", w.dispatched)
+		}
+	})
+}

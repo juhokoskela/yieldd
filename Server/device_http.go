@@ -157,6 +157,7 @@ func (s *coordinatorLoop) redrive() error {
 	for name, when := range s.worker.fenceRetryAt {
 		if !time.Now().Before(when) {
 			delete(s.worker.fenceRetryAt, name)
+			s.worker.refreshDemand = true
 		}
 	}
 	if s.protectColdDevices() {
