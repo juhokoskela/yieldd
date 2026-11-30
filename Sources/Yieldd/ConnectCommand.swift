@@ -115,8 +115,6 @@ func runConnectedService(
                 case .linux:
                     let container = try resolveContainer()
                     try AppleContainerBackend.requireNetworkSupport(containerURL: container, executor: startupExecutor)
-                    try AppleContainerSystem(containerURL: container, executor: startupExecutor, stateDirectory: directory).start()
-                    try storage.validateContainer(containerExecutable: container, executor: startupExecutor)
                     return .linux(containerURL: container)
                 case .macOS:
                     guard let template else { throw ValidationError("A macOS worker requires a template.") }
@@ -160,6 +158,7 @@ func runConnectedService(
         control?.configure(workers: slots, memory: memory)
         control?.markReady()
         if control?.isPaused == true { output.info("Connected agent is paused. New jobs will wait until admission resumes.") }
+        let linuxSetup = ConnectedLinuxSetup()
         try RunnerPool(stop: stop).run(slots: slots) { worker, stop in
             let workerID = worker.id
             let platform = worker.backend.platform
@@ -182,6 +181,23 @@ func runConnectedService(
                 stop.waitUntilRequested()
                 return
             case let .linux(containerURL):
+                do {
+                    try linuxSetup.prepare(wait: stop.wait, retrying: { error in
+                        let message = "Waiting for Container: " + describeError(error)
+                        output.warning(message)
+                        control?.recordError(message)
+                    }) {
+                        let bootstrap = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
+                        try AppleContainerSystem(containerURL: containerURL, executor: bootstrap, stateDirectory: directory).start()
+                        try storage.validateContainer(containerExecutable: containerURL, executor: bootstrap)
+                    }
+                } catch where !isCancellation(error) {
+                    let message = "Repair the Linux configuration and restart yieldd. " + describeError(error)
+                    control?.recordSlotFault(message, worker: workerID)
+                    output.warning(message)
+                    stop.waitUntilRequested()
+                    return
+                }
                 backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
                     stateDirectory: directory, ownershipDescriptor: ownershipDescriptor, network: network,
                     checkCancellation: authorization.check, maximumExecutionDeadline: stop.executionDeadline,
@@ -350,6 +366,38 @@ func runConnectedService(
                     control?.recordError(message)
                     try stop.wait(for: platformBackoff)
                     platformBackoff = min(60, platformBackoff * 2)
+                }
+            }
+        }
+    }
+}
+
+// Linux workers share the same Container service. One worker starts and validates it
+// while the other Linux workers wait. macOS workers can already run assignments.
+final class ConnectedLinuxSetup: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, any Error>?
+
+    func prepare(wait: (TimeInterval) throws -> Void, retrying: (any Error) -> Void, start: () throws -> Void) throws {
+        try lock.withLock {
+            if let result { return try result.get() }
+            var delay: TimeInterval = 5
+            while true {
+                do {
+                    try start()
+                    result = .success(())
+                    return
+                } catch {
+                    switch error {
+                    case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
+                         ProcessExecutionError.timedOut, ProcessExecutionError.nonZeroExit:
+                        retrying(error)
+                        try wait(delay)
+                        delay = min(60, delay * 2)
+                    default:
+                        result = .failure(error)
+                        throw error
+                    }
                 }
             }
         }

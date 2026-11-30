@@ -1361,3 +1361,18 @@ private final class ConnectedBackend: RunnerBackend {
         destroys += 1
     }
 }
+
+@Test
+func transientLinuxSetupRetriesAndSharesSuccessfulInitialization() throws {
+    let setup = ConnectedLinuxSetup()
+    var attempts = 0
+    var delays: [TimeInterval] = []
+    for _ in 0..<2 {
+        try setup.prepare(wait: { delays.append($0) }, retrying: { _ in }) {
+            attempts += 1
+            if attempts == 1 { throw RunnerStorageError.containerUnavailable(detail: "starting") }
+        }
+    }
+    #expect(attempts == 2)
+    #expect(delays == [5])
+}
