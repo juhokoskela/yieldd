@@ -166,6 +166,59 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 	})
 }
 
+func TestDesiredCountGetsFullBudgetAfterSlowRenewals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slots = 4
+		c, w, _ := concurrentFixture(t, slots)
+		requests := make([]deviceRequest, slots)
+		for slot := range slots {
+			requests[slot] = issueLocal(t, c, slot, slots)
+		}
+		loop := newCoordinatorLoop(t.Context(), c)
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.fenceContinuation = true
+		w.assignedJobs = slots + 1
+		scaled := make(chan error, 1)
+		go func() {
+			_, err := loop.HandleDesiredRunnerCount(t.Context(), slots+1)
+			scaled <- err
+		}()
+		// Choose the listener callback while all four renewals are waiting.
+		call := <-loop.calls
+		renewed := make(chan error, slots)
+		for _, request := range requests {
+			go func() {
+				renewed <- router.invokeRenewal(t.Context(), request, func(ctx context.Context, worker *coordinator) error {
+					time.Sleep(15*time.Second + 250*time.Millisecond)
+					auth, err := worker.renewDevice(ctx, request)
+					if err == nil && !auth.Continue {
+						return fmt.Errorf("renewal denied")
+					}
+					return err
+				})
+			}()
+		}
+		synctest.Wait()
+		if err := loop.runCall(call); err != nil {
+			t.Fatal(err)
+		}
+		for range slots {
+			if err := <-renewed; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := <-scaled; err != nil {
+			t.Fatal(err)
+		}
+		if c.paused != nil || w.dispatched != 1 {
+			t.Fatalf("expected fresh placement after renewals: paused=%v dispatched=%d", c.paused, w.dispatched)
+		}
+	})
+}
+
 func TestStartupExpiryWakesOwner(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 1)

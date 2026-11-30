@@ -17,9 +17,10 @@ import (
 const cleanupRetryDelay = 5 * time.Second
 
 type coordinatorCall struct {
-	ctx    context.Context
-	run    func(context.Context) error
-	result chan error
+	yieldToRenewals bool
+	ctx             context.Context
+	run             func(context.Context) error
+	result          chan error
 }
 
 // One event loop owns all coordinator state, including writes that span remote API calls.
@@ -158,6 +159,13 @@ func (s *coordinatorLoop) run() error {
 }
 
 func (s *coordinatorLoop) runCall(call coordinatorCall) error {
+	// Renewals run on their own budgets before the listener callback starts its turn.
+	if call.yieldToRenewals && call.ctx.Err() == nil && s.ctx.Err() == nil {
+		if err := s.yieldToRenewals(); err != nil {
+			call.result <- err
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(call.ctx, 60*time.Second)
 	// The upstream listener detaches callback cancellation; restore shutdown here.
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -250,10 +258,14 @@ func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) 
 }
 
 func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCall, run func(context.Context) error) error {
-	call := coordinatorCall{ctx: ctx, run: run, result: make(chan error, 1)}
+	return s.enqueue(calls, coordinatorCall{ctx: ctx, run: run})
+}
+
+func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinatorCall) error {
+	call.result = make(chan error, 1)
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-call.ctx.Done():
+		return call.ctx.Err()
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	case calls <- call:
@@ -264,16 +276,14 @@ func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCa
 
 func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
 	var actual int
-	err := s.invoke(ctx, func(ctx context.Context) (err error) {
-		if err := s.yieldToRenewals(); err != nil {
-			return err
-		}
+	run := func(ctx context.Context) (err error) {
 		s.demandObserved = true
 		s.desiredCount = count
 		s.worker.demandUnavailable = false
 		actual, err = s.worker.HandleDesiredRunnerCount(ctx, count)
 		return err
-	})
+	}
+	err := s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run, yieldToRenewals: true})
 	if err != nil {
 		return actual, &callbackError{err}
 	}
