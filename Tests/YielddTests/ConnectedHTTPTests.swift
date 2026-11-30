@@ -36,7 +36,7 @@ func connectedHTTPRejectsAnotherWorkersOfferBeforeSendingCredentialsOrCleanup() 
         #expect(throws: ConnectedRunnerError.invalidOffer) {
             switch action {
             case "accept": _ = try client.accept(offer)
-            case "renew": _ = try client.renew(offer, checkDeadline: {})
+            case "renew": _ = try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue
             default: try client.complete(offer)
             }
         }
@@ -113,7 +113,7 @@ func connectedHTTPErrorsIdentifyTheRequestAndCoordinatorReason(_ platform: Runne
         case "accept": _ = try client.accept(offer)
         case "decline": try client.decline(offer)
         case "complete": try client.complete(offer)
-        default: _ = try client.renew(offer, checkDeadline: {})
+        default: _ = try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue
         }
         Issue.record("Expected HTTP rejection")
     } catch {
@@ -169,7 +169,7 @@ func connectedHTTPPreservesEachRepositoryQueueIdentity(_ platform: RunnerPlatfor
         for action in ["accept", "renew", "complete", "decline"] {
             switch action {
             case "accept": #expect(try client.accept(offer) == "fixture")
-            case "renew": #expect(try client.renew(offer, checkDeadline: {}))
+            case "renew": #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue)
             case "decline": try client.decline(offer)
             default: try client.complete(offer)
             }
@@ -196,12 +196,12 @@ func connectedHTTPAuthorizationUsesIdentityAndDeadline(_ platform: RunnerPlatfor
         token: server.token, platform: platform, checkCancellation: {})
     let offer = try ConnectedOffer(owner: client.deviceID, runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef",
         repository: "owner/repo", platform: platform == .linux ? "linux" : "macos", architecture: "arm64")
-    #expect(try client.renew(offer, checkDeadline: {}) == authorized)
+    #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == authorized)
     #expect(server.request.contains(platform == .linux ? "POST /v1/renew " : "POST /v1/macos/renew "))
     #expect(server.request.contains(offer.runner))
     #expect(server.request.contains(offer.owner))
     #expect(throws: ConnectedExecutionError.expired) {
-        try client.renew(offer, checkDeadline: { throw ConnectedExecutionError.expired })
+        try client.renewWithMetadata(offer, checkDeadline: { throw ConnectedExecutionError.expired })
     }
 }
 

@@ -381,7 +381,7 @@ func connectedGuestTimeoutDoesNotCancelHealthySibling() throws {
             deviceID: offer.owner, accept: { accepted in
                 try connectedJIT(settings: ["AgentName": accepted.runner, "WorkFolder": "_work", "Ephemeral": true])
             }, complete: { _ in #expect(backend.destroyed) },
-            authorization: .init(renew: { _, _ in true }, checkCancellation: stop.check),
+            authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: stop.check),
             wait: { #expect($0 == 2); try stop.check() })
         var polled = false
         do {
@@ -469,8 +469,8 @@ func connectedPreJobFailuresStopPollingInsteadOfReacceptingDemand(_ stage: Conne
         backend.statusFailure = expected
     case .pickup:
         expected = RunnerAssignmentError.pickupTimedOut
-        backend.statuses = Array(repeating: #"{"phase":"listening","jobStarted":false}"#, count: 2)
-        backend.onStatus = { [unowned backend] in now = backend.statusPolls == 1 ? 290 : 301 }
+        backend.statuses = Array(repeating: #"{"phase":"listening","jobStarted":false}"#, count: 10)
+        backend.onStatus = { now += 30 }
     case .noJob, .listener:
         let exitStatus = stage == .listener ? 1 : 0
         backend.statuses = ["{\"phase\":\"exited\",\"jobStarted\":false,\"exitStatus\":\(exitStatus)}"]
@@ -499,7 +499,7 @@ func connectedPreJobFailuresStopPollingInsteadOfReacceptingDemand(_ stage: Conne
     })
     #expect(describeError(error) == describeError(expected))
     #expect(polls == 1 && backend.destroyed && acknowledged)
-    #expect(waits == (stage == .pickup ? [0.5, 0] : []))
+    #expect(waits == (stage == .pickup ? Array(repeating: 0.5, count: 9) + [0] : []))
     #expect(try fixture.store.load() == nil)
 }
 
@@ -512,7 +512,7 @@ func lateCombinedStartAndExitCannotCompleteAnExpiredAssignment() throws {
     var events: [RunnerSessionState] = []
     let runner = ConnectedRunner(backend: backend, store: fixture.store, server: "https://example.com/",
         deviceID: connectedOffer.owner, accept: { _ in try connectedJIT() }, complete: { _ in },
-        authorization: .init(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now },
+        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now },
                              initialOfflineGrace: ConnectedExecutionAuthorization.preStartOfflineGrace),
         wait: { _ in }, stateChanged: { events.append($0) }, currentTime: { now })
     backend.onStatus = { now = ConnectedExecutionAuthorization.preStartOfflineGrace }
@@ -609,7 +609,7 @@ func standaloneCommandsCannotBypassConnectedRecovery() throws {
     }
     let wrongIdentity = ConnectedRunner(backend: ConnectedBackend(), store: fixture.store, server: "https://another.example/",
         deviceID: connectedOffer.owner, accept: { _ in "" }, complete: { _ in Issue.record("Wrong coordinator") },
-        authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
+        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
     #expect(throws: ConnectedRunnerError.identityChanged) { try wrongIdentity.recover() }
 }
 
@@ -807,7 +807,7 @@ func connectedRunnerReleasesCapacityWhenJournalPublicationFails() throws {
     let runner = ConnectedRunner(backend: backend, store: store, server: "https://example.com/",
         deviceID: connectedOffer.owner, accept: { _ in throw TestFailure.unexpectedBackendCall },
         complete: { _ in Issue.record("Journal publication failed before acceptance") },
-        authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
+        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
     var releases = 0
     #expect(throws: TestFailure.runnerJob) {
         try runner.run(connectedOffer, memory: .full, releaseCapacity: { releases += 1 })
@@ -952,7 +952,7 @@ func connectedPlatformsExecuteJITAndRetainIndependentJournals(_ platform: Runner
             #expect(backend.destroyed)
             #expect(accepted.runnerPlatform == platform)
             acknowledged = true
-        }, authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in }, localCache: localCache)
+        }, authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in }, localCache: localCache)
     try runner.run(offer, memory: .full)
     #expect(backend.creates == 1 && acknowledged)
     #expect(backend.configuration == ["yieldd-configure-runner", "--jit"] + (localCache ? ["--local-cache"] : []))
@@ -1152,7 +1152,7 @@ func connectedWorkersOverlapWithinSharedMemoryAndKeepIndependentJournals(_ platf
             }, complete: { completed in
                 #expect(backend.destroyed)
                 #expect(completed == offer)
-            }, authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
+            }, authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
         var polled = false
         do {
             try runConnectedClient(checkCancellation: {}, recover: { try runner.recover() }, acquire: {
@@ -1304,7 +1304,7 @@ private struct ConnectedFixture {
                 currentTime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> ConnectedRunner {
         ConnectedRunner(backend: backend, store: store, server: "https://example.com/", deviceID: connectedOffer.owner,
                         accept: accept, complete: complete,
-                        authorization: .init(renew: renew, checkCancellation: check, currentTime: currentTime),
+                        authorization: .init(renewWithMetadata: { .init(shouldContinue: try renew($0, $1)) }, checkCancellation: check, currentTime: currentTime),
                         wait: wait, currentTime: currentTime)
     }
 }

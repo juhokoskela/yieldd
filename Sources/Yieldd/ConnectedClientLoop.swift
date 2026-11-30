@@ -10,6 +10,8 @@ final class ConnectedSlotReservation {
     }
 }
 
+struct PollEligibilityChanged: Error {}
+
 func runConnectedClient(
     checkCancellation: () throws -> Void,
     recover: () throws -> Void,
@@ -23,9 +25,9 @@ func runConnectedClient(
     retrying: (any Error) -> Void,
     available: () -> Bool = { true },
     blocked: () -> Void = {},
+    waitForAdmission: (() throws -> Void)? = nil,
     paused: () -> Bool = { false },
-    beginAssignment: () -> Bool = { true },
-    beginOfferAssignment: ((ConnectedOffer) -> Bool)? = nil,
+    beginAssignment: (ConnectedOffer) -> Bool = { _ in true },
     finishAssignment: () -> Void = {},
     slotReservation: ConnectedSlotReservation = ConnectedSlotReservation()
 ) throws {
@@ -51,10 +53,13 @@ func runConnectedClient(
     while true {
         try checkCancellation()
         do {
-            if paused() { try wait(1); continue }
+            if paused() {
+                if let waitForAdmission { try waitForAdmission() } else { try wait(1) }
+                continue
+            }
             guard available() else {
                 if !reportedBlocked { blocked(); reportedBlocked = true }
-                try wait(1)
+                if let waitForAdmission { try waitForAdmission() } else { try wait(1) }
                 continue
             }
             reportedBlocked = false
@@ -74,7 +79,7 @@ func runConnectedClient(
                 continue
             }
             slotReservation.reservation = reservation
-            guard beginOfferAssignment?(offer) ?? beginAssignment() else {
+            guard beginAssignment(offer) else {
                 releaseCapacity()
                 try decline(offer)
                 try wait(1)
@@ -82,6 +87,8 @@ func runConnectedClient(
             }
             try run(offer, reservation.allocation, releaseCapacity)
             finishAssignment()
+        } catch is PollEligibilityChanged {
+            continue
         } catch {
             if case let RunnerSessionError.operationAndCleanupFailed(operation, cleanup) = error,
                !isCancellation(operation), cleanup.allSatisfy({ isTransientConnectedFailure($0.error) }) {

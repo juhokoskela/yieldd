@@ -41,17 +41,6 @@ final class AgentPowerSource: Sendable {
     private let currentTime: @Sendable () -> TimeInterval
     private let readStatus: @Sendable () -> HostPowerStatus
 
-    convenience init(notification: String, read: @escaping @Sendable () -> Bool) {
-        self.init(
-            notifications: [notification],
-            refreshTTL: nil,
-            observeLowPowerMode: false,
-            readStatus: {
-                HostPowerStatus(source: read() ? .battery : .ac, batteryPercent: nil, lowPowerMode: false, drainingOnAC: false)
-            }
-        )
-    }
-
     init(notifications: [String],
          refreshTTL: TimeInterval? = 10,
          observeLowPowerMode: Bool = false,
@@ -133,9 +122,7 @@ final class AgentPowerSource: Sendable {
         )
     }
 
-    func onBattery() -> Bool {
-        status().source == .battery
-    }
+
 
     deinit {
         for token in tokens { notify_cancel(token) }

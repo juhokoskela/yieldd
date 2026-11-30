@@ -35,26 +35,10 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
         lock.withLock { storedFailure }
     }
 
-    convenience init(renew: @escaping (ConnectedOffer, () throws -> Void) throws -> Bool,
-                     checkCancellation: @escaping () throws -> Void,
-                     currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds,
-                     initialOfflineGrace: TimeInterval = ConnectedExecutionAuthorization.offlineGrace,
-                     onWorkflowRunID: @escaping (Int64) -> Void = { _ in }) {
-        self.init(
-            renewWithMetadata: { offer, check in
-                ConnectedAuthorizationRenewal(shouldContinue: try renew(offer, check))
-            },
-            checkCancellation: checkCancellation,
-            currentTime: currentTime,
-            initialOfflineGrace: initialOfflineGrace,
-            onWorkflowRunID: onWorkflowRunID
-        )
-    }
-
     init(renewWithMetadata renew: @escaping (ConnectedOffer, () throws -> Void) throws -> ConnectedAuthorizationRenewal,
          checkCancellation: @escaping () throws -> Void,
          currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds,
-         initialOfflineGrace: TimeInterval = ConnectedExecutionAuthorization.offlineGrace,
+         initialOfflineGrace: TimeInterval = ConnectedExecutionAuthorization.preStartOfflineGrace,
          onWorkflowRunID: @escaping (Int64) -> Void = { _ in }) {
         self.renew = renew
         self.checkCancellation = checkCancellation

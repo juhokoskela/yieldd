@@ -39,7 +39,7 @@ struct RunnerPool: Sendable {
 }
 
 final class RunnerPoolStop: @unchecked Sendable {
-    private static let checkInterval: TimeInterval = 0.1
+    private var generation: UInt64 = 0
 
     private let condition = NSCondition()
     private let shutdownTimeout: TimeInterval?
@@ -102,27 +102,33 @@ final class RunnerPoolStop: @unchecked Sendable {
         }
     }
 
+    func wake() {
+        condition.withLock {
+            generation &+= 1
+            condition.broadcast()
+        }
+    }
+
     func wait(for interval: TimeInterval) throws {
+        try wait(for: interval, while: { true })
+    }
+
+    func wait(for interval: TimeInterval, while shouldWait: () throws -> Bool) throws {
         precondition(interval.isFinite && interval >= 0)
         let deadline = continuousMonotonicSeconds() + interval
-
         while true {
-            try check()
+            let observed = try condition.withLock {
+                if requested { throw CancellationError() }
+                return generation
+            }
+            guard try shouldWait() else { return }
             let remaining = deadline - continuousMonotonicSeconds()
-            guard remaining > 0 else {
-                return
-            }
-
-            let shouldStop = condition.withLock {
-                if !requested {
-                    _ = condition.wait(
-                        until: Date(timeIntervalSinceNow: min(remaining, Self.checkInterval))
-                    )
+            guard remaining > 0 else { return }
+            // Check the generation again after the predicate, so changes in between cannot be lost.
+            condition.withLock {
+                if !requested && observed == generation {
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: remaining))
                 }
-                return requested
-            }
-            if shouldStop {
-                throw CancellationError()
             }
         }
     }

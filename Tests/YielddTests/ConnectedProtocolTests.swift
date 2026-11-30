@@ -51,12 +51,12 @@ func connectedSwiftClientUsesGoRouterAcrossPlatformsAndWorkers() throws {
     }
     #expect(active.count == 4)
     for (client, offer) in active {
-        #expect(try client.renew(offer, checkDeadline: {}) == true)
+        #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == true)
     }
     try active[0].0.complete(active[0].1)
-    #expect(try active[0].0.renew(active[0].1, checkDeadline: {}) == false)
+    #expect(try active[0].0.renewWithMetadata(active[0].1, checkDeadline: {}).shouldContinue == false)
     for (client, offer) in active.dropFirst() {
-        #expect(try client.renew(offer, checkDeadline: {}) == true)
+        #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == true)
         try client.complete(offer)
     }
     try active[0].0.complete(active[0].1)

@@ -9,11 +9,11 @@ private let authorizationOffer = try! ConnectedOffer(owner: "01234567-89ab-4def-
 func executionAuthorizationRenewsForLongJobsWithoutATotalDeadline() throws {
     var now: TimeInterval = 0
     var renewals = 0
-    let authorization = ConnectedExecutionAuthorization(renew: { offer, check in
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { offer, check in
         #expect(offer == authorizationOffer)
         try check()
         renewals += 1
-        return true
+        return .init(shouldContinue: true)
     }, checkCancellation: {}, currentTime: { now })
     authorization.start(authorizationOffer)
     for _ in 0..<2_880 {
@@ -27,10 +27,10 @@ func executionAuthorizationRenewsForLongJobsWithoutATotalDeadline() throws {
 @Test(arguments: [ConnectedRunnerError.transport, .http(503, request: "POST /v1/renew (linux ARM64 slot 0)")])
 func executionAuthorizationExpiresOfflineWithoutGuestInput(_ failure: ConnectedRunnerError) throws {
     var now: TimeInterval = 0
-    let authorization = ConnectedExecutionAuthorization(renew: { _, _ in throw failure },
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw failure },
         checkCancellation: {}, currentTime: { now })
     authorization.start(authorizationOffer)
-    for _ in 0..<60 { try authorization.check(); now += 5 }
+    for _ in 0..<12 { try authorization.check(); now += 5 }
     #expect(throws: ConnectedExecutionError.expired) { try authorization.check() }
     authorization.stop()
     try authorization.check()
@@ -40,12 +40,12 @@ func executionAuthorizationExpiresOfflineWithoutGuestInput(_ failure: ConnectedR
 func executionAuthorizationChecksDeadlineDuringRenewalAndDoesNotRevive() throws {
     var now: TimeInterval = 0
     var requests = 0
-    let authorization = ConnectedExecutionAuthorization(renew: { _, check in
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { _, check in
         requests += 1
-        now = 300
+        now = 60
         try check()
         Issue.record("Expired request must be cancelled")
-        return true
+        return .init(shouldContinue: true)
     }, checkCancellation: {}, currentTime: { now })
     authorization.start(authorizationOffer)
     #expect(throws: ConnectedExecutionError.expired) { try authorization.check() }
@@ -57,23 +57,23 @@ func executionAuthorizationChecksDeadlineDuringRenewalAndDoesNotRevive() throws 
 func executionAuthorizationAnchorsGraceBeforeNetworkDelay() throws {
     var now: TimeInterval = 0
     var requests = 0
-    let authorization = ConnectedExecutionAuthorization(renew: { _, _ in
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in
         requests += 1
-        if requests == 1 { now = 250; return true }
+        if requests == 1 { now = 50; return .init(shouldContinue: true) }
         throw ConnectedRunnerError.transport
     }, checkCancellation: {}, currentTime: { now })
     authorization.start(authorizationOffer)
     try authorization.check()
-    now = 299
+    now = 59
     try authorization.check()
-    now = 300
+    now = 60
     #expect(throws: ConnectedExecutionError.expired) { try authorization.check() }
 }
 
 @Test
 func executionAuthorizationRevocationLatchesUntilCleanupAndNextAssignment() throws {
     var permitted = false
-    let authorization = ConnectedExecutionAuthorization(renew: { _, _ in permitted }, checkCancellation: {})
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: permitted) }, checkCancellation: {})
     authorization.start(authorizationOffer)
     #expect(throws: ConnectedExecutionError.revoked) { try authorization.check() }
     permitted = true
@@ -86,12 +86,12 @@ func executionAuthorizationRevocationLatchesUntilCleanupAndNextAssignment() thro
 
 @Test
 func executionAuthorizationPreservesCancellationAndPermanentErrors() {
-    let cancelled = ConnectedExecutionAuthorization(renew: { _, _ in throw CancellationError() }, checkCancellation: {})
+    let cancelled = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw CancellationError() }, checkCancellation: {})
     cancelled.start(authorizationOffer)
     #expect(throws: CancellationError.self) { try cancelled.check() }
     #expect(cancelled.failure == nil)
     let error = ConnectedRunnerError.http(401, request: "POST /v1/renew (linux ARM64 slot 0)")
-    let rejected = ConnectedExecutionAuthorization(renew: { _, _ in throw error }, checkCancellation: {})
+    let rejected = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw error }, checkCancellation: {})
     rejected.start(authorizationOffer)
     #expect(throws: error) { try rejected.check() }
     #expect(rejected.failure == nil)
@@ -100,8 +100,8 @@ func executionAuthorizationPreservesCancellationAndPermanentErrors() {
 @Test
 func executionAuthorizationInterruptsAHostOwnedProcessWhileGuestCommandIsStuck() throws {
     var now: TimeInterval = 0
-    let authorization = ConnectedExecutionAuthorization(renew: { _, _ in
-        now = 300
+    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in
+        now = 60
         throw ConnectedRunnerError.transport
     }, checkCancellation: {}, currentTime: { now })
     authorization.start(authorizationOffer)
