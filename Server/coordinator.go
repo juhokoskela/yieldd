@@ -53,6 +53,7 @@ type coordinator struct {
 	device                 *deviceQueue
 	reportedLocalHold      map[string]localPhase
 	refreshDemand          bool
+	refreshOnPlacement     bool
 	demandUnavailable      bool
 	paused                 error
 	unverifiedRunners      []string
@@ -168,6 +169,7 @@ func (c *coordinator) waitForPlacement(countsAgree bool) bool {
 	if !c.state.Config.LocalOnly && !c.hostedBlocked() {
 		return false
 	}
+	c.refreshOnPlacement = true
 	if countsAgree {
 		c.refreshDemand = false
 	}
@@ -532,8 +534,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if retryableBootstrapVerification(err) {
 			unverifiedRunners = append(unverifiedRunners, name)
 		}
-		var sdkErr *sdkError
-		if err != nil && !isJournalWrite(err) && !onlyCancellation(err) && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && (transientFailure(err) || errors.As(err, &sdkErr)) {
+		if err != nil && a.lease != nil && a.lease.Local != nil && a.lease.CleanupIntent && retryableCleanupFailure(err) {
 			cleanupRetryScheduled = true
 			c.scheduleRetryAfterLocalCleanup(ctx, name, err)
 			c.logger.Warn("Local cleanup retained for retry", "runner", name, "retry_delay", c.cleanupRetry[name].delay, "error", err)
@@ -638,7 +639,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	if !localAvailable && c.waitForPlacement(countsAgree) {
 		return nil
 	}
-	if !demandRefreshed && c.supplyCount() < len(c.state.Leases) {
+	if !demandRefreshed && (c.refreshOnPlacement || c.supplyCount() < len(c.state.Leases)) {
 		// Confirm real GitHub demand before provisioning replacement capacity
 		// alongside an unacknowledged completed or expired local lease.
 		refreshed, err := c.readPlacementDemand(ctx)
@@ -661,6 +662,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 			return nil
 		}
 		return err
+	}
+	if c.refreshOnPlacement {
+		c.refreshOnPlacement = false
+		c.refreshDemand = true
 	}
 	ready, err := c.fenceExpiredLocalForOverflow(ctx, count)
 	if err != nil {
@@ -1070,6 +1075,11 @@ func (a *assignment) beginCleanup(conclusion string) error {
 	return nil
 }
 
+func retryableCleanupFailure(err error) bool {
+	var sdkErr *sdkError
+	return !isJournalWrite(err) && !onlyCancellation(err) && (transientFailure(err) || errors.As(err, &sdkErr))
+}
+
 func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool, error) {
 	l := a.lease
 	if l.Local == nil && a.deferHostedCleanup {
@@ -1077,7 +1087,7 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	}
 	if err := a.cleanup(ctx); err != nil {
 		// An issued sibling keeps this queue serving after a cleanup failure.
-		if a.state.Config.DeviceID != "" && l.terminalHostedFault() && transientFailure(err) {
+		if a.state.Config.DeviceID != "" && l.terminalHostedFault() && retryableCleanupFailure(err) {
 			a.scheduleLocalCleanupRetry(l.Name)
 			a.logger.Warn("Hosted cleanup retained for retry", "runner", l.Name, "error", err)
 			return false, nil

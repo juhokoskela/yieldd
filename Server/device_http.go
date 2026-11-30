@@ -27,13 +27,14 @@ type coordinatorLoop struct {
 	worker          *coordinator
 	ctx             context.Context
 	calls           chan coordinatorCall
+	renewals        chan coordinatorCall
 	capacityChanged chan struct{}
 	demandObserved  bool
 	desiredCount    int
 }
 
 func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLoop {
-	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
+	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
 }
 
 func (s *coordinatorLoop) run() error {
@@ -137,12 +138,14 @@ func (s *coordinatorLoop) run() error {
 						observedStartupExpiry[name] = l.Local.Expires
 					}
 				}
-				if s.worker.device.canClaim(s.worker.state.Owner) || (!s.worker.state.Config.LocalOnly && !s.worker.hostedBlocked()) {
-					s.worker.refreshDemand = true
-				}
+				s.worker.refreshDemand = true
 			}
 			retryAt = time.Time{}
 			if err := s.redrive(); err != nil {
+				return err
+			}
+		case call := <-s.renewals:
+			if err := s.runCall(call); err != nil {
 				return err
 			}
 		case call := <-s.calls:
@@ -181,7 +184,7 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 func (s *coordinatorLoop) redrive() error {
 	if s.worker.fenceContinuation {
 		select {
-		case call := <-s.calls:
+		case call := <-s.renewals:
 			if err := s.runCall(call); err != nil {
 				return err
 			}
@@ -193,7 +196,8 @@ func (s *coordinatorLoop) redrive() error {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
-	if !time.Now().Before(s.worker.hostedBackoffUntil) {
+	if !s.worker.hostedBackoffUntil.IsZero() && !time.Now().Before(s.worker.hostedBackoffUntil) {
+		s.worker.refreshDemand = true
 		s.worker.hostedBackoffUntil = time.Time{}
 	}
 	for name, when := range s.worker.fenceRetryAt {
@@ -230,13 +234,17 @@ func (s *coordinatorLoop) redrive() error {
 }
 
 func (s *coordinatorLoop) invoke(ctx context.Context, run func(context.Context) error) error {
+	return s.submit(ctx, s.calls, run)
+}
+
+func (s *coordinatorLoop) submit(ctx context.Context, calls chan<- coordinatorCall, run func(context.Context) error) error {
 	call := coordinatorCall{ctx: ctx, run: run, result: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.ctx.Done():
 		return s.ctx.Err()
-	case s.calls <- call:
+	case calls <- call:
 	}
 	// Once accepted, wait for the owner to finish before the caller can read its result values.
 	return <-call.result
@@ -378,7 +386,7 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 				return resultErr
 			})
 		case "/v1/renew":
-			err = d.invoke(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
+			err = d.invokeRenewal(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
 				var renewalErr error
 				response, renewalErr = worker.renewDevice(ctx, request)
 				return renewalErr

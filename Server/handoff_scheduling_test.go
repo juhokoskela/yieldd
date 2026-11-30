@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/actions/scaleset"
 )
 
 func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
@@ -16,7 +18,7 @@ func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
 				issueLocal(t, c, 0, 1)
 				w.assignedJobs = 2
 				if conclusion == "rejected" {
-					w.dispatchErr, w.deleteErr = &apiError{422}, &apiError{502}
+					w.dispatchErr, w.lookupErr = &apiError{422}, fmt.Errorf("scale set lookup unavailable")
 				}
 				if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
 					t.Fatal(err)
@@ -28,7 +30,7 @@ func TestHybridCleanupRetryStillAllowsLocal(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				w.deleteErr = nil
+				w.deleteErr, w.lookupErr = nil, nil
 				time.Sleep(cleanupRetryDelay)
 				if _, err := c.HandleDesiredRunnerCount(t.Context(), 2); err != nil {
 					t.Fatal(err)
@@ -128,11 +130,14 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 			scaled <- err
 		}()
 		<-gate.firstEntered
+		event := make(chan error, 1)
+		go func() { event <- loop.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerName: "unrelated"}) }()
+		synctest.Wait()
 		renewed := make(chan error, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
-			renewed <- loop.invoke(ctx, func(ctx context.Context) error {
+			renewed <- loop.submit(ctx, loop.renewals, func(ctx context.Context) error {
 				auth, err := c.renewDevice(ctx, issued[names[2]])
 				if err == nil && !auth.Continue {
 					return fmt.Errorf("renewal denied")
@@ -143,6 +148,9 @@ func TestQueuedRenewalGetsTurnBetweenFences(t *testing.T) {
 		synctest.Wait()
 		close(gate.releaseFirst)
 		if err := <-scaled; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-event; err != nil {
 			t.Fatal(err)
 		}
 		if err := <-renewed; err != nil {
@@ -234,4 +242,98 @@ func TestFenceContinuationReusesRecentActiveHostedStatus(t *testing.T) {
 		}
 		t.Fatal("missing replacement")
 	})
+}
+
+func TestHostedBackoffRechecksDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		if _, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop}); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.invoke(t.Context(), func(context.Context) error {
+			w.run.Status, w.run.Conclusion = "completed", "failure"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if w.dispatched != 1 || !c.hostedBackoffActive() {
+			t.Fatal("expected first failure to enter cooldown", w.dispatched)
+		}
+		if err := loop.invoke(t.Context(), func(context.Context) error {
+			w.assignedJobs = 0
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(cleanupRetryDelay)
+		synctest.Wait()
+		if w.dispatched != 1 {
+			t.Fatalf("dispatched with no live demand on cooldown expiry: dispatches=%d demand reads=%d", w.dispatched, w.demandCalls)
+		}
+	})
+}
+
+func TestStartupExpiryKeepsQueueWaitingWhenHostedBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		first := issueLocal(t, c, 0, 2)
+		second := issueLocal(t, c, 1, 2)
+		if err := c.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerName: second.Runner, RunnerID: c.state.Leases[second.Runner].RunnerID}); err != nil {
+			t.Fatal(err)
+		}
+		c.hostedDisabled = true
+		w.assignedJobs = 2
+		ctx, cancel := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx, c)
+		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{loop})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		startLoops(t, cancel, []*coordinatorLoop{loop})
+		// The stale callback immediately scales down the unstarted runner.
+		if _, err := loop.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		router.queue.pollNow(2)
+		synctest.Wait()
+		if !c.state.Leases[first.Runner].Local.Fenced || router.queue.pollNow(2) == nil {
+			t.Fatalf("returning Mac capacity was ignored: refreshed=%d", w.demandCalls)
+		}
+	})
+}
+
+func TestReturningSlotRefreshesDemandAfterWait(t *testing.T) {
+	c, w, _ := concurrentFixture(t, 0)
+	c.hostedDisabled = true
+	c.refreshDemand = true
+	w.assignedJobs = 1
+	for range 3 {
+		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.demandCalls != 1 {
+		t.Fatalf("waiting made %d demand reads", w.demandCalls)
+	}
+	w.assignedJobs = 0
+	c.device.pollNow(0)
+	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.state.Leases) != 0 || w.demandCalls != 2 {
+		t.Fatal("returning capacity used stale demand")
+	}
 }
