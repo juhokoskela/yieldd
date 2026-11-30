@@ -64,11 +64,11 @@ func (s *coordinatorLoop) run() error {
 		}
 		deadline = earliestDeadline(deadline, fenceDeadline)
 		retryPending := false
-		if s.worker.verificationPaused() {
+		protectDevices := s.protectColdDevices()
+		if !protectDevices && s.worker.verificationPaused() {
 			deadline = earliestDeadline(deadline, s.worker.verificationRetryAt)
 		}
 		deadline = earliestDeadline(deadline, s.worker.hostedRetryAt())
-		protectDevices := s.protectColdDevices()
 		observeStartup := s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable
 		for name := range observedStartupExpiry {
 			if l := s.worker.state.Leases[name]; l == nil || !l.Local.awaitingStart() {
@@ -147,11 +147,16 @@ func (s *coordinatorLoop) run() error {
 						continue
 					}
 					if !l.Local.Expires.Equal(expiredSentinel) {
+						if s.worker.observedExpired == nil {
+							s.worker.observedExpired = make(map[string]time.Time)
+						}
+						s.worker.observedExpired[name] = l.Local.Expires
 						next := *l.Local
 						next.Expires = expiredSentinel
 						if err := s.worker.assigned(name).saveLocal(&next); err != nil {
 							return err
 						}
+						delete(s.worker.observedExpired, name)
 					}
 					observedStartupExpiry[name] = expiredSentinel
 				}

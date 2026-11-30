@@ -61,7 +61,7 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 		return p.initializeLoop(ctx, saved, token, recoverOnly, maxFallbackRunners)
 	}
 	if !recoverOnly {
-		if err := store.dropOffers(saved, false); err != nil {
+		if err := store.dropOffers(saved, true); err != nil {
 			if !isJournalWrite(err) {
 				return nil, err
 			}
@@ -190,9 +190,14 @@ func (p *platformCoordinator) close(ctx context.Context) {
 }
 
 func isSessionNotFound(err error) bool {
-	return hasHTTPStatus(err, http.StatusNotFound) ||
-		strings.Contains(err.Error(), `status="404 `) ||
-		strings.Contains(err.Error(), "unexpected status code 404 ")
+	msg := err.Error()
+	if !strings.Contains(msg, "request DELETE ") || !strings.Contains(msg, "/sessions/") {
+		return false
+	}
+	return strings.Contains(msg, `status="404 `) ||
+		strings.Contains(msg, `status="404"`) ||
+		strings.Contains(msg, "unexpected status code 404 ") ||
+		strings.Contains(msg, "unexpected status code 404:")
 }
 
 func (p *platformCoordinator) closeSession(ctx context.Context) error {
@@ -283,6 +288,15 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 	if saved.Owner != prevState.Owner || !saved.Config.sameRoute(prevState.Config) || (prevState.ScaleSetID != 0 && saved.ScaleSetID != prevState.ScaleSetID) {
 		return errors.New("saved journal belongs to a different queue")
 	}
+	for name, observed := range previous.observedExpired {
+		if l := saved.Leases[name]; l != nil && l.Local.awaitingStart() && l.Local.Expires.Equal(observed) {
+			nextLocal := *l.Local
+			nextLocal.Expires = expiredSentinel
+			nextLease := *l
+			nextLease.Local = &nextLocal
+			saved.Leases[name] = &nextLease
+		}
+	}
 	if err := p.store.dropOffers(saved, true); err != nil {
 		return err
 	}
@@ -366,11 +380,6 @@ func (p *platformCoordinator) listen(logger *slog.Logger) error {
 			return err
 		}
 		delay = min(delay*2, listenerMaximumRetryDelay)
-		if p.session != nil {
-			closeCtx, cancel := context.WithTimeout(ctx, listenerRetryDelay)
-			p.closeSession(closeCtx)
-			cancel()
-		}
 	}
 }
 

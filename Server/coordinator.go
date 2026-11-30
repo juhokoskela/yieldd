@@ -75,6 +75,7 @@ type coordinator struct {
 	priorRuns              map[string]*bootstrapRunResult
 	localProbeAfter        map[string]time.Time
 	busyConfirmedAt        map[string]time.Time
+	observedExpired        map[string]time.Time
 }
 
 type assignment struct {
@@ -107,6 +108,14 @@ func (c *coordinator) carryRuntimeLimits(previous *coordinator) {
 		c.unverifiedRunners = slices.Clone(previous.unverifiedRunners)
 		c.verificationRetryAt = previous.verificationRetryAt
 		c.verificationRetryDelay = previous.verificationRetryDelay
+	}
+	for name, retry := range previous.cleanupRetry {
+		if l := c.state.Leases[name]; l != nil && l.CleanupIntent {
+			if c.cleanupRetry == nil {
+				c.cleanupRetry = make(map[string]leaseRetry)
+			}
+			c.cleanupRetry[name] = retry
+		}
 	}
 }
 
@@ -341,6 +350,7 @@ func (a *assignment) replace(nextLease *lease) error {
 	if nextLease == nil {
 		delete(a.localProbeAfter, a.lease.Name)
 		delete(a.busyConfirmedAt, a.lease.Name)
+		delete(a.observedExpired, a.lease.Name)
 		delete(a.cleanupRetry, a.lease.Name)
 		delete(a.fenceDelay, a.lease.Name)
 	}
@@ -1163,6 +1173,11 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	l := a.lease
 	if l.Local == nil && a.deferHostedCleanup {
 		return false, nil
+	}
+	// Record permanent hosted disablement before cleanup can remove the lease from disk,
+	// so a post-rename directory-sync failure during deletion cannot re-enable dispatch on reload.
+	if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() {
+		a.hostedDisabled = true
 	}
 	if err := a.cleanup(ctx); err != nil {
 		// An issued sibling keeps this queue serving after a cleanup failure.
