@@ -388,3 +388,23 @@ func startupRecoveryRetriesHealthySlotDespiteIndependentFailure() throws {
     #expect(try ConnectedRunnerStore(directory: directory, platform: .macOS, slot: 0).load() != nil)
     #expect(try ConnectedRunnerStore(directory: directory, platform: .macOS, slot: 1).load() == nil)
 }
+
+@Test(arguments: ["accept", "renew"])
+func malformedCoordinatorResponseEndsAttemptWithoutDisablingSlot(action: String) throws {
+    let server = try ConnectedHTTPFixture(response: "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{")
+    defer { server.close() }
+    let client = server.client
+    let offer = try ConnectedOffer(owner: client.deviceID,
+        runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo",
+        platform: "linux", architecture: "arm64")
+    #expect(throws: ConnectedRunnerError.invalidResponse) {
+        if action == "accept" { _ = try client.accept(offer) }
+        else { _ = try client.renewWithMetadata(offer, checkDeadline: {}) }
+    }
+    var faults = ConnectedSlotFailures()
+    for _ in 0..<4 {
+        let malformed = faults.shouldQuarantine(ConnectedRunnerError.invalidResponse, attemptingAssignment: true)
+        let oversized = faults.shouldQuarantine(ConnectedRunnerError.responseTooLarge, attemptingAssignment: true)
+        #expect(!malformed && !oversized)
+    }
+}

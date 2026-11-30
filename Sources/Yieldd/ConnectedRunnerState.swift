@@ -121,7 +121,7 @@ struct ConnectedRunnerStore {
 enum ConnectedRunnerError: Error, Equatable, LocalizedError {
     case previousVersionState
     case invalidOffer, invalidState, invalidJIT, invalidServer, invalidToken, recoveryRequired, identityChanged
-    case responseTooLarge, transport
+    case invalidResponse, responseTooLarge, transport
     case http(Int, request: String, reason: String? = nil)
     case registrationReconciliationRequired(String), confirmationMismatch
 
@@ -140,6 +140,7 @@ enum ConnectedRunnerError: Error, Equatable, LocalizedError {
         case .invalidToken: "YIELDD_CLIENT_TOKEN must contain 32 to 256 non-whitespace characters."
         case .recoveryRequired: "A connected runner needs cleanup. Run connect with its original server and device ID before using standalone commands."
         case .identityChanged: "The connected runner journal belongs to another server or device. Reconnect with its original settings to recover it."
+        case .invalidResponse: "The coordinator returned a malformed response."
         case .responseTooLarge: "The coordinator response exceeded its size limit."
         case .transport: "The coordinator request failed. Outstanding cleanup remains in the local journal."
         case let .http(status, request, reason):

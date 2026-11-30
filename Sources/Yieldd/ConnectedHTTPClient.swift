@@ -54,7 +54,7 @@ final class ConnectedHTTPClient {
     func poll() throws -> ConnectedOffer? {
         let (status, data) = try request("poll", offer: nil, checkCancellation: checkCancellation)
         if status == 204 { return nil }
-        let offer = try JSONDecoder().decode(ConnectedOffer.self, from: data)
+        let offer = try decodeResponse(ConnectedOffer.self, from: data)
         guard offer.runnerPlatform == platform, offer.slot == slot else { throw ConnectedRunnerError.invalidOffer }
         return offer
     }
@@ -62,7 +62,7 @@ final class ConnectedHTTPClient {
     func accept(_ offer: ConnectedOffer) throws -> String {
         struct Credential: Decodable { let jit: String }
         let (_, data) = try request("accept", offer: offer, checkCancellation: checkCancellation)
-        return try JSONDecoder().decode(Credential.self, from: data).jit
+        return try decodeResponse(Credential.self, from: data).jit
     }
 
     func complete(_ offer: ConnectedOffer) throws {
@@ -91,8 +91,17 @@ final class ConnectedHTTPClient {
             try self.checkCancellation()
             try checkDeadline()
         })
-        let decoded = try JSONDecoder().decode(Authorization.self, from: data)
+        let decoded = try decodeResponse(Authorization.self, from: data)
         return ConnectedAuthorizationRenewal(shouldContinue: decoded.continue, workflowRunID: decoded.workflowRunID)
+    }
+
+    private func decodeResponse<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch is DecodingError {
+            let error = ConnectedRunnerError.invalidResponse
+            connectionChanged(.failed, describeError(error))
+            throw error
+        }
     }
 
     private func request(_ action: String, offer: ConnectedOffer?, checkCancellation check: () throws -> Void) throws -> (Int, Data) {

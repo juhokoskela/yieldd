@@ -456,12 +456,12 @@ struct ConnectedSlotFailures {
         }
         switch error {
         case RunnerStorageError.containerUnavailable, RunnerStorageError.volumeUnavailable,
-             RunnerSessionError.cleanupFailed, is CancellationError:
+             RunnerSessionError.cleanupFailed, ConnectedRunnerError.invalidResponse, ConnectedRunnerError.responseTooLarge, is CancellationError:
             return false
         case let MacOSVirtualizationProbeError.virtualMachineFailed(cause),
              let MacOSVirtualizationProbeError.operationAndCleanupFailed(cause, _):
             return shouldQuarantine(cause, attemptingAssignment: attemptingAssignment)
-        case ConnectedRunnerError.invalidOffer, ConnectedRunnerError.invalidJIT, ConnectedRunnerError.responseTooLarge,
+        case ConnectedRunnerError.invalidOffer, ConnectedRunnerError.invalidJIT,
              is DecodingError, RunnerGuestProtocolError.incompatible, RunnerGuestProtocolError.incompatibleCache,
              is RunnerStorageError, RunnerAssignmentError.invalidStatus,
              AppleContainerBackendError.unsupportedCLI, AppleContainerBackendError.unsupportedConfiguration, AppleContainerBackendError.invalidInspection,
