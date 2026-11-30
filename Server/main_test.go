@@ -877,72 +877,163 @@ func TestColdStartupRequiresDurabilityBarrierBeforeAcknowledgingCompletion(t *te
 }
 
 func TestSupervisorRetainsPendingExpiryAcrossFailedSentinelWriteAndClockCatchUp(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		c, w, store := concurrentFixture(t, 1)
-		c.hostedDisabled = true
-		req := issueLocal(t, c, 0, 1)
-		next := *c.state.Leases[req.Runner].Local
-		next.Expires = time.Now().Add(localStartupLifetime + 4*time.Second)
-		if err := c.assigned(req.Runner).saveLocal(&next); err != nil {
-			t.Fatal(err)
-		}
-		// Fail the sentinel write pre-rename while the timer observes the skew expiry.
-		c.save = func(*state) error { return syscall.ENOSPC }
-		p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
-		p.store = store
-		reloaded := make(chan struct{}, 1)
-		p.initialize = func(ctx context.Context, saved *state) error {
-			if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
-				return err
-			}
-			p.loop.worker.runners, p.loop.worker.bootstrap = w, w
-			p.newSession = func(context.Context) (listenerSession, error) {
-				p.scaleSetID = saved.ScaleSetID
-				select {
-				case reloaded <- struct{}{}:
-				default:
+	t.Run("timer-two-leases", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 2)
+			c.hostedDisabled = true
+			first := issueLocal(t, c, 0, 2)
+			second := issueLocal(t, c, 1, 2)
+			for _, req := range []deviceRequest{first, second} {
+				next := *c.state.Leases[req.Runner].Local
+				next.Expires = time.Now().Add(localStartupLifetime + 4*time.Second)
+				if err := c.assigned(req.Runner).saveLocal(&next); err != nil {
+					t.Fatal(err)
 				}
-				return &controlledMessages{initial: 1}, nil
 			}
-			return nil
-		}
-		router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan error, 1)
-		go func() { done <- p.supervise(ctx, router) }()
-		defer func() {
-			cancel()
-			if err := <-done; err != nil && !onlyCancellation(err) {
-				t.Error(err)
+			// Fail the first sentinel write pre-rename; both observed expiries must survive reload.
+			c.save = func(*state) error { return syscall.ENOSPC }
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 2})
+			p.store = store
+			reloaded := make(chan struct{}, 1)
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					select {
+					case reloaded <- struct{}{}:
+					default:
+					}
+					return &controlledMessages{initial: 2}, nil
+				}
+				return nil
 			}
-		}()
-		synctest.Wait()
-		// Advance 5s so the old skewed Expires is now inside [now, now+localStartupLifetime].
-		time.Sleep(listenerRetryDelay)
-		synctest.Wait()
-		<-reloaded
-		synctest.Wait()
-		if saved, err := store.read(); err != nil || !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
-			t.Fatalf("pending expiry was not retracted on reload: %v %+v", err, saved)
-		}
-		if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
-			auth, err := worker.renewDevice(ctx, req)
-			if err != nil || auth.Continue {
-				t.Fatalf("idle runner regained authorization after failed sentinel write: %+v %v", auth, err)
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
 			}
-			w.busy = true
-			auth, err = worker.renewDevice(ctx, req)
-			if err != nil || !auth.Continue || !worker.state.Leases[req.Runner].Local.JobStarted {
-				t.Fatalf("busy promotion failed after reloaded sentinel: %+v %v", auth, err)
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+			// Advance 5s so the old skewed Expires values are now inside [now, now+localStartupLifetime].
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			<-reloaded
+			synctest.Wait()
+			saved, err := store.read()
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+			for _, req := range []deviceRequest{first, second} {
+				if !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
+					t.Fatalf("pending expiry for %s was not retracted on reload", req.Runner)
+				}
+				if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
+					auth, err := worker.renewDevice(ctx, req)
+					if err != nil || auth.Continue {
+						return fmt.Errorf("idle runner %s regained authorization: %+v %v", req.Runner, auth, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := router.invokeRenewal(ctx, first, func(ctx context.Context, worker *coordinator) error {
+				w.busy = true
+				auth, err := worker.renewDevice(ctx, first)
+				if err != nil || !auth.Continue || !worker.state.Leases[first.Runner].Local.JobStarted {
+					return fmt.Errorf("busy promotion failed after reloaded sentinel: %+v %v", auth, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("renewal-before-timer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, w, store := concurrentFixture(t, 1)
+			c.hostedDisabled = true
+			req := issueLocal(t, c, 0, 1)
+			next := *c.state.Leases[req.Runner].Local
+			next.Expires = time.Now().Add(localStartupLifetime + 4*time.Second)
+			if err := c.assigned(req.Runner).saveLocal(&next); err != nil {
+				t.Fatal(err)
+			}
+			c.save = func(*state) error { return syscall.ENOSPC }
+			// initial: 0 keeps observeStartup false so renew() observes expiry ahead of the timer.
+			p := testPlatform(t, ctx, c, &controlledMessages{initial: 0})
+			p.store = store
+			reloaded := make(chan struct{}, 1)
+			p.initialize = func(ctx context.Context, saved *state) error {
+				if err := p.initializeLoop(ctx, saved, "test-token", false, 1); err != nil {
+					return err
+				}
+				p.loop.worker.runners, p.loop.worker.bootstrap = w, w
+				p.newSession = func(context.Context) (listenerSession, error) {
+					p.scaleSetID = saved.ScaleSetID
+					select {
+					case reloaded <- struct{}{}:
+					default:
+					}
+					return &controlledMessages{initial: 0}, nil
+				}
+				return nil
+			}
+			router, err := newDeviceRouter(testDevice, []*coordinatorLoop{p.loop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- p.supervise(ctx, router) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !onlyCancellation(err) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+			if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
+				_, err := worker.renewDevice(ctx, req)
+				return err
+			}); !isJournalWrite(err) {
+				t.Fatalf("expected journal write error from renewal sentinel write, got %v", err)
+			}
+			time.Sleep(listenerRetryDelay)
+			synctest.Wait()
+			<-reloaded
+			synctest.Wait()
+			if saved, err := store.read(); err != nil || !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) {
+				t.Fatalf("renewal-observed expiry was not retracted on reload: %v %+v", err, saved)
+			}
+			if err := router.invokeRenewal(ctx, req, func(ctx context.Context, worker *coordinator) error {
+				auth, err := worker.renewDevice(ctx, req)
+				if err != nil || auth.Continue {
+					return fmt.Errorf("idle runner regained authorization after renewal sentinel failure: %+v %v", auth, err)
+				}
+				w.busy = true
+				auth, err = worker.renewDevice(ctx, req)
+				if err != nil || !auth.Continue || !worker.state.Leases[req.Runner].Local.JobStarted {
+					return fmt.Errorf("busy promotion failed: %+v %v", auth, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	})
 }
 
@@ -1026,10 +1117,11 @@ func TestSupervisorReloadPreservesHostedDisableAfterFinalCleanupSyncFailure(t *t
 		defer cancel()
 		c, w, store := concurrentFixture(t, 0)
 		w.dispatchErr = &apiError{422}
-		// Let dispatch rejection record CleanupIntent, then fail dir.Sync on the final lease deletion.
+		// Hosted rejection writes: (1) new lease, (2) dispatch intent, (3) cleanup intent, (4) final deletion.
+		// Fail dir.Sync on write #4 so state.json is empty on disk before reload.
 		var writes atomic.Int64
 		store.syncDir = func(dir *os.File) error {
-			if writes.Add(1) == 3 {
+			if writes.Add(1) == 4 {
 				return syscall.EIO
 			}
 			return dir.Sync()
@@ -1065,6 +1157,9 @@ func TestSupervisorReloadPreservesHostedDisableAfterFinalCleanupSyncFailure(t *t
 			}
 		}()
 		synctest.Wait()
+		if saved, err := store.read(); err != nil || writes.Load() != 4 || len(saved.Leases) != 0 {
+			t.Fatalf("expected final deletion sync failure with empty journal on disk: writes=%d leases=%v err=%v", writes.Load(), saved, err)
+		}
 		w.dispatchErr = nil
 		time.Sleep(listenerRetryDelay)
 		synctest.Wait()

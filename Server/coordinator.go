@@ -1176,8 +1176,9 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	}
 	// Record permanent hosted disablement before cleanup can remove the lease from disk,
 	// so a post-rename directory-sync failure during deletion cannot re-enable dispatch on reload.
-	if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() {
+	if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() && !a.hostedDisabled {
 		a.hostedDisabled = true
+		a.logger.Error("Hosted provisioning disabled. Fix the bootstrap configuration and restart to resume hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion)
 	}
 	if err := a.cleanup(ctx); err != nil {
 		// An issued sibling keeps this queue serving after a cleanup failure.
@@ -1210,7 +1211,6 @@ func (a *assignment) finishCleanup(ctx context.Context, recoverOnly bool) (bool,
 	}
 	if !recoverOnly && a.state.Config.DeviceID != "" && l.terminalHostedFault() {
 		a.hostedDisabled = true
-		a.logger.Error("Hosted provisioning disabled. Fix the bootstrap configuration and restart to resume hosted provisioning", "runner", l.Name, "run", l.RunID, "conclusion", l.Conclusion)
 		a.device.redrive(a.state.Owner)
 		return true, nil
 	}

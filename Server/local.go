@@ -247,12 +247,8 @@ func (a *assignment) renew(ctx context.Context, request deviceRequest) (*deviceA
 	}
 	delete(a.busyConfirmedAt, l.Name)
 	if !l.Local.JobStarted && l.Local.expired() {
-		if !l.Local.Expires.Equal(expiredSentinel) {
-			next := *l.Local
-			next.Expires = expiredSentinel
-			if err := a.saveLocal(&next); err != nil {
-				return nil, err
-			}
+		if err := a.retractExpiredLocal(); err != nil {
+			return nil, err
 		}
 		return &deviceAuthorization{WorkflowRunID: runID}, nil
 	}
@@ -421,6 +417,32 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	a.logger.Info("Local offer expired; using hosted fallback", "runner", l.Name, "device", a.state.Config.DeviceID, "offer_age", time.Since(l.Created))
 	err = a.provisionHosted(ctx)
 	return a.lease == nil && err == nil, err
+}
+
+func (a *assignment) noteObservedExpired() {
+	l := a.lease
+	if l == nil || l.Local == nil || l.Local.Expires.Equal(expiredSentinel) {
+		return
+	}
+	if a.observedExpired == nil {
+		a.observedExpired = make(map[string]time.Time)
+	}
+	a.observedExpired[l.Name] = l.Local.Expires
+}
+
+func (a *assignment) retractExpiredLocal() error {
+	l := a.lease
+	if l == nil || l.Local == nil || l.Local.Expires.Equal(expiredSentinel) {
+		return nil
+	}
+	a.noteObservedExpired()
+	next := *l.Local
+	next.Expires = expiredSentinel
+	if err := a.saveLocal(&next); err != nil {
+		return err
+	}
+	delete(a.observedExpired, l.Name)
+	return nil
 }
 
 func (a *assignment) saveLocal(local *localLease) error {
