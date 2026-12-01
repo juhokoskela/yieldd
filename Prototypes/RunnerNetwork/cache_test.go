@@ -259,7 +259,9 @@ func TestArtifactMetadataRequiresBoundTokenAndPinnedOrigin(t *testing.T) {
 }
 
 func TestResultsTransportRejectsOtherDestinations(t *testing.T) {
-	transport := githubResultsTransport(new(denialCounters))
+	counts := new(denialCounters)
+	dialCtx := outboundDialContext(counts)
+	transport := githubResultsTransport(dialCtx, newRelayDNS(t.Context(), dialCtx, counts))
 	if transport.Proxy != nil || transport.TLSClientConfig != nil && transport.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("results transport must verify TLS and avoid host proxies")
 	}

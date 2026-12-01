@@ -10,7 +10,7 @@ import (
 
 func TestDenialCountersIncludeFramesAndDestinations(t *testing.T) {
 	counts := new(denialCounters)
-	if _, err := outboundDial(t.Context(), counts)("tcp", "127.0.0.1:443"); !errors.Is(err, errDenied) {
+	if _, err := outboundDialContext(counts)(t.Context(), "tcp", "127.0.0.1:443"); !errors.Is(err, errDenied) {
 		t.Fatal("loopback allowed", err)
 	}
 	client, peer := net.Pipe()

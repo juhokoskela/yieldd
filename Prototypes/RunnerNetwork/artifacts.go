@@ -12,7 +12,7 @@ import (
 
 const resultsHost = "results-receiver.actions.githubusercontent.com"
 
-func githubResultsTransport(counts *denialCounters) *http.Transport {
+func githubResultsTransport(dial func(context.Context, string, string) (net.Conn, error), resolver *relayDNS) *http.Transport {
 	return &http.Transport{
 		// Resolve through the relay's public DNS service. Validate each numeric
 		// address at dial time; net/http still authenticates resultsHost via TLS.
@@ -22,18 +22,17 @@ func githubResultsTransport(counts *denialCounters) *http.Transport {
 			}
 			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			dial := outboundDial(ctx, counts)
-			answer, err := exchangeDNS(ctx, dial, resultsHost+".")
+			rcode, records, err := resolver.lookupInternalA(ctx, resultsHost+".")
 			if err != nil {
 				return nil, err
 			}
-			if answer.Rcode != dns.RcodeSuccess {
+			if rcode != dns.RcodeSuccess {
 				return nil, errors.New("results host lookup failed")
 			}
 			lastErr := errors.New("results host has no IPv4 address")
-			for _, record := range answer.Answer {
+			for _, record := range records {
 				if a, ok := record.(*dns.A); ok {
-					conn, err := dial("tcp", net.JoinHostPort(a.A.String(), "443"))
+					conn, err := dial(ctx, "tcp", net.JoinHostPort(a.A.String(), "443"))
 					if err == nil {
 						return conn, nil
 					}
