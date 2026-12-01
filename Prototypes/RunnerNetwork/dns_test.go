@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -104,7 +105,7 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 
 func TestDNSRejectsLocalNamesAndUnneededTypes(t *testing.T) {
 	counts := new(denialCounters)
-	handler := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
+	handler := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) {
 		t.Error("rejected DNS query reached a host socket")
 		return nil, errDenied
 	}, counts)
@@ -144,8 +145,8 @@ func TestDNSRejectsLocalNamesAndUnneededTypes(t *testing.T) {
 }
 
 func TestDNSFailsClosedWhenResolverIsAHostAddress(t *testing.T) {
-	handler := newRelayDNS(t.Context(), func(network, address string) (net.Conn, error) {
-		return permittedDial(t.Context(), network, address,
+	handler := newRelayDNS(t.Context(), func(ctx context.Context, network, address string) (net.Conn, error) {
+		return permittedDial(ctx, network, address,
 			func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil },
 			func(context.Context, string, string) (net.Conn, error) {
 				t.Error("dialed a host address")
@@ -264,7 +265,9 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	counts := new(denialCounters)
-	r := newRelayDNS(ctx, func(string, string) (net.Conn, error) { return net.Dial("tcp4", addr) }, counts)
+	r := newRelayDNS(ctx, func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp4", addr)
+	}, counts)
 	r.hostAddrs = func() ([]netip.Addr, error) {
 		if denyResolver.Load() {
 			return []netip.Addr{publicResolverAddr}, nil
@@ -332,11 +335,11 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 
 	entered, release := make(chan struct{}, 32), make(chan struct{})
 	var dialCount atomic.Int32
-	r2 := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) {
+	r2 := newRelayDNS(t.Context(), func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 		dialCount.Add(1)
 		entered <- struct{}{}
 		<-release
-		return net.Dial("tcp4", addr)
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp4", addr)
 	}, new(denialCounters))
 	leaderCtx, cancelLeader := context.WithCancel(t.Context())
 	leaderErr := make(chan error, 1)
@@ -370,7 +373,10 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 
 	counts3 := new(denialCounters)
 	rel3 := make(chan struct{})
-	r3 := newRelayDNS(t.Context(), func(string, string) (net.Conn, error) { <-rel3; return net.Dial("tcp4", addr) }, counts3)
+	r3 := newRelayDNS(t.Context(), func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		<-rel3
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp4", addr)
+	}, counts3)
 	for range maxDNSUpstreamSlots {
 		r3.slots <- struct{}{}
 	}
@@ -394,6 +400,67 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	for range maxDNSWaitingHandlers {
 		<-r3.waiters
 	}
+}
+
+func TestDNSDialUsesLookupDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var gotDeadline time.Time
+		r := newRelayDNS(t.Context(), func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var ok bool
+			gotDeadline, ok = ctx.Deadline()
+			if !ok {
+				t.Error("DNS dial context missing lookup deadline")
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, new(denialCounters))
+		q, rec := new(dns.Msg), new(dnsRecorder)
+		q.SetQuestion("hang.example.", dns.TypeA)
+		r.ServeDNS(rec, q)
+		if rec.message == nil || rec.message.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("expected SERVFAIL on timed-out dial, got %v", rec.message)
+		}
+		if elapsed := time.Since(start); elapsed != dnsQueryTimeout || !gotDeadline.Equal(start.Add(dnsQueryTimeout)) {
+			t.Fatalf("cold dial did not use lookup deadline: elapsed=%v deadline=%v want=%v", elapsed, gotDeadline, start.Add(dnsQueryTimeout))
+		}
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var retryDeadline time.Time
+		r := newRelayDNS(t.Context(), func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var ok bool
+			retryDeadline, ok = ctx.Deadline()
+			if !ok {
+				t.Error("DNS retry dial context missing lookup deadline")
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, new(denialCounters))
+		r.hostAddrs = func() ([]netip.Addr, error) { return nil, nil }
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		r.putIdleConn(client, start)
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			_, _ = (&dns.Conn{Conn: server}).ReadMsg()
+			time.Sleep(time.Second)
+			_ = server.Close()
+		}()
+		q, rec := new(dns.Msg), new(dnsRecorder)
+		q.SetQuestion("retry-budget.example.", dns.TypeA)
+		r.ServeDNS(rec, q)
+		<-peerDone
+		if rec.message == nil || rec.message.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("expected SERVFAIL on timed-out retry dial, got %v", rec.message)
+		}
+		if elapsed := time.Since(start); elapsed != dnsQueryTimeout || !retryDeadline.Equal(start.Add(dnsQueryTimeout)) {
+			t.Fatalf("retry dial did not preserve original lookup deadline: elapsed=%v deadline=%v want=%v", elapsed, retryDeadline, start.Add(dnsQueryTimeout))
+		}
+	})
 }
 
 func BenchmarkDNSCacheFullCapacity(b *testing.B) {

@@ -135,7 +135,7 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 	dial := func(network, address string) (net.Conn, error) {
 		return dialCtx(ctx, network, address)
 	}
-	resolver := newRelayDNS(ctx, dial, counts)
+	resolver := newRelayDNS(ctx, dialCtx, counts)
 	network, err := newRelayNetwork(dial, resolver)
 	if err != nil {
 		return err

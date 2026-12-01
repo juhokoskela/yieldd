@@ -52,7 +52,7 @@ type pooledDNSConn struct {
 // mDNS are never consulted. Public DNS is still an Internet egress channel.
 type relayDNS struct {
 	ctx            context.Context
-	dial           func(string, string) (net.Conn, error)
+	dial           func(context.Context, string, string) (net.Conn, error)
 	counts         *denialCounters
 	hostAddrs      func() ([]netip.Addr, error)
 	slots, waiters chan struct{}
@@ -65,7 +65,7 @@ type relayDNS struct {
 	idleConns      []pooledDNSConn
 }
 
-func newRelayDNS(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters) *relayDNS {
+func newRelayDNS(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), counts *denialCounters) *relayDNS {
 	r := &relayDNS{
 		ctx:        ctx,
 		dial:       dial,
@@ -400,7 +400,7 @@ func (r *relayDNS) exchangePooled(ctx context.Context, name string) (*dns.Msg, e
 		}
 	}
 	// TCP avoids truncated answers and uses the guest's checked dial path.
-	connection, err := r.dial("tcp", publicResolver)
+	connection, err := r.dial(lookup, "tcp", publicResolver)
 	if err != nil {
 		return nil, err
 	}
