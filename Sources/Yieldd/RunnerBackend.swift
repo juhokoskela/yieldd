@@ -136,11 +136,16 @@ struct RunnerMachineOptions: ParsableArguments {
     @Option(name: .long, help: "Use a prepared macOS template bundle instead of a Linux machine.") var template: String?
     mutating func validate() throws { if let template, template.isEmpty { throw ValidationError("--template must not be empty.") } }
     func makeBackend(leaseStore: RunnerLeaseStore, executor: any ProcessExecuting,
-                     checkCancellation: @escaping () throws -> Void, wait: @escaping (TimeInterval) throws -> Void) throws -> any RunnerBackend {
+                     checkCancellation: @escaping () throws -> Void, wait: @escaping (TimeInterval) throws -> Void,
+                     requireEntitlement: @escaping () throws -> Void = VirtualizationEntitlement.requireCurrentProcess) throws -> any RunnerBackend {
         if let template {
-            try VirtualizationEntitlement.requireCurrentProcess()
-            return try MacOSVirtualizationBackend(stateDirectory: leaseStore.directory, templateURL: URL(fileURLWithPath: template),
-                cloneRootURL: RunnerStorage.cloneRoot(in: leaseStore.directory), executor: executor, checkCancellation: checkCancellation, wait: wait)
+            try requireEntitlement()
+            let storage = try RunnerStorage.required(in: leaseStore.directory)
+            let templateURL = URL(fileURLWithPath: template)
+            try storage.validateTemplateLocation(templateURL)
+            return try MacOSVirtualizationBackend(stateDirectory: leaseStore.directory, templateURL: templateURL,
+                cloneRootURL: storage.clonesURL, executor: executor, checkCancellation: checkCancellation, wait: wait,
+                requireEntitlement: requireEntitlement)
         }
         let container = try ExecutableLocator().locate("container")
         try RunnerNetwork.requireRelay()

@@ -124,6 +124,13 @@ func startupRejectsTemplateInsideCleanupRootsWithoutDeletingIt() throws {
         )
     } throws: { isTemplateInsideCloneRoot($0) }
     #expect(try Data(contentsOf: sentinel) == Data("template-disk".utf8))
+    let machineOptions = try RunnerMachineOptions.parse(["--template", legacyTemplate.path])
+    let leaseStore = try RunnerLeaseStore(directory: state)
+    #expect {
+        _ = try machineOptions.makeBackend(leaseStore: leaseStore, executor: RecordingProcessExecutor(outcomes: []),
+                                           checkCancellation: {}, wait: { _ in }, requireEntitlement: {})
+    } throws: { isTemplateInsideCloneRoot($0) }
+    #expect(try Data(contentsOf: sentinel) == Data("template-disk".utf8))
     #expect {
         try storage.validateTemplateLocation(storage.clonesURL.appendingPathComponent("yieldd-template.bundle", isDirectory: true))
     } throws: { isTemplateInsideCloneRoot($0) }

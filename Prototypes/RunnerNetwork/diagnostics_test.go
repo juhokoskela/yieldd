@@ -54,7 +54,10 @@ func decodePolicyReports(t *testing.T, output []byte) policyReport {
 func TestDiagnosticsIdentityIntervalsIsolationAndBounds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		counts := &denialCounters{identity: relayIdentity{Runner: "yieldd-test", Platform: "macos"}, reportedAt: time.Now()}
-		handler := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) { t.Error("local query reached resolver"); return nil, errDenied }, counts)
+		handler := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) {
+			t.Error("local query reached resolver")
+			return nil, errDenied
+		}, counts)
 		for _, name := range []string{"private-query.local.", "PRIVATE-QUERY.local.", "other.local."} {
 			q := new(dns.Msg)
 			q.SetQuestion(name, dns.TypeA)

@@ -93,7 +93,10 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 
 func TestDNSRejectsLocalNamesUnneededTypesAndHostResolver(t *testing.T) {
 	counts := new(denialCounters)
-	h := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) { t.Error("rejected DNS dialed"); return nil, errDenied }, counts)
+	h := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) {
+		t.Error("rejected DNS dialed")
+		return nil, errDenied
+	}, counts)
 	for _, tc := range []struct {
 		name string
 		kind uint16
