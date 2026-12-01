@@ -99,6 +99,38 @@ func storageRejectsSymlinkEscapesAndRetainedMachines(dangling: Bool) throws {
 }
 
 @Test
+func startupRejectsTemplateInsideCleanupRootsWithoutDeletingIt() throws {
+    let temp = try TempDirectory(prefix: "storage-template-guard")
+    let root = temp.url.resolvingSymlinksInPath().appendingPathComponent("volume", isDirectory: true)
+    let state = temp.url.appendingPathComponent("state", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+    let storage = RunnerStorage(volumePath: root.path, volumeUUID: UUID().uuidString)
+    try storage.save(in: state)
+    let legacyTemplate = storage.legacyProbesURL.appendingPathComponent("yieldd-template.bundle", isDirectory: true)
+    let sentinel = legacyTemplate.appendingPathComponent("Disk.img")
+    try FileManager.default.createDirectory(at: legacyTemplate, withIntermediateDirectories: true)
+    try Data("template-disk".utf8).write(to: sentinel)
+    let isTemplateInsideCloneRoot: (any Error) -> Bool = {
+        if case MacOSVirtualizationBackendError.templateInsideCloneRoot = $0 { return true }
+        return false
+    }
+    #expect {
+        try runConnectedService(
+            server: URL(string: "https://example.test")!, deviceID: UUID().uuidString.lowercased(),
+            loadToken: { Issue.record("token loaded before template check"); return "unused" },
+            platforms: [.macOS], template: legacyTemplate, stop: RunnerPoolStop(),
+            stateDirectory: state, requireSupportedHost: {}
+        )
+    } throws: { isTemplateInsideCloneRoot($0) }
+    #expect(try Data(contentsOf: sentinel) == Data("template-disk".utf8))
+    #expect {
+        try storage.validateTemplateLocation(storage.clonesURL.appendingPathComponent("yieldd-template.bundle", isDirectory: true))
+    } throws: { isTemplateInsideCloneRoot($0) }
+    try storage.validateTemplateLocation(root.appendingPathComponent("VM.bundle", isDirectory: true))
+}
+
+@Test
 func missingStorageBlocksCreationDestructionDoctorAndRejectsRelativeCLI() throws {
     let cliErr = try #require(#expect(throws: (any Error).self) { try StorageConfigureCommand.parse(["--volume", "relative"]) })
     #expect(StorageConfigureCommand.message(for: cliErr) == "--volume must be an absolute mount point.")

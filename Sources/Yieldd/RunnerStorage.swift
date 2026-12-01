@@ -10,6 +10,8 @@ struct RunnerStorage: Codable, Equatable {
     var volumeURL: URL { URL(fileURLWithPath: volumePath, isDirectory: true) }
     var containerURL: URL { volumeURL.appendingPathComponent("container", isDirectory: true) }
     var clonesURL: URL { volumeURL.appendingPathComponent("macos-runners", isDirectory: true) }
+    var legacyProbesURL: URL { volumeURL.appendingPathComponent("macos-probes", isDirectory: true) }
+    var cleanupCloneRoots: [URL] { [clonesURL, legacyProbesURL] }
     static func cloneRoot(in directory: URL) throws -> URL { try required(in: directory).clonesURL }
 
     static func load(in directory: URL) throws -> Self? {
@@ -100,7 +102,9 @@ struct RunnerStorage: Codable, Equatable {
     }
 
     func validateTemplateLocation(_ template: URL) throws {
-        try MacOSVirtualizationBackend.validateTemplateLocation(template, cloneRootURL: clonesURL)
+        for root in cleanupCloneRoots {
+            try MacOSVirtualizationBackend.validateTemplateLocation(template, cloneRootURL: root)
+        }
     }
 
     func validateContainer(containerExecutable: URL, executor: any ProcessExecuting = ProcessExecutor()) throws {

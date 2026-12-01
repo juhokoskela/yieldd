@@ -52,7 +52,7 @@ struct MacOSRunnerCloneStore {
         let storage = try RunnerStorage.required(in: stateDirectory)
         rootURL = storage.clonesURL
         // Keep sweeping legacy macos-probes clones left by pre-retirement probe crashes on the shared quota volume.
-        legacyProbeRootURL = storage.volumeURL.appendingPathComponent("macos-probes", isDirectory: true)
+        legacyProbeRootURL = storage.legacyProbesURL
         validateRoot = { url in
             let current = try RunnerStorage.validated(in: stateDirectory, executor: executor)
             guard current == storage else { throw RunnerStorageError.volumeUnavailable(path: storage.volumePath) }
