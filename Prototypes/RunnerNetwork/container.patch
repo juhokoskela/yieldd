@@ -2,30 +2,7 @@ diff --git a/Package.swift b/Package.swift
 index 047651db..f396d7b9 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -73,6 +73,22 @@ let package = Package(
-         .package(url: "https://github.com/jpsim/Yams.git", from: "6.2.1"),
-     ],
-     targets: [
-+        .testTarget(
-+            name: "YielddNetworkPrototypeTests",
-+            dependencies: ["ContainerRuntimeLinuxServer"],
-+            path: "Tests/YielddNetworkPrototypeTests"
-+        ),
-+        .executableTarget(
-+            name: "yieldd-linux-network-probe",
-+            dependencies: [
-+                "ContainerRuntimeLinuxServer", "ContainerRuntimeClient", "ContainerResource", "ContainerXPC",
-+                .product(name: "Containerization", package: "containerization"),
-+                .product(name: "ContainerizationOCI", package: "containerization"),
-+                .product(name: "Logging", package: "swift-log"),
-+                .product(name: "NIO", package: "swift-nio"),
-+            ],
-+            path: "Sources/YielddNetworkProbe"
-+        ),
-         .executableTarget(
-             name: "container",
-             dependencies: [
-@@ -310,6 +326,7 @@ let package = Package(
+@@ -310,6 +310,7 @@ let package = Package(
                  "ContainerAPIClient",
                  "ContainerPersistence",
                  "ContainerTestSupport",

@@ -1,5 +1,4 @@
 import ArgumentParser
-import Darwin
 import Foundation
 import OSLog
 
@@ -10,29 +9,16 @@ struct AgentCommand: ParsableCommand {
         commandName: "agent",
         abstract: "Manage the installed local agent.",
         subcommands: [
-            AgentInstallCommand.self,
-            AgentStatusCommand.self,
-            AgentPauseCommand.self,
-            AgentReclaimCommand.self,
-            AgentResumeCommand.self,
-            AgentMeetingModeCommand.self,
-            AgentAbortJobCommand.self,
-            AgentBatteryCommand.self,
-            AgentDrainCommand.self,
-            AgentUninstallCommand.self,
-            AgentRunCommand.self,
+            AgentInstallCommand.self, AgentStatusCommand.self, AgentPauseCommand.self, AgentReclaimCommand.self,
+            AgentResumeCommand.self, AgentMeetingModeCommand.self, AgentAbortJobCommand.self,
+            AgentBatteryCommand.self, AgentDrainCommand.self, AgentUninstallCommand.self, AgentRunCommand.self,
         ]
     )
 }
 
 struct AgentStatusCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(
-        commandName: "status",
-        abstract: "Show local agent registration, configuration, and active runners."
-    )
-
-    @Flag(name: .long, help: "Print a versioned JSON report for the connected agent.")
-    var json = false
+    static let configuration = CommandConfiguration(commandName: "status", abstract: "Show local agent registration, configuration, and active runners.")
+    @Flag(name: .long, help: "Print a versioned JSON report for the connected agent.") var json = false
 
     mutating func run() throws {
         let report = try connectedAgentStatus(registration: AgentRegistrationState(localAgentService().status()),
@@ -49,23 +35,16 @@ struct AgentStatusCommand: ParsableCommand {
 }
 
 struct AgentUninstallCommand: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
-        commandName: "uninstall",
-        abstract: "Disable the local agent and remove its configuration."
-    )
+    static let configuration = CommandConfiguration(commandName: "uninstall", abstract: "Disable the local agent and remove its configuration.")
 
     mutating func run() async throws {
         let service = try localAgentService()
         if service.status() == .notFound {
-            writeToStandardError(
-                "Warning: macOS could not resolve the local agent registration; attempting cleanup anyway.\n"
-            )
+            writeToStandardError("Warning: macOS could not resolve the local agent registration; attempting cleanup anyway.\n")
         }
-
         let store = try ConnectedAgentStore(directory: yielddApplicationSupportDirectory())
-        try await uninstallConnectedAgent(store: store, credentials: .keychain, service: service) { configuration, token in
-            try recoverConnectedAgent(configuration: configuration, token: token, directory: store.directory,
-                stop: RunnerPoolStop.monitoringSignals())
+        try await uninstallConnectedAgent(store: store, credentials: .keychain, service: service) { config, token in
+            try recoverConnectedAgent(configuration: config, token: token, directory: store.directory, stop: RunnerPoolStop.monitoringSignals())
         }
         print("Agent unregistered and configuration removed.")
     }
@@ -73,12 +52,7 @@ struct AgentUninstallCommand: AsyncParsableCommand {
 
 struct AgentRunCommand: ParsableCommand {
     static let shutdownTimeout: TimeInterval = 50
-
-    static let configuration = CommandConfiguration(
-        commandName: "run",
-        abstract: "Run the configured local agent.",
-        shouldDisplay: false
-    )
+    static let configuration = CommandConfiguration(commandName: "run", abstract: "Run the configured local agent.", shouldDisplay: false)
 
     mutating func run() throws {
         defer { agentLogger.notice("Stopping yieldd.") }
@@ -93,18 +67,14 @@ struct AgentRunCommand: ParsableCommand {
             endpoint.start()
             defer { endpoint.stop() }
             try runConnectedService(server: connected.server, deviceID: connected.deviceID,
-                loadToken: {
-                    try prepareConnectedAgentKeychain()
-                    return try ConnectedAgentCredentials.keychain.load(connected.credentialAccount)
-                },
+                loadToken: { try prepareConnectedAgentKeychain(); return try ConnectedAgentCredentials.keychain.load(connected.credentialAccount) },
                 platforms: connected.platforms, template: connected.template, stop: stop, stateDirectory: store.directory,
                 resolveContainer: connected.resolveContainer, output: .agentLog, control: control)
         } catch where isCancellation(error) {
             return
         } catch {
-            if let stateDirectory, FileManager.default.fileExists(atPath: ConnectedAgentStore(directory: stateDirectory).file.path) {
-                // Diagnostic history is best effort and never changes recovery obligations.
-                try? AgentFailureStore(directory: stateDirectory).save(AgentReportedError(message: describeError(error)))
+            if let dir = stateDirectory, FileManager.default.fileExists(atPath: ConnectedAgentStore(directory: dir).file.path) {
+                try? AgentFailureStore(directory: dir).save(AgentReportedError(message: describeError(error)))
             }
             agentLogger.error("Local agent failed: \(describeError(error), privacy: .public)")
             throw error
@@ -136,8 +106,7 @@ struct AgentMeetingModeCommand: ParsableCommand {
 
     func run() throws {
         try requireInstalledConnectedAgent()
-        let request = AgentControlRequest(action: "meeting-mode", durationSeconds: minutes.map { Double($0) * 60 },
-                                         enabled: mode == .on, cpus: cpus)
+        let request = AgentControlRequest(action: "meeting-mode", durationSeconds: minutes.map { Double($0) * 60 }, enabled: mode == .on, cpus: cpus)
         print(try requestAgentControl(request.encodedCommand()).meetingModeSummary)
     }
 }
@@ -149,8 +118,7 @@ struct AgentAbortJobCommand: ParsableCommand {
 
     func run() throws {
         try requireInstalledConnectedAgent()
-        let request = AgentControlRequest(action: "abort-job", worker: worker, runner: runner)
-        _ = try requestAgentControl(request.encodedCommand())
+        _ = try requestAgentControl(AgentControlRequest(action: "abort-job", worker: worker, runner: runner).encodedCommand())
         print("Stop requested for \(runner) on \(worker).")
     }
 }

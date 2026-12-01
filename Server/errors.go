@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
+	"time"
 )
 
 var runnerStillBusy = errors.New("runner is still busy; cleanup obligation retained")
 
-func transientFailure(err error) bool {
-	return !isJournalWrite(err) && allCauses(err, transientCause)
-}
+func transientFailure(err error) bool { return !isJournalWrite(err) && allCauses(err, transientCause) }
 
 func transientCause(err error) bool {
 	if err == context.DeadlineExceeded || err == io.EOF || err == runnerStillBusy {
@@ -68,38 +68,104 @@ type sdkError struct {
 func (e *sdkError) Error() string {
 	return fmt.Sprintf("Scale Set API %s failed: %s (response details withheld)", e.operation, failureKind(e.cause))
 }
+func (e *sdkError) Unwrap() error { return e.cause }
 
 func failureKind(err error) string {
 	var syntax *json.SyntaxError
 	var shape *json.UnmarshalTypeError
 	var network net.Error
-	if errors.Is(err, context.Canceled) {
+	switch {
+	case errors.Is(err, context.Canceled):
 		return "request canceled"
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	case errors.Is(err, context.DeadlineExceeded):
 		return "request timed out"
-	}
-	if errors.As(err, &network) {
+	case errors.As(err, &network):
 		if network.Timeout() {
 			return "request timed out"
 		}
 		return "request did not complete"
-	}
-	if errors.Is(err, io.EOF) {
+	case errors.Is(err, io.EOF):
 		return "empty response"
-	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "incomplete response"
-	}
-	if errors.As(err, &syntax) || errors.As(err, &shape) {
+	case errors.As(err, &syntax) || errors.As(err, &shape):
 		return "invalid response"
+	default:
+		return "unclassified error"
 	}
-	return "unclassified error"
 }
-func (e *sdkError) Unwrap() error { return e.cause }
 
-// Coordinator callback failures must not be retried as SDK listener failures.
 type callbackError struct{ cause error }
 
 func (e *callbackError) Error() string { return e.cause.Error() }
 func (e *callbackError) Unwrap() error { return e.cause }
+
+type temporaryStatusError struct{ cause error }
+
+func (e *temporaryStatusError) Error() string { return e.cause.Error() }
+func (e *temporaryStatusError) Unwrap() error { return e.cause }
+
+func identityMismatch(l *lease, run *workflowRun) error {
+	var observed workflowRun
+	if run != nil {
+		observed = *run
+	}
+	status := "unexpected"
+	switch observed.Status {
+	case "":
+		status = "missing"
+	case "queued", "requested", "waiting", "pending", "in_progress", "completed", "action_required":
+		status = observed.Status
+	}
+	// Only echo titles matching our own bootstrap pattern so unrelated workflow titles cannot leak arbitrary input or credentials.
+	title := "unexpected"
+	if observed.DisplayTitle == "" {
+		title = "missing"
+	} else if runner, ok := strings.CutPrefix(observed.DisplayTitle, "Bootstrap "); ok && runnerNamePattern.MatchString(runner) {
+		title = observed.DisplayTitle
+	}
+	return fmt.Errorf("%w: runner=%s expected_run=%d observed_run=%d status=%s title=%s", bootstrapIdentityMismatch, l.Name, l.RunID, observed.ID, status, title)
+}
+
+func statusReadError(err error) error {
+	if !errors.Is(err, context.Canceled) && !isJournalWrite(err) && allCauses(err, func(cause error) bool {
+		return transientCause(cause) || cause == io.ErrUnexpectedEOF
+	}) {
+		return &temporaryStatusError{err}
+	}
+	return err
+}
+
+func retryableBootstrapVerification(err error) bool {
+	return !isJournalWrite(err) && allCauses(err, func(err error) bool {
+		_, temporary := err.(*temporaryStatusError)
+		return err == bootstrapIdentityMismatch || temporary
+	})
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func nextBackoff(previous, base, maximum time.Duration) time.Duration {
+	return min(max(base, previous*2), maximum)
+}
+
+func decodeStrictJSON(r io.Reader, dst any) (trailing bool, err error) {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return false, err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return true, errors.New("unexpected trailing JSON data")
+	}
+	return false, nil
+}

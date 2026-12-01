@@ -1,196 +1,131 @@
 import Foundation
-import Testing
 import Synchronization
+import Testing
 @testable import Yieldd
 
 @Test
 func liveStatusKeepsCleanupActiveAfterMachineCapacityIsReleased() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let control = ConnectedAgentControl(directory: directory)
-    let memory = RunnerMemoryAdmission(physicalMemoryBytes: 16 * 1_024 * 1_024 * 1_024, readMemoryPressure: { .normal })
-    control.configure(workers: [ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/container")), slot: 0)], memory: memory)
-    control.markReady()
+    let fx = try AgentControlFixture(ready: false)
+    let memory = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { .normal })
+    fx.control.configure(workers: [ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/container")), slot: 0)], memory: memory)
+    fx.control.markReady()
     let reservation = try #require(try memory.tryAcquire(reserving: RunnerPlatform.linux.memoryReservationBytes))
-    let offer = try ConnectedOffer(owner: "01234567-89ab-4def-8123-456789abcdef",
-        runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo", platform: "linux", architecture: "arm64")
-    #expect(control.beginAssignment(worker: "linux-0", offer: offer))
-    control.connection(worker: "linux-0", state: .connected, error: nil)
-    control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: offer.runner)))
-    #expect(control.snapshot.workers.first?.phase == .running)
-    #expect(control.snapshot.workers.first?.lastContactAt != nil)
-    #expect(control.snapshot.memory?.reservedBytes == reservation.bytes)
-    _ = try control.request("pause")
+    let offer = testOffer()
+    #expect(fx.control.beginAssignment(worker: "linux-0", offer: offer))
+    fx.control.connection(worker: "linux-0", state: .connected, error: nil)
+    fx.control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: offer.runner)))
+    #expect(fx.control.snapshot.workers.first?.phase == .running && fx.control.snapshot.workers.first?.lastContactAt != nil
+        && fx.control.snapshot.memory?.reservedBytes == reservation.bytes)
+    _ = try fx.control.request("pause")
     memory.release(reservation)
-    control.session(worker: "linux-0", state: .capacityReleased(RunnerID(value: offer.runner)))
-    let cleaning = control.snapshot
-    #expect(cleaning.memory?.reservedBytes == 0)
-    #expect(cleaning.activeAssignments == 1 && !cleaning.drained)
-    #expect(cleaning.workers.first?.phase == .cleaningUp)
-    #expect(cleaning.workers.first?.repository == "owner/repo")
-    control.finishAssignment(worker: "linux-0")
-    let complete = control.snapshot
+    fx.control.session(worker: "linux-0", state: .capacityReleased(RunnerID(value: offer.runner)))
+    let cleaning = fx.control.snapshot
+    #expect(cleaning.memory?.reservedBytes == 0 && cleaning.activeAssignments == 1 && !cleaning.drained
+        && cleaning.workers.first?.phase == .cleaningUp && cleaning.workers.first?.repository == "owner/repo")
+    fx.control.finishAssignment(worker: "linux-0")
+    let complete = fx.control.snapshot
     #expect(complete.drained && complete.workers.first?.runner == nil)
-    let decoded = try JSONDecoder().decode(AgentControlSnapshot.self, from: JSONEncoder().encode(complete))
-    #expect(decoded == complete)
+    #expect(try JSONDecoder().decode(AgentControlSnapshot.self, from: JSONEncoder().encode(complete)) == complete)
 }
 
 @Test
-func liveStatusReportsRecoveryAndRetainsTheLastErrorAfterReconnect() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let control = ConnectedAgentControl(directory: directory)
-    let offer = try ConnectedOffer(owner: "01234567-89ab-4def-8123-456789abcdef",
-        runner: "yieldd-bootstrap-01234567-89ab-4def-8123-456789abcdef", repository: "owner/repo", platform: "linux", architecture: "arm64")
-    control.recovering([ConnectedLease(server: "https://coordinator.example", deviceID: offer.owner, offer: offer)])
-    #expect(control.snapshot.phase == .recovering && !control.snapshot.ready)
-    #expect(control.snapshot.activeAssignments == 1)
-    #expect(control.snapshot.workers.first?.phase == .recovering)
-    control.connection(worker: "linux-0", state: .retrying, error: "Coordinator unavailable")
-    let errorDate = control.snapshot.lastError?.occurredAt
-    control.connection(worker: "linux-0", state: .connected, error: nil)
-    #expect(control.snapshot.lastError?.occurredAt == errorDate)
-    #expect(control.snapshot.workers.first?.connection == .connected)
-    control.stopping()
-    #expect(control.snapshot.phase == .stopping && !control.snapshot.ready)
-}
+func liveStatusReportsRecoveryStoppingAndRetainsLastErrorAfterReconnect() throws {
+    let fx = try AgentControlFixture(ready: false), offer = testOffer()
+    fx.control.recovering([ConnectedLease(server: "https://coordinator.example", deviceID: offer.owner, offer: offer)])
+    #expect(fx.control.snapshot.phase == .recovering && !fx.control.snapshot.ready
+        && fx.control.snapshot.activeAssignments == 1 && fx.control.snapshot.workers.first?.phase == .recovering)
+    fx.control.connection(worker: "linux-0", state: .retrying, error: "Coordinator unavailable")
+    let errorDate = fx.control.snapshot.lastError?.occurredAt
+    fx.control.connection(worker: "linux-0", state: .connected, error: nil)
+    #expect(fx.control.snapshot.lastError?.occurredAt == errorDate && fx.control.snapshot.workers.first?.connection == .connected)
+    fx.control.stopping()
+    #expect(fx.control.snapshot.phase == .stopping && !fx.control.snapshot.ready)
 
-@Test
-func unavailableServiceReportsHistoryWithoutPresentingItAsLiveHealth() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let failure = AgentReportedError(message: "Saved token is unavailable")
-    try AgentFailureStore(directory: directory).save(failure)
-    let report = connectedAgentStatus(registration: .enabled, directory: directory, request: { throw AgentControlError.unavailable })
-    #expect(report.live == nil)
-    #expect(report.lastFailure == failure)
-    #expect(report.unavailableReason != nil)
-    #expect(ConnectedAgentControl(directory: directory).snapshot.lastError == nil)
-    #expect(renderAgentStatus(report).contains("Last recorded failure"))
-    let data = try JSONEncoder().encode(report)
-    let value = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-    #expect(value["version"] as? Int == 1)
-    #expect(value["live"] == nil)
-    let attributes = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("connected-agent-error.json").path)
-    #expect(attributes[.posixPermissions] as? Int == 0o600)
-}
-
-@Test
-func damagedDiagnosticHistoryDoesNotBlockLiveStatusOrAgentStartup() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    try writePrivateRunnerFile(Data("damaged".utf8), to: directory.appendingPathComponent("connected-agent-error.json"))
-    let control = ConnectedAgentControl(directory: directory)
-    control.markReady()
-    let report = connectedAgentStatus(registration: .enabled, directory: directory, request: { control.snapshot })
-    #expect(report.live?.ready == true)
-    #expect(report.lastFailure == nil)
-}
-
-private func liveStatusDirectory() throws -> URL {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("agent-status-\(UUID().uuidString)")
-    _ = try RunnerLeaseStore(directory: directory)
-    return directory
-}
-
-@Test
-func stopRequestReportsStoppingBeforeAssignmentCleanupFinishes() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let control = ConnectedAgentControl(directory: directory)
-    control.markReady()
-    #expect(control.beginAssignment(worker: "linux-0", offer: controlOffer(.linux, slot: 0)))
-    let stop = RunnerPoolStop(shutdownTimeout: 50, onStop: control.stopping)
+    let fx2 = try AgentControlFixture()
+    #expect(fx2.control.beginAssignment(worker: "linux-0", offer: testOffer()))
+    let stop = RunnerPoolStop(shutdownTimeout: 50, onStop: fx2.control.stopping)
     stop.request()
     #expect(stop.executionDeadline() != nil)
     #expect(throws: CancellationError.self) { try stop.check() }
-    control.markReady()
-    control.recovering([])
-    let stopping = control.snapshot
-    #expect(stopping.phase == .stopping && !stopping.ready)
-    #expect(stopping.activeAssignments == 1 && !stopping.drained)
-    control.finishAssignment(worker: "linux-0")
-    #expect(control.snapshot.activeAssignments == 0)
+    fx2.control.markReady(); fx2.control.recovering([])
+    let stopping = fx2.control.snapshot
+    #expect(stopping.phase == .stopping && !stopping.ready && stopping.activeAssignments == 1 && !stopping.drained)
+    fx2.control.finishAssignment(worker: "linux-0")
+    #expect(fx2.control.snapshot.activeAssignments == 0)
 }
 
 @Test
-func unavailableStatusIncludesConfiguredIdentityAndUninstallClearsDiagnosticHistory() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let store = ConnectedAgentStore(directory: directory)
-    let configuration = ConnectedAgentConfiguration(server: URL(string: "https://coordinator.example/")!,
-        deviceID: "01234567-89ab-4def-8123-456789abcdef", platforms: [.macOS],
-        template: URL(fileURLWithPath: "/template.bundle"), container: nil)
-    try store.save(configuration)
-    try AgentFailureStore(directory: directory).save(AgentReportedError(message: "old failure"))
-    let report = connectedAgentStatus(registration: .notRegistered, directory: directory, request: { throw AgentControlError.unavailable })
-    #expect(report.configuration == configuration && report.live == nil)
-    #expect(renderAgentStatus(report).contains(configuration.deviceID))
+func unavailableDamagedUnenrolledAndMeetingModeStatusReporting() throws {
+    let t1 = try TempDirectory(prefix: "status-1"); _ = try RunnerLeaseStore(directory: t1.url)
+    let failure = AgentReportedError(message: "Saved token is unavailable")
+    try AgentFailureStore(directory: t1.url).save(failure)
+    let r1 = connectedAgentStatus(registration: .enabled, directory: t1.url, request: { throw AgentControlError.unavailable })
+    #expect(r1.live == nil && r1.lastFailure == failure && r1.unavailableReason != nil
+        && ConnectedAgentControl(directory: t1.url).snapshot.lastError == nil
+        && renderAgentStatus(r1).contains("Last recorded failure"))
+    let json = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(r1)) as? [String: Any])
+    try #expect(json["version"] as? Int == 1 && json["live"] == nil && permissions(of: t1.child("connected-agent-error.json")) == 0o600)
+
+    let t2 = try TempDirectory(prefix: "status-2"); _ = try RunnerLeaseStore(directory: t2.url)
+    try writePrivateRunnerFile(Data("damaged".utf8), to: t2.child("connected-agent-error.json"))
+    let ctl2 = ConnectedAgentControl(directory: t2.url); ctl2.markReady()
+    let r2 = connectedAgentStatus(registration: .enabled, directory: t2.url, request: { ctl2.snapshot })
+    #expect(r2.live?.ready == true && r2.lastFailure == nil)
+
+    let t3 = try TempDirectory(prefix: "status-3"); _ = try RunnerLeaseStore(directory: t3.url)
+    let store = ConnectedAgentStore(directory: t3.url)
+    let cfg = ConnectedAgentConfiguration(server: URL(string: "https://coordinator.example/")!,
+        deviceID: testOwnerUUID, platforms: [.macOS], template: URL(fileURLWithPath: "/template.bundle"), container: nil)
+    try store.save(cfg); try AgentFailureStore(directory: t3.url).save(AgentReportedError(message: "old failure"))
+    let r3 = connectedAgentStatus(registration: .notRegistered, directory: t3.url, request: { throw AgentControlError.unavailable })
+    #expect(r3.configuration == cfg && r3.live == nil && renderAgentStatus(r3).contains(cfg.deviceID))
     try store.remove()
-    #expect(try AgentFailureStore(directory: directory).load() == nil)
-}
+    #expect(try AgentFailureStore(directory: t3.url).load() == nil)
 
-@Test
-func unenrolledMacReportsRegistrationWithoutContactingXPC() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let report = connectedAgentStatus(registration: .notRegistered, directory: directory) {
-        Issue.record("Unenrolled Mac attempted XPC")
-        throw AgentControlError.unavailable
-    }
-    #expect(report.configuration == nil && report.live == nil && report.unavailableReason == nil)
-    #expect(renderAgentStatus(report) == "Agent is not enrolled.")
+    let t4 = try TempDirectory(prefix: "status-4"); _ = try RunnerLeaseStore(directory: t4.url)
+    let r4 = connectedAgentStatus(registration: .notRegistered, directory: t4.url) { Issue.record("Unenrolled Mac attempted XPC"); throw AgentControlError.unavailable }
+    #expect(r4.configuration == nil && r4.live == nil && r4.unavailableReason == nil && renderAgentStatus(r4) == "Agent is not enrolled.")
+
+    let fx5 = try AgentControlFixture(ready: false)
+    _ = try fx5.control.request("pause")
+    let on = try fx5.meetingMode(enabled: true, cpus: 2, duration: 600)
+    #expect(on.paused && on.meetingModeSummary.contains("target 2 vCPUs") && on.meetingModeSummary.contains("until"))
+    let off = try fx5.meetingMode(enabled: false)
+    #expect(off.paused && off.meetingModeSummary == "Meeting Mode is off.")
 }
 
 @Test
 func transientACDischargeResetsOnRecoveryOrMissingSamples() {
-    let discharge = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: true)
-    let recovered = HostPowerStatus(source: .ac, batteryPercent: 75, lowPowerMode: false, drainingOnAC: false)
-    var observation = ACDischargeObservation()
-    #expect(!observation.observe(discharge, at: 0).drainingOnAC)
-    #expect(!observation.observe(discharge, at: 10).drainingOnAC)
-    #expect(observation.observe(discharge, at: 20).drainingOnAC)
-    #expect(!observation.observe(recovered, at: 21).drainingOnAC)
-    #expect(!observation.observe(discharge, at: 22).drainingOnAC)
-    #expect(!observation.observe(.unknown, at: 23).drainingOnAC)
-    #expect(!observation.observe(discharge, at: 50).drainingOnAC)
-    #expect(!observation.observe(discharge, at: 100).drainingOnAC)
+    let drain = hostPower(.ac, percent: 75, drainingOnAC: true), ok = hostPower(.ac, percent: 75)
+    var obs = ACDischargeObservation()
+    #expect(!obs.observe(drain, at: 0).drainingOnAC && !obs.observe(drain, at: 10).drainingOnAC && obs.observe(drain, at: 20).drainingOnAC)
+    #expect(!obs.observe(ok, at: 21).drainingOnAC && !obs.observe(drain, at: 22).drainingOnAC && !obs.observe(.unknown, at: 23).drainingOnAC)
+    #expect(!obs.observe(drain, at: 50).drainingOnAC && !obs.observe(drain, at: 100).drainingOnAC)
 }
 
 @Test(arguments: [75, nil] as [Int?])
 func dischargeSamplingPublishesWithoutStatusPolls(percent: Int?) throws {
-    let now = Mutex<TimeInterval>(0)
-    let draining = Mutex(percent == nil)
-    let sampledDrain = DispatchSemaphore(value: 0)
-    let changed = DispatchSemaphore(value: 0)
-    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02,
-        currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() },
-        readStatus: {
-            let active = draining.withLock { $0 }
-            if active { sampledDrain.signal() }
-            return HostPowerStatus(source: .ac, batteryPercent: percent, lowPowerMode: false, drainingOnAC: active)
-        })
+    let now = Mutex<TimeInterval>(0), draining = Mutex(percent == nil)
+    let sampled = DispatchSemaphore(value: 0), changed = DispatchSemaphore(value: 0)
+    let source = AgentPowerSource(notifications: [], refreshTTL: 0.02, currentTime: { now.withLock { $0 } }, onStatusChange: { changed.signal() }, readStatus: {
+        let active = draining.withLock { $0 }; if active { sampled.signal() }
+        return hostPower(.ac, percent: percent, drainingOnAC: active)
+    })
     draining.withLock { $0 = true }
-    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
-    try #require(sampledDrain.wait(timeout: .now() + 2) == .success)
+    try #require(sampled.wait(timeout: .now() + 2) == .success && sampled.wait(timeout: .now() + 2) == .success)
     now.withLock { $0 = 20 }
-    #expect(changed.wait(timeout: .now() + 2) == .success)
-    #expect(source.status().drainingOnAC)
-    #expect(changed.wait(timeout: .now() + 0.05) == .timedOut)
+    #expect(changed.wait(timeout: .now() + 2) == .success && source.status().drainingOnAC && changed.wait(timeout: .now() + 0.05) == .timedOut)
 }
 
-
 @Test
-func meetingModeConfirmationSurvivesManualPause() throws {
-    let directory = try liveStatusDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let control = ConnectedAgentControl(directory: directory)
-    _ = try control.request("pause")
-    let enabled = try control.request(try AgentControlRequest(action: "meeting-mode", durationSeconds: 600, enabled: true, cpus: 2).encodedCommand())
-    #expect(enabled.paused)
-    #expect(enabled.meetingModeSummary.contains("target 2 vCPUs"))
-    #expect(enabled.meetingModeSummary.contains("until"))
-    let disabled = try control.request(try AgentControlRequest(action: "meeting-mode", enabled: false).encodedCommand())
-    #expect(disabled.paused)
-    #expect(disabled.meetingModeSummary == "Meeting Mode is off.")
+func connectedAgentStatusReadsFailureHistoryAfterRequest() throws {
+    let dir = try TempDirectory(prefix: "status-order")
+    _ = try RunnerLeaseStore(directory: dir.url)
+    let lateFailure = AgentReportedError(message: "Recorded during probe")
+    let report = connectedAgentStatus(registration: .enabled, directory: dir.url, request: {
+        try AgentFailureStore(directory: dir.url).save(lateFailure)
+        throw AgentControlError.unavailable
+    })
+    #expect(report.live == nil)
+    #expect(report.lastFailure == lateFailure)
 }

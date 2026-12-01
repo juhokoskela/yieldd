@@ -1,99 +1,29 @@
 # Server-client architecture
 
-Unattended execution requires the coordinator. It listens for GitHub demand by repository and platform, prefers connected Macs, and provisions hosted fallback where configured. Each Mac can connect in the foreground or through its login agent. See the [coordinator runbook](Server/README.md) and [Mac setup guide](Docs/connected-mac-prototype.md).
+The Go coordinator listens for GitHub Scale Set demand per repository and platform, prefers connected Macs, and dispatches hosted fallback where configured. Macs connect in the foreground or via the login agent. See [Server/README.md](Server/README.md) and [Docs/connected-mac-prototype.md](Docs/connected-mac-prototype.md).
 
 ## Responsibilities
 
-GitHub remains the source of truth for workflow jobs and their state. The server decides where eligible jobs should run, while each Mac owns its local runner machines and cleanup.
+GitHub remains the source of truth for workflow jobs. The server decides placement; each Mac owns local machines and cleanup.
 
-The server should:
-
-- Listen to GitHub Scale Set demand and job lifecycle events.
-- Enforce repository access rules.
-- Track connected Macs and their available runner slots.
-- Reserve capacity and issue runner provisioning offers.
-- Reassign expired offers and choose the configured hosted fallback.
-- Request just-in-time runner configuration from GitHub.
-
-The Mac client should:
-
-- Report availability and capacity.
-- Accept or reject short-lived assignments.
-- Create the runner machine, execute one job, and clean it up.
-- Preserve enough local state to recover after a crash or reboot.
-
-The server sends declarative provisioning offers, never arbitrary shell commands. An offer identifies the repository, scale set, runner configuration, resource shape, and expiry. It does not bind the runner to an individual GitHub job. GitHub sends the actual workflow to an eligible idle runner.
+- **Server**: Listen to Scale Set demand/job events via [actions/scaleset](https://github.com/actions/scaleset/tree/v0.4.0), enforce repository policy, track Mac slot availability, issue expiring declarative offers (never shell commands), request JIT runner config from GitHub, reconcile expired offers and hosted fallback.
+- **Mac client**: Hold an outbound authenticated HTTPS long poll on TCP 443 (no inbound ports; disconnect expires availability), accept/decline offers, run one ephemeral guest per assignment, and persist local recovery journals.
 
 ## Repository authorization
 
-The intended authorization boundary is a GitHub App installation. The first coordinator prototype instead uses a server-only `GH_TOKEN` and one explicitly configured repository. App enrollment remains future work. The app may eventually have access to selected repositories or every repository in an account or organization.
+Intended authorization is a GitHub App installation (selected repositories or all installation-accessible repositories); the current coordinator uses a server-only `GH_TOKEN` and explicit `--repositories`. Repository policy and broad GitHub credentials stay on the server; Macs only receive single-assignment JIT configurations.
 
-Within that boundary, the user chooses one of two policies:
+## Assignment flow & queue semantics
 
-- Selected repositories: only an explicit allowlist may use `yieldd`.
-- All repositories: every repository currently accessible to that GitHub App installation may use `yieldd`.
+1. Scale Set listener acquires demand and reports assigned-job count.
+2. Coordinator compares demand with active leases and offers an available Mac slot, or dispatches hosted fallback (`yieldd-infra` bootstrap workflow with per-bootstrap secret and explicit user-configured runner label — never a `yieldd` label) if no slot is available or an unaccepted offer expires.
+3. Mac accepts before the 5s deadline, receives one-time JIT config, boots the guest, and runs one job directly against GitHub.
+4. Mac destroys the guest, acknowledges cleanup, and re-advertises the slot; GitHub events and reconciliation confirm final state.
 
-"All repositories" never means every public repository on GitHub. If the GitHub App installation itself is restricted, it means all repositories within that restricted set.
-
-Repository policy belongs on the server. Connected Macs should not carry the authoritative repository list or broad GitHub credentials. This lets the server manage one queue across several Macs and update repository access without reconfiguring every client.
-
-## Client connection
-
-The Mac initiates all network traffic. It holds an authenticated HTTPS long-poll request to a fixed server hostname over TCP port 443. The server answers that request when an assignment is available, and the client reconnects after a response or timeout.
-
-This requires no inbound port, local firewall exception, port forwarding, or peer-to-peer connection. HTTPS long polling is the first choice because it works through more corporate proxies than WebSocket upgrades. A persistent WebSocket is unnecessary for the initial protocol.
-
-The active request also acts as an availability signal. If the Mac sleeps, loses its network connection, or exits, its connection disappears and its server-side availability lease expires. The server must not assume that it can wake a Mac.
-
-## Assignment flow
-
-1. The Scale Set listener acquires available demand and reports the assigned-job count.
-2. The server compares that demand with recorded provisioning and running capacity within its repository policy.
-3. The scheduler chooses an online Mac with an available slot and creates an expiring provisioning offer.
-4. The Mac accepts before the offer's deadline. A rejected or expired offer releases the reservation.
-5. The server requests an encoded just-in-time runner configuration from GitHub and gives it to the assigned Mac.
-6. The Mac creates the guest machine and starts the runner with that configuration.
-7. The runner connects directly to GitHub, receives the workflow, and reports logs and job status to GitHub.
-8. The Mac cleans up the runner and machine, then reports the slot available again.
-9. GitHub events and periodic reconciliation confirm the final job state.
-
-The server should hold the GitHub App credentials. The Mac receives only the assignment-specific runner configuration and never the app private key or a long-lived GitHub token.
-
-The server uses the official [Runner Scale Set Client](https://github.com/actions/scaleset/tree/v0.4.0) for long polling and scale-set JIT configuration. The single-slot prototype offers work to its configured Mac when an authenticated availability poll is fresh, otherwise it uses the configured fallback. Expired unaccepted offers can fall back; issued credentials require confirmed local cleanup before that reservation is released.
-
-## Queue semantics
-
-GitHub owns job assignment. The server persists provisioning identities and cleanup obligations, not a second queue of workflow commands. Job lifecycle events aid reconciliation; they are not a promise that a particular runner will receive a particular job.
-
-At minimum, the scheduler must enforce:
-
-- One active provisioning owner for each reserved unit of capacity.
-- One job for each available runner slot.
-- Repository authorization before every assignment.
-- Expiring offers and reservations.
-- A bounded wait before hosted fallback.
-
-Fairness, priorities, per-repository concurrency limits, and separate device pools can be added after the basic queue has real usage data.
-
-## Hosted fallback
-
-An unavailable Mac must not leave a job waiting for GitHub's self-hosted-runner timeout. The server should choose the hosted backend when no eligible Mac is online, all slots remain busy past the configured wait, or repeated assignments fail.
-
-GitHub does not treat `runs-on: yieldd` as an automatic alternative to a hosted runner. The intended interface keeps that selector unchanged: yieldd supplies compute behind it instead of rewriting the queued job's target.
-
-The label-based fallback dispatches a bootstrap workflow in `yieldd-infra` on a user-configured runner target. That job starts an ephemeral yieldd listener on the provided machine, which can receive the original queued workload. Application repositories need no routing actions or bootstrap workflows. The fallback label has no default and may target GitHub-hosted compute or another provider that permits this arrangement.
-
-Manual repository-JIT experiments established happy-path cross-repository execution on Ubuntu, plus same-repository failure, cancellation, and no-pickup behavior. Live coordinator tests subsequently confirmed automatic hosted execution, restart reconciliation, and workload failure with cleanup. The coordinator records intent before side effects, uses per-bootstrap secrets, bounds provisioning, and reconciles registrations and bootstrap runs. Missing pickup acknowledgement must never trigger replacement execution without reconciling the original attempt.
-
-## Mac operation
-
-The coordinator owns unattended scheduling. The foreground client and login agent run the same connected service. After enrollment, a trusted workflow can verify local job pickup through the coordinator.
+Invariants: one provisioning owner per capacity unit, one job per slot, repository authorization before every assignment, expiring offers/reservations, bounded wait before fallback, and durable intent before every external side effect. Missing pickup never triggers replacement without reconciling the original attempt.
 
 ## Open questions
 
-- How should device enrollment and credential rotation work?
-- How should a lost Mac's provisioning and GitHub runner state be reconciled before fallback?
-- Which fairness and admission controls are needed beyond one repository and one runner?
-- How much status and diagnostic data should Macs report to the server?
-
-The current connected slice uses one manually provisioned device token and retains ambiguous local execution until the Mac reconnects and confirms cleanup. Device enrollment, automatic remediation for permanently lost Macs, and multi-device scheduling are not implemented.
+- Automated device enrollment and token rotation (currently manual single-device token).
+- Automatic remediation for permanently lost Macs (currently requires explicit operator confirmation).
+- Multi-device scheduling, fairness, and per-repository concurrency limits.

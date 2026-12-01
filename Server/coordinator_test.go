@@ -5,256 +5,61 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/actions/scaleset"
 )
 
-var testConfig = config{Repository: "example/application", Infrastructure: "example/infrastructure", Fallback: `"ubuntu-24.04"`}
-
-type fakeWorld struct {
-	getRunMu                                       sync.Mutex
-	events                                         []string
-	runner                                         *scaleset.RunnerReference
-	run                                            *workflowRun
-	secret                                         string
-	dispatched                                     int
-	fallback                                       string
-	generateErr, dispatchErr, secretErr, deleteErr error
-	busy                                           bool
-	beforeGenerate, beforeDispatch                 func()
-	afterSecret                                    func()
-	cancelErr                                      error
-	beforeCancel                                   func()
-	findCalls, getCalls                            int
-	getErr                                         error
-	assignedJobs                                   int
-	demandErr, lookupErr                           error
-	demandCalls                                    int
-}
-
-func (f *fakeWorld) GetRunnerScaleSetByID(_ context.Context, id int) (*scaleset.RunnerScaleSet, error) {
-	f.demandCalls++
-	return &scaleset.RunnerScaleSet{ID: id, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: f.assignedJobs}}, f.demandErr
-}
-
-func (f *fakeWorld) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, id int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
-	f.events = append(f.events, "register")
-	if f.beforeGenerate != nil {
-		f.beforeGenerate()
-	}
-	if f.generateErr != nil {
-		return nil, f.generateErr
-	}
-	f.runner = &scaleset.RunnerReference{ID: 7, Name: s.Name, RunnerScaleSetID: id}
-	return &scaleset.RunnerScaleSetJitRunnerConfig{Runner: f.runner, EncodedJITConfig: "private-jit"}, nil
-}
-func (f *fakeWorld) GetRunnerByName(context.Context, string) (*scaleset.RunnerReference, error) {
-	return f.runner, f.lookupErr
-}
-func (f *fakeWorld) RemoveRunner(context.Context, int64) error {
-	f.events = append(f.events, "remove-runner")
-	f.runner = nil
-	return nil
-}
-func (f *fakeWorld) putSecret(_ context.Context, _, value string) error {
-	f.events = append(f.events, "secret")
-	if f.secretErr != nil {
-		return f.secretErr
-	}
-	f.secret = value
-	if f.afterSecret != nil {
-		f.afterSecret()
-	}
-	return nil
-}
-func (f *fakeWorld) deleteSecret(context.Context, string) error {
-	f.events = append(f.events, "remove-secret")
-	if f.deleteErr != nil {
-		return f.deleteErr
-	}
-	f.secret = ""
-	return nil
-}
-func (f *fakeWorld) dispatch(_ context.Context, l *lease, fallback string) (int64, error) {
-	f.fallback = fallback
-	f.events = append(f.events, "dispatch")
-	f.dispatched++
-	if f.beforeDispatch != nil {
-		f.beforeDispatch()
-	}
-	f.run = &workflowRun{ID: 99, Path: ".github/workflows/runner-bootstrap.yml", DisplayTitle: "Bootstrap " + l.Name, Status: "queued"}
-	if f.dispatchErr != nil {
-		return 0, f.dispatchErr
-	}
-	return f.run.ID, nil
-}
-func (f *fakeWorld) findRun(_ context.Context, l *lease) (*workflowRun, error) {
-	f.findCalls++
-	if f.run == nil || f.run.DisplayTitle != "Bootstrap "+l.Name {
-		return nil, nil
-	}
-	if f.run.ID <= 0 {
-		return nil, errors.New("discovered bootstrap has an invalid run ID")
-	}
-	copy := *f.run
-	return &copy, nil
-}
-func (f *fakeWorld) getRun(context.Context, int64) (*workflowRun, error) {
-	f.getRunMu.Lock()
-	defer f.getRunMu.Unlock()
-	f.getCalls++
-	if f.getErr != nil {
-		return nil, f.getErr
-	}
-	if f.run == nil {
-		return nil, nil
-	}
-	copy := *f.run
-	return &copy, nil
-}
-func (f *fakeWorld) cancelRun(context.Context, int64) error {
-	f.events = append(f.events, "cancel")
-	if f.beforeCancel != nil {
-		f.beforeCancel()
-	}
-	return f.cancelErr
-}
-func (f *fakeWorld) runnerBusy(context.Context, string, int) (bool, error) { return f.busy, nil }
-
-func newFixture(t *testing.T) (*coordinator, *fakeWorld, *stateStore) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "state")
-	store, err := openStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-	saved, err := store.load(testConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved.ScaleSetID = 3
-	if err := store.save(saved); err != nil {
-		t.Fatal(err)
-	}
-	world := &fakeWorld{assignedJobs: 1}
-	return &coordinator{state: saved, save: store.save, runners: world, bootstrap: world, device: newDeviceQueue(nil), logger: slog.New(slog.NewTextHandler(io.Discard, nil)), maxFallbackRunners: defaultMaxFallbackRunners}, world, store
-}
-
-func checkJournalOmitsCredential(t *testing.T, c *coordinator, store *stateStore) {
-	t.Helper()
-	save := c.save
-	c.save = func(s *state) error {
-		if err := save(s); err != nil {
-			return err
+func TestCoordinatorCoreLifecycleAndSafety(t *testing.T) {
+	t.Run("persists_before_side_effects_and_bounds_capacity", func(t *testing.T) {
+		c, w, store := newFixture(t)
+		must(t, mustDemand(t, c, 0) == 0 && len(w.events) == 0, "idle provisioned")
+		checkJournalOmitsCredential(t, c, store)
+		w.beforeGenerate = func() {
+			s := mustLoad(t, store, testConfig)
+			must(t, singleLease(s) != nil && singleLease(s).RunnerID == 0, "registration intent not durable")
 		}
-		data, err := store.root.ReadFile("state.json")
-		if err != nil {
-			t.Fatal(err)
+		w.beforeDispatch = func() {
+			s := mustLoad(t, store, testConfig)
+			must(t, singleLease(s).DispatchIntent && singleLease(s).RunnerID == 7, "dispatch intent not durable")
 		}
-		if strings.Contains(string(data), "private-jit") || strings.Contains(string(data), "\"jit\"") {
-			t.Fatal("credential reached the coordinator journal")
-		}
-		return nil
-	}
-}
+		must(t, mustDemand(t, c, 20) == 1 && reflect.DeepEqual(w.events, []string{"register", "secret", "dispatch"}) && w.secret == "private-jit", w.events)
+		demandN(t, c, 3, 20)
+		must(t, w.dispatched == 1 && singleLease(mustLoad(t, store, testConfig)).RunID == 99 && w.findCalls == 0 && w.getCalls == 3, w.dispatched, w.findCalls, w.getCalls)
+	})
 
-func TestDemandPersistsBeforeSideEffectsAndBoundsCapacity(t *testing.T) {
-	c, w, store := newFixture(t)
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 0); err != nil || n != 0 || len(w.events) != 0 {
-		t.Fatalf("idle: %d %v %v", n, err, w.events)
-	}
-	checkJournalOmitsCredential(t, c, store)
-	w.beforeGenerate = func() {
-		s, err := store.load(testConfig)
-		if err != nil || singleLease(s) == nil || singleLease(s).RunnerID != 0 {
-			t.Fatal("registration intent not durable", err)
-		}
-	}
-	w.beforeDispatch = func() {
-		s, err := store.load(testConfig)
-		if err != nil || !singleLease(s).DispatchIntent || singleLease(s).RunnerID != 7 {
-			t.Fatal("dispatch intent not durable", err)
-		}
-	}
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 20); err != nil || n != 1 {
-		t.Fatalf("provision: %d %v", n, err)
-	}
-	if !reflect.DeepEqual(w.events, []string{"register", "secret", "dispatch"}) {
-		t.Fatal(w.events)
-	}
-	if w.secret != "private-jit" {
-		t.Fatal("JIT not delivered")
-	}
-	for range 3 {
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 20); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if w.dispatched != 1 {
-		t.Fatal("duplicate dispatch", w.dispatched)
-	}
-	saved, err := store.load(testConfig)
-	if err != nil || singleLease(saved).RunID != 99 || w.findCalls != 0 || w.getCalls != 3 {
-		t.Fatal("ordinary dispatch did not use its persisted run ID", err, w.findCalls, w.getCalls)
-	}
-}
+	t.Run("lost_and_unknown_dispatch_reconcile_safely", func(t *testing.T) {
+		c, w, store := newFixture(t)
+		w.dispatchErr = errors.New("response lost")
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, err != nil, "expected uncertain dispatch")
+		c.state = mustLoad(t, store, testConfig)
+		mustDemand(t, c, 1)
+		must(t, singleLease(c.state).RunID == 99 && w.dispatched == 1 && w.findCalls == 1, w.dispatched, w.findCalls)
 
-func TestRestartAfterLostDispatchResponseReconcilesWithoutRedispatch(t *testing.T) {
-	c, w, store := newFixture(t)
-	w.dispatchErr = errors.New("response lost")
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err == nil {
-		t.Fatal("expected uncertain dispatch")
-	}
-	saved, err := store.load(testConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.state = saved
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if singleLease(c.state).RunID != 99 || w.dispatched != 1 {
-		t.Fatal("lost response caused redispatch")
-	}
-	if w.findCalls != 1 {
-		t.Fatal("lost response did not use run discovery")
-	}
-}
-
-func TestUnknownDispatchNeverRedispatchesOrDropsObligation(t *testing.T) {
-	c, w, store := newFixture(t)
-	w.dispatchErr = errors.New("lost")
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err == nil {
-		t.Fatal("expected uncertain dispatch")
-	}
-	w.run = nil
-	for range 2 {
-		if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err == nil {
-			t.Fatal("unknown dispatch should stop")
+		c2, w2, store2 := newFixture(t)
+		w2.dispatchErr = errors.New("lost")
+		_, err = c2.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, err != nil, "expected uncertain dispatch")
+		w2.run = nil
+		for range 2 {
+			_, err = c2.HandleDesiredRunnerCount(t.Context(), 1)
+			must(t, err != nil, "unknown dispatch should stop")
 		}
-	}
-	if w.dispatched != 1 {
-		t.Fatal("redispatched unknown outcome")
-	}
-	saved, err := store.load(testConfig)
-	if err != nil || singleLease(saved) == nil || !singleLease(saved).DispatchIntent {
-		t.Fatal("lost obligation", err)
-	}
-}
+		saved := mustLoad(t, store2, testConfig)
+		must(t, w2.dispatched == 1 && singleLease(saved) != nil && singleLease(saved).DispatchIntent, "redispatched or lost obligation")
+	})
 
-func TestInterruptedHostedRegistrationCleansUpBeforeFreshDemand(t *testing.T) {
 	for _, phase := range []string{"before-registration", "lost-registration", "lost-secret-upload"} {
-		t.Run(phase, func(t *testing.T) {
+		t.Run("interrupted_registration/"+phase, func(t *testing.T) {
 			c, w, store := newFixture(t)
 			checkJournalOmitsCredential(t, c, store)
 			if phase == "lost-secret-upload" {
@@ -262,150 +67,79 @@ func TestInterruptedHostedRegistrationCleansUpBeforeFreshDemand(t *testing.T) {
 			} else {
 				w.generateErr = errors.New("registration interrupted")
 			}
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err == nil {
-				t.Fatal("expected interruption")
-			}
-			saved, err := store.load(testConfig)
-			if err != nil {
-				t.Fatal(err)
-			}
+			_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+			must(t, err != nil, "expected interruption")
+			saved := mustLoad(t, store, testConfig)
 			l := singleLease(saved)
-			if l == nil || l.DispatchIntent || l.RunnerID != 0 {
-				t.Fatal("lost pre-dispatch journal")
-			}
-			switch phase {
-			case "lost-registration":
+			must(t, l != nil && !l.DispatchIntent && l.RunnerID == 0, "lost pre-dispatch journal")
+			if phase == "lost-registration" {
 				w.runner = &scaleset.RunnerReference{ID: 7, Name: l.Name, RunnerScaleSetID: 3}
-			case "lost-secret-upload":
+			} else if phase == "lost-secret-upload" {
 				w.secret = "private-jit"
 			}
 			c.state, w.generateErr, w.secretErr = saved, nil, nil
 			before := len(w.events)
-			if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 0 {
-				t.Fatal("restart cleanup", n, err)
-			}
-			if w.runner != nil || w.secret != "" || w.dispatched != 0 || strings.Contains(strings.Join(w.events[before:], ","), "register") {
-				t.Fatal("cleanup replayed registration or retained resources", w.events)
-			}
+			must(t, mustDemand(t, c, 1) == 0 && w.runner == nil && w.secret == "" && w.dispatched == 0 && !slices.Contains(w.events[before:], "register"), "restart cleanup failed")
 			w.assignedJobs = 0
-			if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 0 || w.demandCalls != 1 {
-				t.Fatal("cached demand replayed work", n, err)
-			}
+			must(t, mustDemand(t, c, 1) == 0 && w.demandCalls == 1, "cached demand replayed")
 			w.assignedJobs = 1
-			if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 1 || singleLease(c.state).Name == l.Name || w.dispatched != 1 {
-				t.Fatal("fresh demand did not get a new assignment", n, err)
-			}
+			must(t, mustDemand(t, c, 1) == 1 && singleLease(c.state).Name != l.Name && w.dispatched == 1, "fresh demand failed")
 		})
 	}
-}
 
-func TestCleanupFailuresRetainLeaseAndRetryOnlyCleanup(t *testing.T) {
-	c, w, store := newFixture(t)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	w.run.Status = "completed"
-	w.run.Conclusion = "success"
-	w.deleteErr = errors.New("delete unavailable")
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 0); err == nil {
-		t.Fatal("expected cleanup failure")
-	}
-	saved, err := store.load(testConfig)
-	if err != nil || singleLease(saved) == nil {
-		t.Fatal("cleanup obligation lost", err)
-	}
-	c.state = saved
-	w.deleteErr = nil
-	if n, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil || n != 0 {
-		t.Fatal(n, err)
-	}
-	if singleLease(c.state) != nil || w.dispatched != 1 {
-		t.Fatal("cleanup re-provisioned against stale demand")
-	}
-}
+	t.Run("cleanup_retry_foreign_busy_startup_failure_and_cancel_recovery", func(t *testing.T) {
+		c, w, store := newFixture(t)
+		mustDemand(t, c, 1)
+		finishRun(w.run, "success")
+		w.deleteErr = errors.New("delete unavailable")
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 0)
+		must(t, err != nil, "expected cleanup failure")
+		saved := mustLoad(t, store, testConfig)
+		must(t, singleLease(saved) != nil, "cleanup obligation lost")
+		c.state, w.deleteErr = saved, nil
+		must(t, mustDemand(t, c, 1) == 0 && singleLease(c.state) == nil && w.dispatched == 1, "cleanup re-provisioned")
 
-func TestBusyAndForeignRunnersAreNotDeleted(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
-		t.Run(fmt.Sprint(foreign), func(t *testing.T) {
-			c, w, _ := newFixture(t)
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-				t.Fatal(err)
-			}
-			w.run.Status = "completed"
-			w.run.Conclusion = "success"
+		for _, foreign := range []bool{false, true} {
+			c2, w2, _ := newFixture(t)
+			mustDemand(t, c2, 1)
+			finishRun(w2.run, "success")
 			if foreign {
-				w.runner.RunnerScaleSetID = 9
+				w2.runner.RunnerScaleSetID = 9
 			} else {
-				w.busy = true
+				w2.busy = true
 			}
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 0); err == nil {
-				t.Fatal("unsafe cleanup allowed")
-			}
-			if w.runner == nil || singleLease(c.state) == nil {
-				t.Fatal("deleted active or foreign runner")
-			}
-		})
-	}
+			_, err := c2.HandleDesiredRunnerCount(t.Context(), 0)
+			must(t, err != nil && w2.runner != nil && singleLease(c2.state) != nil, "unsafe cleanup allowed")
+		}
+
+		c3, w3, _ := newFixture(t)
+		mustDemand(t, c3, 1)
+		w3.run.DisplayTitle = "Runner bootstrap prototype"
+		finishRun(w3.run, "startup_failure")
+		_, err = c3.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, err != nil && strings.Contains(err.Error(), "concluded startup_failure") && singleLease(c3.state) == nil && w3.runner == nil && w3.secret == "" && w3.dispatched == 1, err)
+
+		c4, w4, _ := newFixture(t)
+		mustDemand(t, c4, 1)
+		w4.run.DisplayTitle = ""
+		done, err := c4.reconcile(t.Context(), true)
+		must(t, err == nil && !done && w4.runner != nil && w4.secret != "" && w4.events[len(w4.events)-1] == "cancel", done, err)
+		finishRun(w4.run, "cancelled")
+		done, err = c4.reconcile(t.Context(), true)
+		must(t, err == nil && done && singleLease(c4.state) == nil && w4.runner == nil && w4.secret == "" && w4.dispatched == 1 && w4.findCalls == 0, done, err)
+	})
 }
 
-func TestFailedBootstrapCleansUpAndStopsRatherThanRerunning(t *testing.T) {
-	c, w, _ := newFixture(t)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	w.run.DisplayTitle = "Runner bootstrap prototype"
-	w.run.Status, w.run.Conclusion = "completed", "startup_failure"
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err == nil || !strings.Contains(err.Error(), "concluded startup_failure") {
-		t.Fatalf("startup failure was not reported after cleanup: error=%v", err)
-	}
-	if singleLease(c.state) != nil || w.runner != nil || w.secret != "" || w.dispatched != 1 {
-		t.Fatalf("failure cleanup or dispatch count: lease=%v runner=%v secret_present=%v dispatches=%d", singleLease(c.state), w.runner, w.secret != "", w.dispatched)
-	}
-}
+func TestPersistenceBarriersValidationAndDiagnostics(t *testing.T) {
+	t.Run("save_barriers_and_cancellation", func(t *testing.T) {
+		c, w, _ := newFixture(t)
+		failure := errors.New("disk full")
+		c.save = func(*state) error { return failure }
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, errors.Is(err, failure) && len(w.events) == 0, err, w.events)
 
-func TestRecoveryWaitsForCancellationBeforeDeleting(t *testing.T) {
-	c, w, _ := newFixture(t)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	w.run.DisplayTitle = ""
-	done, err := c.reconcile(t.Context(), true)
-	if err != nil || done {
-		t.Fatal(done, err)
-	}
-	if w.runner == nil || w.secret == "" {
-		t.Fatal("removed credentials before termination")
-	}
-	if w.events[len(w.events)-1] != "cancel" {
-		t.Fatal(w.events)
-	}
-	w.run.Status = "completed"
-	w.run.Conclusion = "cancelled"
-	if done, err := c.reconcile(t.Context(), true); err != nil || !done {
-		t.Fatal(done, err)
-	}
-	if singleLease(c.state) != nil || w.runner != nil || w.secret != "" || w.dispatched != 1 || w.findCalls != 0 {
-		t.Fatalf("recovery left resources or replayed execution: lease=%v runner=%v secret_present=%v dispatches=%d find=%d", singleLease(c.state), w.runner, w.secret != "", w.dispatched, w.findCalls)
-	}
-}
-
-func TestPersistenceFailurePreventsRegistration(t *testing.T) {
-	c, w, _ := newFixture(t)
-	failure := errors.New("disk full")
-	c.save = func(*state) error { return failure }
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
-	if len(w.events) != 0 {
-		t.Fatal("external action before persistence", w.events)
-	}
-}
-
-func TestEveryPreDispatchPersistenceBarrierPreventsDispatch(t *testing.T) {
-	for failAt := 1; failAt <= 2; failAt++ {
-		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+		for failAt := 1; failAt <= 2; failAt++ {
 			c, w, store := newFixture(t)
-			failure := errors.New("disk full")
 			writes := 0
 			c.save = func(s *state) error {
 				writes++
@@ -414,205 +148,289 @@ func TestEveryPreDispatchPersistenceBarrierPreventsDispatch(t *testing.T) {
 				}
 				return store.save(s)
 			}
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); !errors.Is(err, failure) {
-				t.Fatal(err)
-			}
-			if w.dispatched != 0 {
-				t.Fatal("dispatched past a failed persistence barrier")
-			}
-			saved, err := store.load(testConfig)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if failAt > 1 && singleLease(saved) == nil {
-				t.Fatal("lost prior durable intent")
-			}
-			c.state = saved
-			c.save = store.save
+			_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+			must(t, errors.Is(err, failure) && w.dispatched == 0, err, w.dispatched)
+			saved := mustLoad(t, store, testConfig)
+			must(t, failAt == 1 || singleLease(saved) != nil, "lost prior durable intent")
+			c.state, c.save = saved, store.save
 			if failAt == 2 {
-				if !singleLease(saved).CleanupIntent {
-					t.Fatal("failed dispatch intent was not moved to cleanup")
-				}
-				if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-					t.Fatal(err)
-				}
-				if singleLease(c.state) != nil || w.dispatched != 0 || w.runner != nil || w.secret != "" {
-					t.Fatal("failed intent resumed provisioning")
-				}
-				return
+				must(t, singleLease(saved).CleanupIntent, "failed dispatch intent not moved to cleanup")
+				mustDemand(t, c, 1)
+				must(t, singleLease(c.state) == nil && w.dispatched == 0 && w.runner == nil && w.secret == "", "failed intent resumed")
+			} else {
+				mustDemand(t, c, 1)
+				must(t, w.dispatched == 1, "restart failed to resume")
 			}
+		}
 
-			if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-				t.Fatal(err)
-			}
-			if w.dispatched != 1 {
-				t.Fatal("restart failed to resume undispatched intent")
-			}
+		c2, w2, _ := newFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = c2.HandleDesiredRunnerCount(ctx, 1)
+		must(t, errors.Is(err, context.Canceled) && singleLease(c2.state) == nil && len(w2.events) == 0, err)
+
+		c3, w3, _ := newFixture(t)
+		ctx3, cancel3 := context.WithCancel(t.Context())
+		loop := newCoordinatorLoop(ctx3, c3)
+		cancel3()
+		_, err = loop.HandleDesiredRunnerCount(context.WithoutCancel(ctx3), 1)
+		must(t, errors.Is(err, context.Canceled) && singleLease(c3.state) == nil && len(w3.events) == 0, err)
+	})
+
+	t.Run("sdk_diagnostics_legacy_journal_state_store_and_config", func(t *testing.T) {
+		c, w, store := newFixture(t)
+		w.generateErr = fmt.Errorf("response body private-jit: %w", context.DeadlineExceeded)
+		_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
+		must(t, err != nil && !strings.Contains(err.Error(), "private-jit") && errors.Is(err, context.DeadlineExceeded), err)
+		cfg, _ := json.Marshal(testConfig)
+		old := fmt.Sprintf(`{"config":%s,"owner":%q,"scale_set_id":3,"leases":{%q:{"name":%q,"created":"2026-01-01T00:00:00Z","runner_id":7,"jit":"private-jit"}}}`, cfg, c.state.Owner, fixtureRunner, fixtureRunner)
+		noErr(t, store.root.WriteFile("state.json", []byte(old), 0o600))
+		_, err = store.load(testConfig)
+		must(t, err != nil && !strings.Contains(err.Error(), "private-jit"), err)
+		after, err := store.root.ReadFile("state.json")
+		must(t, err == nil && string(after) == old, "legacy journal changed")
+
+		dir := filepath.Join(t.TempDir(), "state")
+		s, err := openStore(dir)
+		noErr(t, err)
+		_, err = openStore(dir)
+		must(t, err != nil, "second owner admitted")
+		saved := mustLoad(t, s, testConfig)
+		l := &lease{Name: fixtureRunner, Created: time.Now().UTC(), RunnerID: 7, DispatchIntent: true}
+		saved.Leases, saved.ScaleSetID = map[string]*lease{l.Name: l}, 3
+		noErr(t, s.save(saved))
+		info, err := os.Stat(filepath.Join(dir, "state.json"))
+		must(t, err == nil && info.Mode().Perm() == 0o600, info, err)
+		other := testConfig
+		other.Repository = "other/repository"
+		_, err = s.load(other)
+		must(t, err != nil, "accepted mismatched state")
+		noErr(t, s.Close())
+		reopened, err := openStore(dir)
+		noErr(t, err)
+		defer reopened.Close()
+		loaded := mustLoad(t, reopened, testConfig)
+		must(t, *singleLease(loaded) == *l, "state did not survive reopen")
+		data, _ := json.Marshal(loaded)
+		noErr(t, os.WriteFile(filepath.Join(dir, "state.json"), append(data, []byte("{}")...), 0o600))
+		_, err = reopened.load(testConfig)
+		must(t, err != nil, "accepted trailing state")
+		noErr(t, os.WriteFile(filepath.Join(dir, "state.json"), []byte(strings.Repeat(" ", (2<<20)+1)), 0o600))
+		_, err = reopened.load(testConfig)
+		must(t, err != nil && strings.Contains(err.Error(), "size limit"), err)
+		noErr(t, reopened.root.Chmod("state.json", 0o644))
+		_, err = reopened.load(testConfig)
+		must(t, err != nil && strings.Contains(err.Error(), "private"), err)
+
+		for _, target := range []string{`"ubuntu-24.04"`, `["self-hosted","linux","custom"]`} {
+			c := testConfig
+			c.Fallback = target
+			noErr(t, c.validate())
+		}
+		for _, target := range []string{"", `null`, `[]`, `{}`, `[""]`, `"yieldd"`, `["linux","YIELDD"]`, `" ubuntu-24.04"`} {
+			c := testConfig
+			c.Fallback = target
+			must(t, c.validate() != nil, "accepted", target)
+		}
+		for _, repo := range []string{"../escape", "example/.", "example/..", "EXAMPLE/INFRASTRUCTURE"} {
+			c := testConfig
+			c.Repository = repo
+			must(t, c.validate() != nil, "accepted repo", repo)
+		}
+	})
+}
+
+func TestTransitionsInterleavingsAndFallbackLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*lease)
+	}{
+		{"name", func(l *lease) { l.Name += "-other" }}, {"created", func(l *lease) { l.Created = l.Created.Add(time.Second) }},
+		{"runner_id", func(l *lease) { l.RunnerID++ }}, {"run_id", func(l *lease) { l.RunID++ }},
+		{"dispatch", func(l *lease) { l.DispatchIntent = false }}, {"to_local", func(l *lease) { l.Local = &localLease{Phase: localOffered} }},
+	} {
+		t.Run("hosted_transition/"+tc.name, func(t *testing.T) {
+			c, _, store := newFixture(t)
+			mustDemand(t, c, 1)
+			orig := singleLease(c.state)
+			next := *orig
+			tc.edit(&next)
+			must(t, c.assigned(orig.Name).replace(&next) != nil && *singleLease(mustLoad(t, store, c.state.Config)) == *orig && singleLease(c.state) == orig, "invalid transition committed")
 		})
 	}
-}
 
-func TestCancellationBeforeProvisioningHasNoSideEffects(t *testing.T) {
-	c, w, _ := newFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := c.HandleDesiredRunnerCount(ctx, 1); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name string
+		edit func(*lease)
+	}{
+		{"slot", func(l *lease) { l.Local.Slot++ }}, {"device", func(l *lease) { l.Local.DeviceID = "other" }},
+		{"phase", func(l *lease) { l.Local.Phase = localOffered }}, {"started", func(l *lease) { l.Local.JobStarted = false }},
+		{"completed", func(l *lease) { l.Local.JobCompleted = false }}, {"wf_run", func(l *lease) { l.Local.WorkflowRunID = 999 }},
+		{"to_hosted", func(l *lease) { l.Local = nil }},
+	} {
+		t.Run("local_transition/"+tc.name, func(t *testing.T) {
+			c, _, store, req := localFixture(t)
+			mustAccept(t, c, req)
+			noErr(t, c.assigned(req.Runner).recordLocalJob(singleLease(c.state).RunnerID, 12345, true))
+			orig := singleLease(c.state)
+			next, local := *orig, *orig.Local
+			next.Local = &local
+			tc.edit(&next)
+			must(t, c.assigned(req.Runner).replace(&next) != nil && *singleLease(mustLoad(t, store, c.state.Config)).Local == *orig.Local && singleLease(c.state) == orig, "invalid local transition")
+		})
 	}
-	if singleLease(c.state) != nil || len(w.events) != 0 {
-		t.Fatal("provisioned after cancellation")
-	}
-}
 
-func TestShutdownStillPreventsProvisioningWithDetachedCallbackContext(t *testing.T) {
-	c, w, _ := newFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	loop := newCoordinatorLoop(ctx, c)
-	cancel()
-	if _, err := loop.HandleDesiredRunnerCount(context.WithoutCancel(ctx), 1); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if singleLease(c.state) != nil || len(w.events) != 0 {
-		t.Fatal("provisioned during shutdown")
-	}
-}
+	t.Run("cleanup_intent_old_callbacks_and_monotonic_completion", func(t *testing.T) {
+		c, w, _ := newFixture(t)
+		mustDemand(t, c, 1)
+		a := c.assigned(singleLease(c.state).Name)
+		must(t, a.cleanup(t.Context()) != nil && w.runner != nil && w.secret != "", "deleted without intent")
+		noErr(t, a.beginCleanup("success"))
+		next := *a.lease
+		next.CleanupIntent = false
+		must(t, a.replace(&next) != nil && singleLease(c.state).CleanupIntent, "cleanup intent revoked")
 
-func TestExplicitRecoveryCancelsBootstrapAndRetainsLeaseUntilTermination(t *testing.T) {
-	c, w, _ := newFixture(t)
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if done, err := c.reconcile(t.Context(), true); err != nil || done {
-		t.Fatal(err)
-	}
-	if singleLease(c.state) == nil || w.secret == "" || w.events[len(w.events)-1] != "cancel" || w.dispatched != 1 {
-		t.Fatal("unsafe recovery cleanup", w.events)
-	}
-}
+		c2, w2, _, old := localFixture(t)
+		mustAccept(t, c2, old)
+		oldID := singleLease(c2.state).RunnerID
+		mustComplete(t, c2, old)
+		w2.assignedJobs = 1
+		c2.device.pollNow(old.Slot)
+		mustDemand(t, c2, 1)
+		cur := singleLease(c2.state)
+		must(t, cur.Name != old.Runner, "reused identity")
+		mustJobCompleted(t, c2, old.Runner, oldID, 0, "")
+		mustJobStarted(t, c2, old.Runner, oldID, 0)
+		mustComplete(t, c2, old)
+		noErr(t, c2.declineDevice(old))
+		_, err := c2.acceptDevice(t.Context(), old)
+		must(t, err != nil && singleLease(c2.state) == cur && cur.Local.Phase == localOffered && !cur.Local.JobStarted, "late callback mutated new assignment")
 
-func TestSDKDiagnosticsHidePayloadsAndPreserveIdentity(t *testing.T) {
-	c, w, _ := newFixture(t)
-	w.generateErr = fmt.Errorf("response body private-jit: %w", context.DeadlineExceeded)
-	_, err := c.HandleDesiredRunnerCount(t.Context(), 1)
-	if err == nil || strings.Contains(err.Error(), "private-jit") || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-}
+		c3, _, _, req := localFixture(t)
+		mustAccept(t, c3, req)
+		l := singleLease(c3.state)
+		mustJobCompleted(t, c3, l.Name, l.RunnerID, 0, "")
+		mustJobStarted(t, c3, l.Name, l.RunnerID, 0)
+		must(t, singleLease(c3.state).Local.JobStarted && singleLease(c3.state).Local.JobCompleted, "late start reopened completed job")
+	})
 
-func TestLegacyHostedCredentialRequiresOldCoordinator(t *testing.T) {
-	c, _, store := newFixture(t)
-	cfg, err := json.Marshal(testConfig)
-	if err != nil {
-		t.Fatal(err)
+	for _, events := range [][]string{
+		{"accept", "decline", "expire"}, {"accept", "expire", "decline"},
+		{"decline", "accept", "expire"}, {"decline", "expire", "accept"},
+		{"expire", "accept", "decline"}, {"expire", "decline", "accept"},
+	} {
+		t.Run("interleaving/"+strings.Join(events, "-"), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, _, req := localFixture(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				loop := newCoordinatorLoop(ctx, c)
+				startLoops(t, cancel, []*coordinatorLoop{loop})
+				accepted := false
+				for _, ev := range events {
+					if ev == "expire" {
+						time.Sleep(offerLifetime + time.Second)
+						mustLoopDemand(t, loop, 1)
+						continue
+					}
+					mustInvoke(t, loop, func(ctx context.Context) error {
+						var err error
+						if ev == "accept" {
+							_, err = c.acceptDevice(ctx, req)
+							accepted = err == nil
+						} else {
+							err = c.declineDevice(req)
+						}
+						var rej *deviceError
+						if errors.As(err, &rej) && (rej.status == http.StatusGone || rej.status == http.StatusConflict) {
+							return nil
+						}
+						return err
+					})
+				}
+				synctest.Wait()
+				must(t, accepted == (events[0] == "accept") && (accepted && w.dispatched == 0 || !accepted && w.dispatched == 1), accepted, w.events)
+			})
+		})
 	}
-	old := fmt.Sprintf(`{"config":%s,"owner":%q,"scale_set_id":3,"leases":{%q:{"name":%q,"created":"2026-01-01T00:00:00Z","runner_id":7,"jit":"private-jit"}}}`, cfg, c.state.Owner, fixtureRunner, fixtureRunner)
-	if err := store.root.WriteFile("state.json", []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.load(testConfig); err == nil || strings.Contains(err.Error(), "private-jit") {
-		t.Fatal("legacy credential was accepted or disclosed")
-	}
-	after, err := store.root.ReadFile("state.json")
-	if err != nil || string(after) != old {
-		t.Fatal("legacy journal changed on refusal", err)
-	}
-}
 
-func TestPrivateStateAndExclusiveOwnership(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "state")
-	store, err := openStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openStore(dir); err == nil {
-		t.Fatal("second owner admitted")
-	}
-	saved, err := store.load(testConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l := &lease{Name: "yieldd-bootstrap-01234567-89ab-cdef-0123-456789abcdef", Created: time.Now().UTC(), RunnerID: 7, DispatchIntent: true}
-	saved.Leases = map[string]*lease{l.Name: l}
-	saved.ScaleSetID = 3
-	if err := store.save(saved); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(filepath.Join(dir, "state.json"))
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatal(info, err)
-	}
-	other := testConfig
-	other.Repository = "other/repository"
-	if _, err := store.load(other); err == nil {
-		t.Fatal("accepted mismatched state")
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	loaded, err := reopened.load(testConfig)
-	if err != nil || *singleLease(loaded) != *l {
-		t.Fatal("state did not survive reopen", err)
-	}
-	data, err := json.Marshal(loaded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "state.json"), append(data, []byte("{}")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reopened.load(testConfig); err == nil {
-		t.Fatal("accepted trailing state")
-	}
-}
-
-func TestConfigurationValidation(t *testing.T) {
-	for _, target := range []string{`"ubuntu-24.04"`, `["self-hosted","linux","custom"]`} {
-		c := testConfig
-		c.Fallback = target
-		if err := c.validate(); err != nil {
-			t.Fatal(err)
+	t.Run("fallback_limits_turn_budgets_and_identity_recovery", func(t *testing.T) {
+		c, w, store := multipleFallbackFixture(t, 3)
+		for want := 1; want <= 3; want++ {
+			must(t, mustDemand(t, c, maximumAssignments) == want, want)
 		}
-	}
-	for _, target := range []string{"", `null`, `[]`, `{}`, `[""]`, `"yieldd"`, `["linux","YIELDD"]`, `" ubuntu-24.04"`} {
-		c := testConfig
-		c.Fallback = target
-		if err := c.validate(); err == nil {
-			t.Fatal("accepted", target)
+		for range 3 {
+			must(t, mustDemand(t, c, maximumAssignments) == 3 && w.dispatched == 3, w.dispatched)
 		}
-	}
-	for _, repository := range []string{"../escape", "example/.", "example/..", "EXAMPLE/INFRASTRUCTURE"} {
-		c := testConfig
-		c.Repository = repository
-		if err := c.validate(); err == nil {
-			t.Fatal("accepted invalid application repository", repository)
-		}
-	}
-}
+		saved := mustLoad(t, store, c.state.Config)
+		must(t, len(saved.Leases) == 3, "fallback identities not persisted")
+		c.state, c.maxFallbackRunners = saved, 1
+		must(t, mustDemand(t, c, maximumAssignments) == 3 && w.dispatched == 3, "lowering cap mutated execution")
+		finishRun(w.runs[c.state.Leases[c.names()[0]].RunID], "success")
+		must(t, mustDemand(t, c, maximumAssignments) == 2, "independent cleanup failed")
+		mustDemand(t, c, maximumAssignments)
+		must(t, w.dispatched == 3 && len(w.runners) == 2, "lower cap admitted fallback")
+		c.maxFallbackRunners = 3
+		must(t, mustDemand(t, c, maximumAssignments) == 3 && w.dispatched == 4, "raising cap did not refill")
 
-func TestStateRejectsOversizeAndPublicFiles(t *testing.T) {
-	_, _, store := newFixture(t)
-	file, err := store.root.OpenFile("state.json", os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(strings.Repeat(" ", (2<<20)+1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.load(testConfig); err == nil || !strings.Contains(err.Error(), "size limit") {
-		t.Fatal(err)
-	}
-	if err := store.root.Chmod("state.json", 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.load(testConfig); err == nil || !strings.Contains(err.Error(), "private") {
-		t.Fatal(err)
-	}
+		c2, w2, _ := multipleFallbackFixture(t, 2)
+		mustDemand(t, c2, 3)
+		c2.device.pollNow(0)
+		mustDemand(t, c2, 3)
+		offer := mustOffer(t, c2.device, 0)
+		noErr(t, c2.declineDevice(requestFor(offer)))
+		must(t, mustDemand(t, c2, 3) == 2 && w2.dispatched == 2 && c2.state.Leases[offer.Runner].RunID != 0, "declined offer not converted")
+		c2.device.pollNow(0)
+		mustDemand(t, c2, 3)
+		offer = mustOffer(t, c2.device, 0)
+		noErr(t, c2.declineDevice(requestFor(offer)))
+		must(t, mustDemand(t, c2, 3) == 2 && w2.dispatched == 2 && c2.state.Leases[offer.Runner] == nil, "declined offer retained above cap")
+
+		c3, w3, _ := multipleFallbackFixture(t, maximumAssignments)
+		c3.state.Config.LocalOnly, c3.state.Config.Fallback = true, ""
+		must(t, mustDemand(t, c3, maximumAssignments) == 0 && w3.dispatched == 0 && len(w3.runners) == 0, "local-only used paid capacity")
+
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := multipleFallbackFixture(t, 3)
+			c.device.pollNow(0)
+			mustDemand(t, c, 3)
+			noErr(t, c.declineDevice(requestFor(mustOffer(t, c.device, 0))))
+			w.beforeGenerate = func() { time.Sleep(40 * time.Second) }
+			for want := 1; want <= 3; want++ {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				started := time.Now()
+				n, err := c.HandleDesiredRunnerCount(ctx, 3)
+				cancel()
+				must(t, err == nil && n == want && time.Since(started) == 40*time.Second, n, want, err, time.Since(started))
+			}
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := multipleFallbackFixture(t, 2)
+			demandN(t, c, 2, 2)
+			names := c.names()
+			first, second := c.state.Leases[names[0]], c.state.Leases[names[1]]
+			w.runs[first.RunID].ID++
+			w.runs[second.RunID].ID++
+			w.runs[second.RunID].DisplayTitle = "Pending bootstrap metadata"
+			finishRun(w.runs[second.RunID], "success")
+			mustDemand(t, c, 2)
+			must(t, c.paused != nil, "identity errors not retained")
+			w.runs[first.RunID].ID = first.RunID
+			time.Sleep(5 * time.Second)
+			mustDemand(t, c, 2)
+			must(t, c.paused != nil && len(c.state.Leases) == 2, "one verified cleared another")
+			w.runs[second.RunID].ID = second.RunID
+			time.Sleep(10 * time.Second)
+			must(t, mustDemand(t, c, 2) == 1 && c.paused == nil && c.state.Leases[first.Name] != nil && w.dispatched == 2 && !slices.Contains(w.events, "cancel"), "verified recovery broke execution")
+		})
+		synctest.Test(t, func(t *testing.T) {
+			c, w, _ := multipleFallbackFixture(t, 3)
+			loop, _ := startLoop(t, c)
+			mustLoopDemand(t, loop, 10)
+			synctest.Wait()
+			mustInvoke(t, loop, func(context.Context) error {
+				must(t, len(c.state.Leases) == 3 && w.dispatched == 3, w.dispatched)
+				return nil
+			})
+		})
+	})
 }

@@ -5,38 +5,21 @@ struct RunnerMemoryStatus: Codable, Equatable, Sendable {
     let budgetBytes: UInt64
     let reservedBytes: UInt64
     let pressure: HostMemoryPressure
+
+    var reservedGiB: Double { Double(reservedBytes) / 1_073_741_824 }
+    var budgetGiB: Double { Double(budgetBytes) / 1_073_741_824 }
 }
 
-enum AgentServicePhase: String, Codable, Sendable {
-    case starting, recovering, ready, stopping
-}
-
-enum AgentConnectionState: String, Codable, Sendable {
-    case connecting, connected, retrying, failed
-}
-
-enum AgentWorkerPhase: String, Codable, Sendable {
-    case idle, waitingForMemory, provisioning, waitingForJob, running, cleaningUp, recovering
-}
-
+enum AgentServicePhase: String, Codable, Sendable { case starting, recovering, ready, stopping }
+enum AgentConnectionState: String, Codable, Sendable { case connecting, connected, retrying, failed }
+enum AgentWorkerPhase: String, Codable, Sendable { case idle, waitingForMemory, provisioning, waitingForJob, running, cleaningUp, recovering }
 enum AgentAdmissionReason: String, Codable, Equatable, Hashable, Sendable {
-    case manual
-    case timedPause
-    case battery
-    case unknownPower
-    case drainingCharger
-    case lowPowerMode
-    case meetingMode
-    case thermal
-    case darkWake
-    case wakeHoldDown
-    case reclaiming
+    case manual, timedPause, battery, unknownPower, drainingCharger, lowPowerMode, meetingMode, thermal, darkWake, wakeHoldDown, reclaiming
 }
 
 struct AgentReportedError: Codable, Equatable, Sendable {
     let message: String
     let occurredAt: Date
-
     init(message: String, occurredAt: Date = Date()) {
         self.message = String(message.prefix(2_048))
         self.occurredAt = occurredAt
@@ -46,7 +29,6 @@ struct AgentReportedError: Codable, Equatable, Sendable {
 struct AgentRunnerInterruption: Codable, Equatable, Sendable {
     enum Reason: String, Codable, Sendable {
         case reclaim, sleep, operatorAbort
-
         init?(_ error: ConnectedExecutionError) {
             switch error {
             case .reclaimed: self = .reclaim
@@ -62,11 +44,7 @@ struct AgentRunnerInterruption: Codable, Equatable, Sendable {
     let runURL: URL?
 
     var summary: String {
-        let cause = switch reason {
-        case .sleep: "system sleep"
-        case .reclaim: "local reclaim"
-        case .operatorAbort: "an operator request"
-        }
+        let cause = switch reason { case .sleep: "system sleep"; case .reclaim: "local reclaim"; case .operatorAbort: "an operator request" }
         return "Stopped \(runner) for \(cause) at \(occurredAt.ISO8601Format())."
     }
 }
@@ -96,18 +74,22 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
         guard let repository, let workflowRunID, workflowRunID > 0 else { return nil }
         return URL(string: "https://github.com/\(repository)/actions/runs/\(workflowRunID)")
     }
+
+    mutating func clearAssignment() {
+        phase = .idle; finishingForMeeting = nil; runner = nil; quotaWarning = nil
+        repository = nil; jobStartedAt = nil; workflowRunID = nil; reclaiming = nil
+    }
 }
 
 enum AgentRegistrationState: String, Codable {
     case notRegistered, enabled, requiresApproval, notFound, unknown
-
     init(_ status: SMAppService.Status) {
-        switch status {
-        case .notRegistered: self = .notRegistered
-        case .enabled: self = .enabled
-        case .requiresApproval: self = .requiresApproval
-        case .notFound: self = .notFound
-        @unknown default: self = .unknown
+        self = switch status {
+        case .notRegistered: .notRegistered
+        case .enabled: .enabled
+        case .requiresApproval: .requiresApproval
+        case .notFound: .notFound
+        @unknown default: .unknown
         }
     }
 }
@@ -125,35 +107,28 @@ struct AgentFailureStore {
     let directory: URL
     private var file: URL { directory.appendingPathComponent("connected-agent-error.json") }
 
-    func load() throws -> AgentReportedError? {
-        guard let data = try readPrivateRunnerFile(file, maximumBytes: 32_768) else { return nil }
-        return try JSONDecoder().decode(AgentReportedError.self, from: data)
-    }
-
+    func load() throws -> AgentReportedError? { try readPrivateJSON(AgentReportedError.self, from: file, maximumBytes: 32_768) }
+    func save(_ failure: AgentReportedError) throws { try writePrivateJSON(failure, to: file) }
     func remove() throws {
         do { try FileManager.default.removeItem(at: file) }
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
-    }
-
-    func save(_ failure: AgentReportedError) throws {
-        try writePrivateRunnerFile(JSONEncoder().encode(failure), to: file)
     }
 }
 
 func connectedAgentStatus(registration: AgentRegistrationState, directory: URL,
                           request: () throws -> AgentControlSnapshot = { try requestAgentControl("status", timeout: 2) }) -> AgentStatusReport {
     let store = ConnectedAgentStore(directory: directory)
-    let configuration = try? store.load()
-    if registration == .notRegistered, configuration == nil,
-       !FileManager.default.fileExists(atPath: store.file.path) {
+    let config = try? store.load()
+    if registration == .notRegistered, config == nil, !FileManager.default.fileExists(atPath: store.file.path) {
         return AgentStatusReport(registration: registration, configuration: nil, live: nil, unavailableReason: nil, lastFailure: nil)
     }
     do {
-        return AgentStatusReport(registration: registration, configuration: configuration, live: try request(), unavailableReason: nil,
-            lastFailure: try? AgentFailureStore(directory: directory).load())
+        let live = try request()
+        let lastFailure = try? AgentFailureStore(directory: directory).load()
+        return AgentStatusReport(registration: registration, configuration: config, live: live, unavailableReason: nil, lastFailure: lastFailure)
     } catch {
-        return AgentStatusReport(registration: registration, configuration: configuration, live: nil, unavailableReason: describeError(error),
-            lastFailure: try? AgentFailureStore(directory: directory).load())
+        let lastFailure = try? AgentFailureStore(directory: directory).load()
+        return AgentStatusReport(registration: registration, configuration: config, live: nil, unavailableReason: describeError(error), lastFailure: lastFailure)
     }
 }
 
@@ -161,15 +136,12 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
     var lines = ["Agent registration: \(report.registration.rawValue)"]
     guard let status = report.live else {
         if report.registration == .notRegistered && report.unavailableReason == nil { return "Agent is not enrolled." }
-        if let configuration = report.configuration {
-            lines.append("Configured coordinator: \(configuration.server.absoluteString)")
-            lines.append("Configured device: \(configuration.deviceID)")
-            lines.append("Configured platforms: \(configuration.platforms.map(\.rawValue).joined(separator: ", "))")
+        if let c = report.configuration {
+            lines += ["Configured coordinator: \(c.server.absoluteString)", "Configured device: \(c.deviceID)",
+                      "Configured platforms: \(c.platforms.map(\.rawValue).joined(separator: ", "))"]
         }
         lines.append("Live status unavailable: \(report.unavailableReason ?? "unknown error")")
-        if let failure = report.lastFailure {
-            lines.append("Last recorded failure (\(failure.occurredAt.formatted(.iso8601))): \(failure.message)")
-        }
+        if let f = report.lastFailure { lines.append("Last recorded failure (\(f.occurredAt.formatted(.iso8601))): \(f.message)") }
         return lines.joined(separator: "\n")
     }
     lines.append("Service: \(status.phase.rawValue), \(status.admissionSummary)")
@@ -177,45 +149,39 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
     if let server = status.server { lines.append("Coordinator: \(server)") }
     if let deviceID = status.deviceID { lines.append("Device: \(deviceID)") }
     lines.append("Active assignments or cleanup: \(status.activeAssignments)")
-    if let memory = status.memory {
-        let reservedGiB = Double(memory.reservedBytes) / 1_073_741_824
-        let budgetGiB = Double(memory.budgetBytes) / 1_073_741_824
+    if let m = status.memory {
         lines.append(String(format: "Memory reservations: %.1f / %.1f GiB (%llu / %llu bytes); pressure: %@",
-                            reservedGiB, budgetGiB, memory.reservedBytes, memory.budgetBytes, memory.pressure.rawValue))
+                            m.reservedGiB, m.budgetGiB, m.reservedBytes, m.budgetBytes, m.pressure.rawValue))
     }
-    if let power = status.hostPower {
-        var powerSummary = "Power: \(power.source.rawValue)"
-        if let percent = power.batteryPercent { powerSummary += " (\(percent)%)" }
-        if power.drainingOnAC { powerSummary += ", draining on AC" }
-        if power.lowPowerMode { powerSummary += ", low power mode" }
-        if let thermal = status.thermalState { powerSummary += "; thermal: \(thermal.rawValue)" }
-        lines.append(powerSummary)
+    if let p = status.hostPower {
+        var s = "Power: \(p.source.rawValue)"
+        if let pct = p.batteryPercent { s += " (\(pct)%)" }
+        if p.drainingOnAC { s += ", draining on AC" }
+        if p.lowPowerMode { s += ", low power mode" }
+        if let t = status.thermalState { s += "; thermal: \(t.rawValue)" }
+        lines.append(s)
     }
-    for worker in status.workers {
-        var line = "\(worker.id): \(worker.phase.rawValue), last coordinator result \(worker.connection.rawValue)"
-        if let repository = worker.repository { line += ", \(repository)" }
-        if let runner = worker.runner { line += ", \(runner)" }
-        if let runURL = worker.githubRunURL { line += ", run \(runURL.absoluteString)" }
-        if let contact = worker.lastContactAt { line += ", last contact \(contact.formatted(.iso8601))" }
-        if let fault = worker.slotFault { line += ", \(fault)" }
-        if let warning = worker.quotaWarning { line += ", \(warning)" }
-        lines.append(line)
-        if let stop = worker.lastInterruption { lines.append(stop.summary + (stop.runURL.map { " " + $0.absoluteString } ?? "")) }
+    for w in status.workers {
+        let parts: [String?] = [
+            "\(w.id): \(w.phase.rawValue)", "last coordinator result \(w.connection.rawValue)",
+            w.repository, w.runner, w.githubRunURL.map { "run \($0.absoluteString)" },
+            w.lastContactAt.map { "last contact \($0.formatted(.iso8601))" }, w.slotFault, w.quotaWarning,
+        ]
+        lines.append(parts.compactMap { $0 }.joined(separator: ", "))
+        if let stop = w.lastInterruption { lines.append(stop.summary + (stop.runURL.map { " " + $0.absoluteString } ?? "")) }
     }
-    if let failure = report.lastFailure {
-        lines.append("Last recorded failure (\(failure.occurredAt.formatted(.iso8601))): \(failure.message)")
-    }
-    if let error = status.lastError { lines.append("Last error (\(error.occurredAt.formatted(.iso8601))): \(error.message)") }
+    if let f = report.lastFailure { lines.append("Last recorded failure (\(f.occurredAt.formatted(.iso8601))): \(f.message)") }
+    if let e = status.lastError { lines.append("Last error (\(e.occurredAt.formatted(.iso8601))): \(e.message)") }
     return lines.joined(separator: "\n")
 }
 
 extension AgentControlSnapshot {
     var meetingModeSummary: String {
         guard meetingMode == true else { return "Meeting Mode is off." }
-        var message = "Meeting Mode is on"
-        if let meetingModeCPUs { message += " (target \(meetingModeCPUs) vCPUs)" }
-        if let meetingModeUntil { message += " until " + meetingModeUntil.ISO8601Format() }
-        return message + "."
+        var msg = "Meeting Mode is on"
+        if let cpus = meetingModeCPUs { msg += " (target \(cpus) vCPUs)" }
+        if let until = meetingModeUntil { msg += " until " + until.ISO8601Format() }
+        return msg + "."
     }
 
     var admissionSummary: String {
@@ -241,8 +207,7 @@ extension AgentControlSnapshot {
         case .ready:
             let eligible = workers.filter { meetingMode != true || $0.platform == .linux }
             if !workers.isEmpty && !eligible.contains(where: { $0.slotFault == nil }) { return "No eligible workers available" }
-            if meetingMode == true { return "Meeting mode · 1 Linux (target \(meetingModeCPUs ?? 2) vCPUs)" }
-            return "Accepting new jobs"
+            return meetingMode == true ? "Meeting mode · 1 Linux (target \(meetingModeCPUs ?? 2) vCPUs)" : "Accepting new jobs"
         case .starting: return "Agent starting"
         case .recovering: return "Recovering runners"
         case .stopping: return "Agent stopping"

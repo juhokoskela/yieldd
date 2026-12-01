@@ -25,12 +25,12 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 	queries := make(chan dns.Question, 2)
 	s, _ := testNetwork(t, func(network, address string) (net.Conn, error) {
 		if network != "tcp" || address != publicResolver {
-			t.Errorf("DNS used unexpected destination: %s %s", network, address)
+			t.Errorf("unexpected DNS destination: %s %s", network, address)
 		}
 		return permittedDial(t.Context(), network, address, func() ([]netip.Addr, error) { return nil, nil },
 			func(_ context.Context, network, address string) (net.Conn, error) {
 				if network != "tcp4" || address != publicResolver {
-					t.Errorf("DNS bypassed numeric destination validation: %s %s", network, address)
+					t.Errorf("DNS bypassed numeric validation: %s %s", network, address)
 				}
 				client, server := net.Pipe()
 				done := make(chan struct{})
@@ -40,62 +40,50 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 					defer server.Close()
 					server.SetDeadline(time.Now().Add(3 * time.Second))
 					wire := &dns.Conn{Conn: server}
-					query, err := wire.ReadMsg()
+					q, err := wire.ReadMsg()
 					if err != nil {
 						t.Error(err)
 						return
 					}
-					queries <- query.Question[0]
-					answer := new(dns.Msg)
-					answer.SetReply(query)
-					answer.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(8, 8, 8, 8)}}
-					if err := wire.WriteMsg(answer); err != nil {
+					queries <- q.Question[0]
+					ans := new(dns.Msg)
+					ans.SetReply(q)
+					ans.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(8, 8, 8, 8)}}
+					if err := wire.WriteMsg(ans); err != nil {
 						t.Error(err)
 					}
 				}()
 				return client, nil
 			})
 	})
-	for _, transport := range []string{"udp", "tcp"} {
-		var connection net.Conn
+	for _, tr := range []string{"udp", "tcp"} {
+		var conn net.Conn
 		var err error
-		if transport == "udp" {
-			connection, err = gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 168, 127, 1}), Port: 53}, ipv4.ProtocolNumber)
+		if tr == "udp" {
+			conn, err = gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 168, 127, 1}), Port: 53}, ipv4.ProtocolNumber)
 		} else {
-			connection, err = guestDial(t.Context(), s, gatewayIP+":53")
+			conn, err = guestDial(t.Context(), s, gatewayIP+":53")
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		query := new(dns.Msg)
-		query.SetQuestion("public.example.", dns.TypeA)
-		answer, _, err := (&dns.Client{Timeout: 3 * time.Second}).ExchangeWithConnContext(t.Context(), query, &dns.Conn{Conn: connection})
-		connection.Close()
-		if err != nil || answer == nil || len(answer.Answer) != 1 {
-			t.Fatalf("%s DNS response: %v %v", transport, answer, err)
-		}
+		noErr(t, err)
+		q := new(dns.Msg)
+		q.SetQuestion("public.example.", dns.TypeA)
+		ans, _, err := (&dns.Client{Timeout: 3 * time.Second}).ExchangeWithConnContext(t.Context(), q, &dns.Conn{Conn: conn})
+		conn.Close()
+		req(t, err == nil && ans != nil && len(ans.Answer) == 1, tr, ans, err)
 		select {
 		case got := <-queries:
-			if got != query.Question[0] {
-				t.Fatalf("upstream question changed: %v", got)
-			}
+			req(t, got == q.Question[0], "upstream question changed:", got)
 		case <-time.After(time.Second):
-			t.Fatal("guest DNS did not cross the checked dial")
+			t.Fatal("guest DNS did not cross checked dial")
 		}
 	}
-	// Exercise rejection through the installed gateway DNS handler, not only
-	// the handler's direct unit tests.
-	connection, err := guestDial(t.Context(), s, gatewayIP+":53")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Close()
-	query := new(dns.Msg)
-	query.SetQuestion("private.local.", dns.TypeTXT)
-	answer, _, err := (&dns.Client{Timeout: 3 * time.Second}).ExchangeWithConnContext(t.Context(), query, &dns.Conn{Conn: connection})
-	if err != nil || answer == nil || answer.Rcode != dns.RcodeRefused {
-		t.Fatalf("gateway did not refuse local TXT query: %v %v", answer, err)
-	}
+	conn, err := guestDial(t.Context(), s, gatewayIP+":53")
+	noErr(t, err)
+	defer conn.Close()
+	q := new(dns.Msg)
+	q.SetQuestion("private.local.", dns.TypeTXT)
+	ans, _, err := (&dns.Client{Timeout: 3 * time.Second}).ExchangeWithConnContext(t.Context(), q, &dns.Conn{Conn: conn})
+	req(t, err == nil && ans != nil && ans.Rcode == dns.RcodeRefused, ans, err)
 	select {
 	case got := <-queries:
 		t.Fatalf("rejected query reached upstream: %v", got)
@@ -103,63 +91,43 @@ func TestGuestDNSUsesOnlyCheckedPublicResolver(t *testing.T) {
 	}
 }
 
-func TestDNSRejectsLocalNamesAndUnneededTypes(t *testing.T) {
+func TestDNSRejectsLocalNamesUnneededTypesAndHostResolver(t *testing.T) {
 	counts := new(denialCounters)
-	handler := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) {
-		t.Error("rejected DNS query reached a host socket")
+	h := newRelayDNS(t.Context(), func(context.Context, string, string) (net.Conn, error) {
+		t.Error("rejected DNS dialed")
 		return nil, errDenied
 	}, counts)
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name string
 		kind uint16
 	}{
-		{"printer.local.", dns.TypeA}, {"host.LOCAL.", dns.TypeA},
-		{"printer.", dns.TypeA}, {"service.localhost.", dns.TypeA}, {"home.arpa.", dns.TypeA},
-		{"host.home.arpa.", dns.TypeA}, {"public.example.", dns.TypeTXT},
-		{"public.example.", dns.TypeCNAME}, {"public.example.", dns.TypeMX},
+		{"printer.local.", dns.TypeA}, {"host.LOCAL.", dns.TypeA}, {"printer.", dns.TypeA},
+		{"service.localhost.", dns.TypeA}, {"home.arpa.", dns.TypeA}, {"host.home.arpa.", dns.TypeA},
+		{"public.example.", dns.TypeTXT}, {"public.example.", dns.TypeCNAME}, {"public.example.", dns.TypeMX},
 		{"public.example.", dns.TypeNS}, {"public.example.", dns.TypeSRV}, {"public.example.", dns.TypeANY},
 	} {
-		query := new(dns.Msg)
-		query.SetQuestion(test.name, test.kind)
-		response := new(dnsRecorder)
-		handler.ServeDNS(response, query)
-		if response.message == nil || response.message.Rcode != dns.RcodeRefused {
-			t.Errorf("%s %d was not refused: %v", test.name, test.kind, response.message)
-		}
+		q, resp := new(dns.Msg), new(dnsRecorder)
+		q.SetQuestion(tc.name, tc.kind)
+		h.ServeDNS(resp, q)
+		req(t, resp.message != nil && resp.message.Rcode == dns.RcodeRefused, tc.name, tc.kind, resp.message)
 	}
-	var rejected uint64
-	report := readPolicyReport(t, counts)
-	for _, reason := range []string{"dns_malformed", "dns_local_name", "dns_record_type"} {
-		rejected += report.Reasons[reason].Total
-	}
-	if rejected != 12 {
-		t.Fatal("missing DNS denial counts", rejected)
-	}
-	query := new(dns.Msg)
-	query.SetQuestion("public.example.", dns.TypeAAAA)
-	response := new(dnsRecorder)
-	handler.ServeDNS(response, query)
-	if response.message == nil || response.message.Rcode != dns.RcodeSuccess || len(response.message.Answer) != 0 {
-		t.Fatal("IPv4-only service did not return AAAA NODATA")
-	}
-}
+	rep := readPolicyReport(t, counts)
+	req(t, rep.Reasons["dns_malformed"].Total+rep.Reasons["dns_local_name"].Total+rep.Reasons["dns_record_type"].Total == 12, rep)
 
-func TestDNSFailsClosedWhenResolverIsAHostAddress(t *testing.T) {
-	handler := newRelayDNS(t.Context(), func(ctx context.Context, network, address string) (net.Conn, error) {
+	q4, r4 := new(dns.Msg), new(dnsRecorder)
+	q4.SetQuestion("public.example.", dns.TypeAAAA)
+	h.ServeDNS(r4, q4)
+	req(t, r4.message != nil && r4.message.Rcode == dns.RcodeSuccess && len(r4.message.Answer) == 0, "expected AAAA NODATA")
+
+	h2 := newRelayDNS(t.Context(), func(ctx context.Context, network, address string) (net.Conn, error) {
 		return permittedDial(ctx, network, address,
 			func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil },
-			func(context.Context, string, string) (net.Conn, error) {
-				t.Error("dialed a host address")
-				return nil, errDenied
-			})
+			func(context.Context, string, string) (net.Conn, error) { t.Error("dialed host"); return nil, errDenied })
 	}, new(denialCounters))
-	query := new(dns.Msg)
-	query.SetQuestion("public.example.", dns.TypeA)
-	response := new(dnsRecorder)
-	handler.ServeDNS(response, query)
-	if response.message == nil || response.message.Rcode != dns.RcodeServerFailure {
-		t.Fatal("resolver policy failure was not returned to the guest")
-	}
+	q5, r5 := new(dns.Msg), new(dnsRecorder)
+	q5.SetQuestion("public.example.", dns.TypeA)
+	h2.ServeDNS(r5, q5)
+	req(t, r5.message != nil && r5.message.Rcode == dns.RcodeServerFailure, "resolver policy failure not returned")
 }
 
 type dnsRecorder struct{ message *dns.Msg }
@@ -176,9 +144,7 @@ func (*dnsRecorder) Hijack()                     {}
 func serveMockDNS(t *testing.T, respond func(*dns.Msg) *dns.Msg) (string, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	var conns, queries atomic.Int32
 	var wg sync.WaitGroup
 	t.Cleanup(func() { ln.Close(); wg.Wait() })
@@ -224,6 +190,7 @@ func cnameRR(name, target string, ttl uint32) dns.RR {
 }
 
 func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
+	// 1. Cacheability edge cases: CNAME chains, cycles, 32-RR cap, RFC 2181 high-bit TTL, truncated, NODATA.
 	tooMany := make([]dns.RR, maxDNSCacheAnswerRRs+1)
 	for i := range tooMany {
 		tooMany[i] = aRR("a.example.", 60, byte(i+1))
@@ -243,18 +210,17 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		{"truncated", &dns.Msg{MsgHdr: dns.MsgHdr{Truncated: true}, Answer: []dns.RR{aRR("a.example.", 60, 1)}}, 0},
 		{"too_many_rrs", &dns.Msg{Answer: tooMany}, 0},
 	} {
-		if got := cacheableTTL("a.example.", tc.ans); got != tc.want {
-			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
-		}
+		req(t, cacheableTTL("a.example.", tc.ans) == tc.want, tc.name, cacheableTTL("a.example.", tc.ans), tc.want)
 	}
 
+	// 2. Cache hit, TCP connection reuse across names, deterministic closed-peer retry, and live resolver revalidation.
 	var dropOnce atomic.Bool
 	addr, conns, queries := serveMockDNS(t, func(q *dns.Msg) *dns.Msg {
 		if q.Question[0].Name == "slow.example." {
 			time.Sleep(2200 * time.Millisecond)
 		}
 		if q.Question[0].Name == "drop.example." && dropOnce.CompareAndSwap(true, false) {
-			return nil
+			return nil // close pooled peer to force fresh dial retry
 		}
 		ans := new(dns.Msg)
 		ans.SetReply(q)
@@ -280,36 +246,20 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		r.ServeDNS(rec, q)
 		return rec.message
 	}
-	if ask("one.example.").Rcode != dns.RcodeSuccess || ask("ONE.EXAMPLE.").Rcode != dns.RcodeSuccess {
-		t.Fatal("cache hit failed")
-	}
-	if queries.Load() != 1 || conns.Load() != 1 {
-		t.Fatalf("expected 1 cached query on 1 conn, got queries=%d conns=%d", queries.Load(), conns.Load())
-	}
-	if ask("two.example.").Rcode != dns.RcodeSuccess || conns.Load() != 1 || queries.Load() != 2 {
-		t.Fatalf("expected pooled TCP reuse, got queries=%d conns=%d", queries.Load(), conns.Load())
-	}
-	if ask("slow.example.").Rcode != dns.RcodeSuccess || conns.Load() != 1 || queries.Load() != 3 {
-		t.Fatalf("expected >2s response on reused pooled conn without retry, got queries=%d conns=%d", queries.Load(), conns.Load())
-	}
+	req(t, ask("one.example.").Rcode == dns.RcodeSuccess && ask("ONE.EXAMPLE.").Rcode == dns.RcodeSuccess, "cache hit failed")
+	req(t, queries.Load() == 1 && conns.Load() == 1, "expected 1 cached query on 1 conn:", queries.Load(), conns.Load())
+	req(t, ask("two.example.").Rcode == dns.RcodeSuccess && conns.Load() == 1 && queries.Load() == 2, "expected pooled TCP reuse:", conns.Load(), queries.Load())
+	req(t, ask("slow.example.").Rcode == dns.RcodeSuccess && conns.Load() == 1 && queries.Load() == 3, "expected >2s response on reused pooled conn without retry:", conns.Load(), queries.Load())
 	dropOnce.Store(true)
-	if ask("drop.example.").Rcode != dns.RcodeSuccess || conns.Load() != 2 {
-		t.Fatalf("expected fresh dial retry after closed peer, got conns=%d", conns.Load())
-	}
+	req(t, ask("drop.example.").Rcode == dns.RcodeSuccess && conns.Load() == 2, "expected fresh dial retry after closed peer:", conns.Load())
 	denyResolver.Store(true)
-	if ask("blocked.example.").Rcode != dns.RcodeServerFailure {
-		t.Fatal("expected validateResolver rejection on pooled reuse")
-	}
+	req(t, ask("blocked.example.").Rcode == dns.RcodeServerFailure, "expected validateResolver rejection on pooled reuse")
 	r.poolMu.Lock()
 	idleAfterDeny := len(r.idleConns)
 	r.poolMu.Unlock()
-	if idleAfterDeny != 0 {
-		t.Fatalf("idle pool not drained on resolver denial: %d", idleAfterDeny)
-	}
+	req(t, idleAfterDeny == 0, "idle pool not drained on resolver denial:", idleAfterDeny)
 	report := readPolicyReport(t, counts)
-	if report.Reasons["destination_host"].Total != 1 || report.Reasons["dns_upstream_failed"].Total != 0 {
-		t.Fatalf("expected destination_host=1 and dns_upstream_failed=0, got %+v", report.Reasons)
-	}
+	req(t, report.Reasons["destination_host"].Total == 1 && report.Reasons["dns_upstream_failed"].Total == 0, report.Reasons)
 
 	// Verify bounded O(1) LRU eviction preserves hot entries at capacity.
 	rCache := newRelayDNS(t.Context(), nil, new(denialCounters))
@@ -320,19 +270,15 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		name := fmt.Sprintf("cold-%d.example.", i)
 		rCache.storeLocked(name, []dns.RR{aRR(name, 60, 2)}, expires)
 	}
-	if _, ok := rCache.cachedLocked("hot.example.", time.Now()); !ok {
-		rCache.mu.Unlock()
-		t.Fatal("hot entry missing before eviction")
-	}
+	_, hotBefore := rCache.cachedLocked("hot.example.", time.Now())
 	rCache.storeLocked("overflow.example.", []dns.RR{aRR("overflow.example.", 60, 3)}, expires)
 	cacheLen, orderLen := len(rCache.cache), rCache.cacheOrder.Len()
 	_, hotKept := rCache.cache["hot.example."]
 	_, coldEvicted := rCache.cache["cold-0.example."]
 	rCache.mu.Unlock()
-	if cacheLen != maxDNSCacheEntries || orderLen != maxDNSCacheEntries || !hotKept || coldEvicted {
-		t.Fatalf("unexpected cache state: len=%d order=%d hotKept=%v coldEvicted=%v", cacheLen, orderLen, hotKept, coldEvicted)
-	}
+	req(t, hotBefore && cacheLen == maxDNSCacheEntries && orderLen == maxDNSCacheEntries && hotKept && !coldEvicted, cacheLen, orderLen, hotKept, coldEvicted)
 
+	// 3. Singleflight coalescing, leader cancellation isolation (initiating caller cancels while follower still succeeds), and 64-waiter cap.
 	entered, release := make(chan struct{}, 32), make(chan struct{})
 	var dialCount atomic.Int32
 	r2 := newRelayDNS(t.Context(), func(dialCtx context.Context, _, _ string) (net.Conn, error) {
@@ -362,15 +308,12 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 		}()
 	}
 	cancelLeader()
-	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled initiating caller did not abort promptly: %v", err)
-	}
+	req(t, errors.Is(<-leaderErr, context.Canceled), "cancelled initiating caller did not abort promptly")
 	close(release)
 	wg.Wait()
-	if dialCount.Load() != 1 {
-		t.Fatalf("expected 1 coalesced upstream dial, got %d", dialCount.Load())
-	}
+	req(t, dialCount.Load() == 1, "expected 1 coalesced upstream dial, got:", dialCount.Load())
 
+	// Waiter cap bounds duplicate floods (>64) while internal lookup bypasses guest slots.
 	counts3 := new(denialCounters)
 	rel3 := make(chan struct{})
 	r3 := newRelayDNS(t.Context(), func(dialCtx context.Context, _, _ string) (net.Conn, error) {
@@ -386,14 +329,10 @@ func TestDNSCacheValidationCoalescingAndPooling(t *testing.T) {
 	qW, recW := new(dns.Msg), new(dnsRecorder)
 	qW.SetQuestion("flood.example.", dns.TypeA)
 	r3.ServeDNS(recW, qW)
-	if recW.message.Rcode != dns.RcodeServerFailure || readPolicyReport(t, counts3).Reasons["dns_saturated"].Total != 1 {
-		t.Fatal("waiter cap not enforced")
-	}
+	req(t, recW.message.Rcode == dns.RcodeServerFailure && readPolicyReport(t, counts3).Reasons["dns_saturated"].Total == 1, "waiter cap not enforced")
 	close(rel3)
 	rcode, records, err := r3.lookupInternalA(t.Context(), "internal.example.")
-	if err != nil || rcode != dns.RcodeSuccess || len(records) != 1 {
-		t.Fatalf("internal lookup starved by guest slots: rcode=%d err=%v", rcode, err)
-	}
+	req(t, err == nil && rcode == dns.RcodeSuccess && len(records) == 1, "internal lookup starved by guest slots:", rcode, err)
 	for range maxDNSUpstreamSlots {
 		<-r3.slots
 	}

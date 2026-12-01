@@ -48,17 +48,16 @@ func (l *lease) validateTransition(next *lease) error {
 		}
 		return nil
 	}
-	previous, current := l.Local, next.Local
-	if previous.Slot != current.Slot || previous.DeviceID != current.DeviceID ||
-		(previous.JobStarted && !current.JobStarted) || (previous.JobCompleted && (!current.JobCompleted || current.JobSucceeded != previous.JobSucceeded)) ||
-		(previous.Fenced && !current.Fenced) ||
-		(previous.FenceIntent && !current.FenceIntent && !current.Fenced && !current.JobStarted) ||
-		(previous.WorkflowRunID != 0 && current.WorkflowRunID != previous.WorkflowRunID) {
+	prev, cur := l.Local, next.Local
+	if prev.Slot != cur.Slot || prev.DeviceID != cur.DeviceID ||
+		(prev.JobStarted && !cur.JobStarted) || (prev.JobCompleted && !cur.JobCompleted) ||
+		(prev.Fenced && !cur.Fenced) || (prev.FenceIntent && !cur.FenceIntent && !cur.Fenced && !cur.JobStarted) ||
+		(prev.WorkflowRunID != 0 && cur.WorkflowRunID != prev.WorkflowRunID) {
 		return errors.New("local assignment identity and job progress cannot be reset")
 	}
-	if current.Phase == previous.Phase ||
-		(previous.Phase == localOffered && (current.Phase == localDeclined || current.Phase == localAccepted)) ||
-		(previous.Phase == localAccepted && current.Phase == localIssued) {
+	if cur.Phase == prev.Phase ||
+		(prev.Phase == localOffered && (cur.Phase == localDeclined || cur.Phase == localAccepted)) ||
+		(prev.Phase == localAccepted && cur.Phase == localIssued) {
 		return nil
 	}
 	return errors.New("invalid local assignment phase transition")
@@ -120,7 +119,7 @@ func (s *stateStore) Close() error { return errors.Join(s.lock.Close(), s.root.C
 func (s *stateStore) load(c config) (*state, error) {
 	value, err := s.read()
 	if errors.Is(err, os.ErrNotExist) {
-		value := &state{Config: c, Owner: uuid.NewString()}
+		value = &state{Config: c, Owner: uuid.NewString()}
 		return value, s.save(value)
 	}
 	if err != nil {
@@ -157,18 +156,15 @@ func (s *stateStore) read() (*state, error) {
 		return nil, errors.New("state file exceeded size limit")
 	}
 	var value state
-	// Recognize the old field only to give an actionable refusal, not to migrate it.
 	envelope := struct {
 		*state
 		PreviousLease json.RawMessage `json:"lease"`
 	}{state: &value}
-	decoder := json.NewDecoder(io.LimitReader(file, maximumStateBytes))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
+	if trailing, err := decodeStrictJSON(io.LimitReader(file, maximumStateBytes), &envelope); err != nil {
+		if trailing {
+			return nil, errors.New("unexpected trailing state data")
+		}
 		return nil, fmt.Errorf("read coordinator state: %w", err)
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("unexpected trailing state data")
 	}
 	if envelope.PreviousLease != nil {
 		return nil, previousVersionState
@@ -221,9 +217,7 @@ func (s *stateStore) save(value *state) error {
 	}
 	defer s.root.Remove(name)
 	_, writeErr := file.Write(data)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
 	}
 	if err := s.root.Rename(name, "state.json"); err != nil {
@@ -242,7 +236,7 @@ func (l *lease) validateLocal(device string) error {
 		return nil
 	}
 	a := l.Local
-	if (a.JobSucceeded && !a.JobCompleted) || (a.JobCompleted && !a.JobStarted) || ((a.JobStarted || a.JobCompleted || a.Fenced || a.FenceIntent) && a.Phase != localIssued) || (a.FenceIntent && a.Fenced) {
+	if (a.JobCompleted && !a.JobStarted) || ((a.JobStarted || a.JobCompleted || a.Fenced || a.FenceIntent) && a.Phase != localIssued) || (a.FenceIntent && a.Fenced) {
 		return errors.New("invalid local job state")
 	}
 	if device == "" || a.DeviceID != device || a.Slot < 0 || a.Slot >= maximumAssignments || a.Expires.IsZero() || l.DispatchIntent || a.WorkflowRunID < 0 {

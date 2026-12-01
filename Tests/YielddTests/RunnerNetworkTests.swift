@@ -7,183 +7,107 @@ import Virtualization
 @Suite struct RunnerNetworkTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"] != nil), arguments: [false, true])
     func realRelayAttachmentAndCleanupWithFakeVM(blockDirectoryRemoval: Bool) throws {
-        let executable = try #require(ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"])
-        let fixture = try ProbeBundleFixture()
-        defer { fixture.remove() }
-        let directories = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
-        defer { try? FileManager.default.removeItem(at: directories.rootURL) }
-        let machine = ProbeVirtualMachine()
-        let executor = RecordingProcessExecutor(outcomes: Array(repeating: .success(processResult()), count: 4))
+        let exe = try #require(ProcessInfo.processInfo.environment["YIELDD_TEST_RELAY"])
+        let fx = try ProbeBundleFixture(), dirs = try RunnerNetworkDirectories(stateDirectory: fx.rootURL)
+        defer { try? FileManager.default.removeItem(at: dirs.rootURL) }
+        let machine = ProbeVirtualMachine(), exec = RecordingProcessExecutor.succeeding(4)
         var socket: PacketSocket?
-        let backend = try MacOSVirtualizationBackend(
-            stateDirectory: fixture.rootURL, templateURL: fixture.templateURL, cloneRootURL: fixture.cloneRootURL,
-            executor: executor,
-            network: RunnerNetwork(stateDirectory: fixture.rootURL, platform: .macOS, executableURL: URL(fileURLWithPath: executable)),
-            requireEntitlement: {},
-            loadStorage: { nil }, makeMachine: { _, _, path in
-                socket = try PacketSocket(path: path.path)
-                return machine
-            }
-        )
+        let backend = try MacOSVirtualizationBackend(stateDirectory: fx.rootURL, templateURL: fx.templateURL, cloneRootURL: fx.cloneRootURL,
+            executor: exec, network: RunnerNetwork(stateDirectory: fx.rootURL, platform: .macOS, executableURL: URL(fileURLWithPath: exe)),
+            requireEntitlement: {}, loadStorage: { nil }, makeMachine: { _, _, path in socket = try PacketSocket(path: path.path); return machine })
         let id = RunnerID(value: "yieldd-network-integration")
         defer { try? backend.destroy(id) }
         try backend.create(id: id, memory: .full)
         let device = try #require(socket).device()
-        #expect(device.attachment is VZFileHandleNetworkDeviceAttachment)
-        #expect(device.macAddress.string == "02:00:00:00:00:02")
-        let request = try #require(executor.requests.first)
-        #expect(request.arguments.contains { $0.hasPrefix("ProxyCommand=/usr/bin/nc -U '") })
-        #expect(request.arguments.contains("runner@yieldd-macos-template"))
-        var previousSocket = socket
+        #expect(device.attachment is VZFileHandleNetworkDeviceAttachment && device.macAddress.string == "02:00:00:00:00:02")
+        let req = try #require(exec.requests.first)
+        #expect(req.arguments.contains { $0.hasPrefix("ProxyCommand=/usr/bin/nc -U '") } && req.arguments.contains("runner@yieldd-macos-template"))
+        var prev = socket
         machine.setState(.stopped)
         try backend.create(id: id, memory: .full)
-        #expect(machine.startCount == 2)
-        #expect(previousSocket !== socket)
-        previousSocket = nil
-        let endpoint = try directories.create(for: id).appendingPathComponent("n.vm")
-        #expect(FileManager.default.fileExists(atPath: endpoint.path))
+        #expect(machine.startCount == 2 && prev !== socket)
+        prev = nil
+        #expect(FileManager.default.fileExists(atPath: try dirs.create(for: id).appendingPathComponent("n.vm").path))
         if blockDirectoryRemoval {
-            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directories.rootURL.path)
-            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directories.rootURL.path) }
-            do {
-                try backend.destroy(id)
-                Issue.record("Relay directory removal unexpectedly succeeded")
-            } catch let RunnerSessionError.cleanupFailed(failures) {
-                #expect(failures.map(\.step) == [.network])
-            }
-            #expect(machine.isStopped)
-            #expect(try fixture.cloneRootContents().isEmpty)
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dirs.rootURL.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirs.rootURL.path) }
+            let err = try #require(#expect(throws: RunnerSessionError.self) { try backend.destroy(id) })
+            guard case let .cleanupFailed(failures) = err else { Issue.record("Unexpected: \(err)"); return }
+            try #expect(failures.map(\.step) == [.network] && machine.isStopped && fx.cloneRootContents().isEmpty)
         }
-        try backend.destroy(id)
-        socket = nil
-        #expect(machine.isStopped)
-        #expect(try fixture.cloneRootContents().isEmpty)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directories.rootURL.path).isEmpty)
+        try backend.destroy(id); socket = nil
+        try #expect(machine.isStopped && fx.cloneRootContents().isEmpty && FileManager.default.contentsOfDirectory(atPath: dirs.rootURL.path).isEmpty)
     }
 }
 
 @Test
-func runnerNetworkDirectoriesArePrivateShortAndRecoverable() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
+func runnerNetworkDirectoriesPrivacyRecoverySymlinksAndSweeps() throws {
+    let fx = try ProbeBundleFixture(), store = try RunnerNetworkDirectories(stateDirectory: fx.rootURL)
     defer { try? FileManager.default.removeItem(at: store.rootURL) }
     #expect(try store.rootURL.deletingLastPathComponent() == RunnerNetworkRelay.userTemporaryDirectory())
     try RunnerNetworkRelay.requirePrivateDirectory(store.rootURL.deletingLastPathComponent())
-    let first = RunnerID(value: "yieldd-network-first")
-    let second = RunnerID(value: "yieldd-network-second")
-    let kept = try store.create(for: first)
-    let orphan = try store.create(for: second)
+    let first = RunnerID(value: "yieldd-network-first"), second = RunnerID(value: "yieldd-network-second")
+    let kept = try store.create(for: first), orphan = try store.create(for: second)
     try Data("socket placeholder".utf8).write(to: orphan.appendingPathComponent("stale"))
-    for directory in [store.rootURL, kept, orphan] {
-        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
-        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
-        #expect((attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid())
+    for dir in [store.rootURL, kept, orphan] {
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o700 && (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid())
     }
     #expect(kept.appendingPathComponent("n.ssh").path.utf8.count < 104)
-    let recovered = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
+    let recovered = try RunnerNetworkDirectories(stateDirectory: fx.rootURL)
     #expect(recovered.rootURL == store.rootURL)
     try recovered.removeUnleased()
-    #expect(!FileManager.default.fileExists(atPath: kept.path))
-    #expect(!FileManager.default.fileExists(atPath: orphan.path))
-    try recovered.remove(first)
-    try recovered.remove(first)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: store.rootURL.path).isEmpty)
-    #expect(try RunnerNetworkDirectories(stateDirectory: fixture.rootURL.appendingPathComponent("other")).rootURL != store.rootURL)
-}
+    #expect(!FileManager.default.fileExists(atPath: kept.path) && !FileManager.default.fileExists(atPath: orphan.path))
+    try recovered.remove(first); try recovered.remove(first)
+    try #expect(FileManager.default.contentsOfDirectory(atPath: store.rootURL.path).isEmpty
+        && RunnerNetworkDirectories(stateDirectory: fx.rootURL.appendingPathComponent("other")).rootURL != store.rootURL)
 
-@Test
-func runnerNetworkDirectoriesRejectReplacedPaths() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
-    defer { try? FileManager.default.removeItem(at: store.rootURL) }
-    let id = RunnerID(value: "yieldd-network-first")
-    let directory = try store.create(for: id)
-    try FileManager.default.removeItem(at: directory)
-    try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: fixture.templateURL)
-    #expect(throws: POSIXError(.EACCES)) { try store.create(for: id) }
-    #expect(throws: POSIXError(.EACCES)) { try store.remove(id) }
+    let symDir = try store.create(for: first)
+    try FileManager.default.removeItem(at: symDir)
+    try FileManager.default.createSymbolicLink(at: symDir, withDestinationURL: fx.templateURL)
+    #expect(throws: POSIXError(.EACCES)) { try store.create(for: first) }
+    #expect(throws: POSIXError(.EACCES)) { try store.remove(first) }
     #expect(throws: RunnerSessionError.self) { try store.removeUnleased() }
-    #expect(FileManager.default.fileExists(atPath: fixture.templateURL.path))
-}
+    #expect(FileManager.default.fileExists(atPath: fx.templateURL.path))
+    try FileManager.default.removeItem(at: symDir)
 
-@Test
-func runnerNetworkSweepContinuesAfterInvalidEntries() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
-    defer { try? FileManager.default.removeItem(at: store.rootURL) }
-    let first = try store.create(for: RunnerID(value: "yieldd-network-bad-first"))
-    let last = try store.create(for: RunnerID(value: "yieldd-network-bad-last"))
-    let orphan = try store.create(for: RunnerID(value: "yieldd-network-valid"))
-    for entry in [first, last] {
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
-    }
-    do {
-        try store.removeUnleased()
-        Issue.record("Invalid entries were ignored")
-    } catch let RunnerSessionError.cleanupFailed(failures) {
-        #expect(failures.count == 2)
-    } catch {
-        Issue.record("Sweep did not collect individual failures: \(error)")
-    }
-    #expect(!FileManager.default.fileExists(atPath: orphan.path))
-    #expect(FileManager.default.fileExists(atPath: first.path))
-    #expect(FileManager.default.fileExists(atPath: last.path))
-}
-
-@Test
-func runnerNetworkPreflightRejectsMissingHelper() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let missing = fixture.rootURL.appendingPathComponent("missing-relay")
-    #expect(throws: RunnerNetworkError.self) { try RunnerNetwork.requireRelay(at: missing) }
+    let bad1 = try store.create(for: RunnerID(value: "yieldd-network-bad-first"))
+    let bad2 = try store.create(for: RunnerID(value: "yieldd-network-bad-last"))
+    let valid = try store.create(for: RunnerID(value: "yieldd-network-valid"))
+    for e in [bad1, bad2] { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: e.path) }
+    let sweepErr = try #require(#expect(throws: RunnerSessionError.self) { try store.removeUnleased() })
+    guard case let .cleanupFailed(failures) = sweepErr else { Issue.record("Unexpected: \(sweepErr)"); return }
+    #expect(failures.count == 2 && !FileManager.default.fileExists(atPath: valid.path)
+        && FileManager.default.fileExists(atPath: bad1.path) && FileManager.default.fileExists(atPath: bad2.path))
 }
 
 @Test(arguments: [false, true])
 func runnerNetworkFailedStartRemovesItsDirectory(cancelAfterCreation: Bool) throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
+    let fx = try ProbeBundleFixture(), store = try RunnerNetworkDirectories(stateDirectory: fx.rootURL)
     defer { try? FileManager.default.removeItem(at: store.rootURL) }
-    let network = try RunnerNetwork(
-        stateDirectory: fixture.rootURL, platform: .macOS, executableURL: fixture.rootURL.appendingPathComponent("missing-relay")
-    )
+    #expect(throws: RunnerNetworkError.self) { try RunnerNetwork.requireRelay(at: fx.rootURL.appendingPathComponent("missing-relay")) }
+    let network = try RunnerNetwork(stateDirectory: fx.rootURL, platform: .macOS, executableURL: fx.rootURL.appendingPathComponent("missing-relay"))
     var checks = 0
     #expect(throws: (any Error).self) {
         _ = try network.start(for: RunnerID(value: "yieldd-network-failed-start")) {
-            checks += 1
-            if cancelAfterCreation && checks == 2 { throw CancellationError() }
+            checks += 1; if cancelAfterCreation && checks == 2 { throw CancellationError() }
         }
     }
     #expect(try FileManager.default.contentsOfDirectory(at: store.rootURL, includingPropertiesForKeys: nil).isEmpty)
 }
 
 @Test
-func runnerNetworkRejectedStartPreservesExistingFiles() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
+func runnerNetworkPreservesExistingFilesOnRejectionAndSweepsOrphansWithoutCloneStorage() throws {
+    let fx = try ProbeBundleFixture(), store = try RunnerNetworkDirectories(stateDirectory: fx.rootURL)
     defer { try? FileManager.default.removeItem(at: store.rootURL) }
-    let id = RunnerID(value: "yieldd-network-existing")
-    let directory = try store.create(for: id)
-    let file = directory.appendingPathComponent("existing")
+    let id = RunnerID(value: "yieldd-network-existing"), file = try store.create(for: id).appendingPathComponent("existing")
     try Data("previous owner".utf8).write(to: file)
-    let network = try RunnerNetwork(stateDirectory: fixture.rootURL, platform: .macOS)
+    let network = try RunnerNetwork(stateDirectory: fx.rootURL, platform: .macOS)
     #expect(throws: POSIXError(.ENOTEMPTY)) { _ = try network.start(for: id, checkCancellation: {}) }
     #expect(try Data(contentsOf: file) == Data("previous owner".utf8))
-}
+    try store.remove(id)
 
-@Test
-func runnerNetworkOrphansAreRemovedEvenWhenCloneStorageIsMissing() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let store = try RunnerNetworkDirectories(stateDirectory: fixture.rootURL)
-    defer { try? FileManager.default.removeItem(at: store.rootURL) }
     let orphan = try store.create(for: RunnerID(value: "yieldd-network-orphan"))
-    #expect(throws: RunnerSessionError.self) {
-        try removeUnleasedRunnerFiles(in: fixture.rootURL)
-    }
+    #expect(throws: RunnerSessionError.self) { try removeUnleasedRunnerFiles(in: fx.rootURL) }
     #expect(!FileManager.default.fileExists(atPath: orphan.path))
 }
