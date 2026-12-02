@@ -139,6 +139,7 @@ async function runListener(runner, options) {
     const signal = AbortSignal.any([options.signal, pickup.signal]);
     const path = '/' + randomBytes(32).toString('hex');
     let timer;
+    let jobStarted = false;
     const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, (request, response) => {
         response.setHeader('Connection', 'close');
         request.resume();
@@ -151,6 +152,7 @@ async function runListener(runner, options) {
             return;
         }
         // Acknowledge only after latching pickup in supervisor state, before job steps can run.
+        jobStarted = true;
         clearTimeout(timer);
         response.writeHead(204).end();
     });
@@ -168,7 +170,7 @@ exec /usr/bin/curl --fail --silent --show-error --noproxy '*' --connect-timeout 
         await retryListener(runner, {
             ...options, signal,
             env: { ...options.env, ACTIONS_RUNNER_HOOK_JOB_STARTED: hook },
-        });
+        }, () => jobStarted);
     } finally {
         clearTimeout(timer);
         await new Promise(resolve => {
@@ -178,20 +180,21 @@ exec /usr/bin/curl --fail --silent --show-error --noproxy '*' --connect-timeout 
     }
 }
 
-async function retryListener(runner, options) {
+async function retryListener(runner, options, jobStarted) {
     while (true) {
         try {
             await runProcess(join(runner, 'bin/Runner.Listener'), ['run'], options);
             return;
         } catch (error) {
-            if (options.signal.aborted || error.exitCode !== 2) throw error;
-        }
-        console.log('Runner listener exited with status 2; retrying in five seconds.');
-        try {
-            await delay(5000, undefined, { signal: options.signal });
-        } catch (error) {
-            options.signal.throwIfAborted();
-            throw error;
+            if (options.signal.aborted || error.exitCode !== 2 || jobStarted()) throw error;
+            console.log('Runner listener exited with status 2; retrying in five seconds.');
+            try {
+                await delay(5000, undefined, { signal: options.signal });
+            } catch (delayError) {
+                options.signal.throwIfAborted();
+                throw delayError;
+            }
+            if (jobStarted()) throw error;
         }
     }
 }
