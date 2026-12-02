@@ -379,7 +379,12 @@ func authorizationExpirationPermanentRenewalAndPrecedence() throws {
     let r2 = f2.runner(backend: b2, accept: { _ in try testJIT() }, complete: { _ in }, wait: { #expect($0 == 2) },
         renew: { _, _ in if now2 >= 30 { throw ConnectedRunnerError.http(401, request: "POST /v1/renew (linux ARM64 slot 0)") }; return true }, currentTime: { now2 })
     let auth2 = r2.authorization
-    b2.onStatus = { [unowned b2] in if b2.statusPolls == 2 { now2 = 31; try auth2.check() } }
+    b2.onStatus = { [unowned b2] in
+        guard b2.statusPolls == 2 else { return }
+        now2 = 31
+        let process = ProcessExecutor(checkCancellation: auth2.check)
+        _ = try process.execute(ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"]))
+    }
     #expect(throws: ConnectedRunnerError.http(401, request: "POST /v1/renew (linux ARM64 slot 0)")) { try r2.run(connectedOffer, memory: .full) }
     try #expect(b2.destroyed && (f2.store.load() == nil))
 

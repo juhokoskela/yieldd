@@ -38,6 +38,19 @@ func poolFailureCancelsOtherSlotsAndPreservesFirstError() {
 }
 
 @Test
+func poolReportsCleanupFailureAfterAnotherSlotHasCancelled() {
+    let conflict = ConnectedRunnerError.registrationReconciliationRequired(testRunnerName)
+    let pool = RunnerPool(stop: RunnerPoolStop())
+    #expect(throws: conflict) {
+        try pool.run(slots: [0, 1]) { slot, stop in
+            if slot == 0 { throw CancellationError() }
+            stop.waitUntilRequested()
+            throw conflict
+        }
+    }
+}
+
+@Test
 func poolStopDeadlineCapacityWaitAndWakeupSemantics() throws {
     let stop = RunnerPoolStop(shutdownTimeout: 1)
     #expect(stop.executionDeadline() == nil)

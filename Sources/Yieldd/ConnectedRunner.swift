@@ -71,9 +71,12 @@ final class ConnectedRunner {
                         self.stateChanged(state)
                     }, currentTime: currentTime).run(id: id, pickupTimeout: 5 * 60)
             } catch {
-                let op: any Error = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error
-                failure = authorization.failure ?? op
-                if !jobStarted { preStartFailed(failure!) }
+                let cause: any Error
+                if let interruption = authorization.failure { cause = interruption }
+                else if case let ProcessExecutionError.cancelled(_, _, coordinator as ConnectedRunnerError) = error { cause = coordinator }
+                else { cause = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error }
+                failure = cause
+                if !jobStarted { preStartFailed(cause) }
             }
             let graceful = (failure as? ConnectedExecutionError) == .reclaimed
                 || (failure as? ConnectedExecutionError) == .operatorAborted || (failure.map(isCancellation) ?? false)
