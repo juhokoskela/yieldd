@@ -350,14 +350,18 @@ func (c *coordinator) HandleDesiredRunnerCount(ctx context.Context, count int) (
 		err = ctx.Err()
 	}
 	retryable := c.paused == nil || verificationPaused
+	providerRetryAt, verificationFailure := bootstrapVerificationRetry(err)
 	switch {
-	case retryable && retryableBootstrapVerification(err):
+	case retryable && verificationFailure:
 		if !verificationPaused || retryDue {
 			c.verificationRetryDelay = nextRetryDelay(c.verificationRetryDelay)
 			c.verificationRetryAt = time.Now().Add(c.verificationRetryDelay)
+			if providerRetryAt.After(c.verificationRetryAt) {
+				c.verificationRetryAt = providerRetryAt
+			}
 		}
 		if !verificationPaused || !slices.Equal(previousRunners, c.unverifiedRunners) || retryDue && c.verificationRetryDelay == verificationMaximumRetryDelay {
-			c.logger.Warn("Bootstrap status unverified; provisioning paused for automatic retry", "runners", c.unverifiedRunners, "retry_delay", c.verificationRetryDelay, "error", err)
+			c.logger.Warn("Bootstrap status unverified; provisioning paused for automatic retry", "runners", c.unverifiedRunners, "retry_delay", time.Until(c.verificationRetryAt), "error", err)
 		}
 		c.paused = err
 	case err != nil && !isJournalWrite(err) && !onlyCancellation(err) && c.hasIssuedLocal():

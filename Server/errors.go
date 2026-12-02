@@ -137,10 +137,24 @@ func statusReadError(err error) error {
 }
 
 func retryableBootstrapVerification(err error) bool {
-	return !isJournalWrite(err) && allCauses(err, func(err error) bool {
-		_, temporary := err.(*temporaryStatusError)
-		return err == bootstrapIdentityMismatch || temporary
+	_, retry := bootstrapVerificationRetry(err)
+	return retry
+}
+
+func bootstrapVerificationRetry(err error) (time.Time, bool) {
+	var retryAt time.Time
+	retry := !isJournalWrite(err) && allCauses(err, func(err error) bool {
+		temporary, ok := err.(*temporaryStatusError)
+		if !ok {
+			return err == bootstrapIdentityMismatch
+		}
+		var limited *rateLimitError
+		if errors.As(temporary, &limited) && limited.retryAt.After(retryAt) {
+			retryAt = limited.retryAt
+		}
+		return true
 	})
+	return retryAt, retry
 }
 
 func waitForRetry(ctx context.Context, delay time.Duration) error {

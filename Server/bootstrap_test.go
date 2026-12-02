@@ -136,6 +136,48 @@ func TestDemandRefreshAndOfferGuardrails(t *testing.T) {
 }
 
 func TestBootstrapVerificationPausesAndRecovery(t *testing.T) {
+	t.Run("honor_latest_status_rate_limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, w, store := multipleFallbackFixture(t, 2)
+			demandN(t, c, 2, 2)
+			names := c.names()
+			firstID := c.state.Leases[names[0]].RunID
+			start := time.Now()
+			w.onGetRun = func(_ context.Context, id int64) (*workflowRun, error) {
+				run, err := w.defaultGetRun(id)
+				reset := start.Add(2 * time.Minute)
+				if id == firstID {
+					reset = start.Add(time.Minute)
+				}
+				if time.Now().Before(reset) {
+					return nil, &rateLimitError{&apiError{http.StatusTooManyRequests}, reset}
+				}
+				return run, err
+			}
+			before := w.getCalls
+			loop, _ := startLoop(t, c)
+			mustLoopDemand(t, loop, 2)
+			time.Sleep(2*time.Minute - time.Second)
+			synctest.Wait()
+			mustLoopDemand(t, loop, 2)
+			mustInvoke(t, loop, func(context.Context) error {
+				if calls := w.getCalls - before; calls != 2 {
+					return fmt.Errorf("made %d status requests before the last reset, want 2", calls)
+				}
+				return nil
+			})
+			time.Sleep(time.Second)
+			synctest.Wait()
+			mustInvoke(t, loop, func(context.Context) error {
+				if c.paused != nil || w.getCalls != before+4 || w.dispatched != 2 || !slices.Equal(names, c.names()) {
+					return errors.New("queue did not resume with both original runs at the provider deadline")
+				}
+				return nil
+			})
+			must(t, len(mustLoad(t, store, c.state.Config).Leases) == 2, "retry changed the journal")
+		})
+	})
+
 	for _, failure := range []error{&apiError{502}, &apiError{429}, context.DeadlineExceeded} {
 		for _, slots := range []int{0, 1} {
 			t.Run(fmt.Sprintf("transient_during_identity_pause/%s/local=%d", failure, slots), func(t *testing.T) {
