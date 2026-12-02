@@ -13,7 +13,7 @@ on:
         required: true
       part:
         type: choice
-        options: [peers, bootstrap]
+        options: [peers, bootstrap, burst]
         required: true
 
 permissions:
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   swift:
-    if: inputs.part == 'peers'
+    if: inputs.part != 'bootstrap'
     name: Swift build and tests
     runs-on: yieldd-macos
     timeout-minutes: 20
@@ -123,7 +123,7 @@ jobs:
         run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" Scripts/ci-capacity-fence.cjs'
 
   bootstrap:
-    if: inputs.part == 'bootstrap'
+    if: inputs.part != 'peers'
     name: Bootstrap contract
     runs-on: ${{ inputs.arm == 'small' && format('yieldd-exp-small-{0}', inputs.sample) || 'yieldd' }}
     timeout-minutes: 5
@@ -144,7 +144,7 @@ jobs:
           done
 
   coordinator:
-    if: inputs.part == 'peers'
+    if: inputs.part != 'bootstrap'
     name: Coordinator contract
     runs-on: yieldd
     timeout-minutes: 10
@@ -185,7 +185,7 @@ jobs:
         run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" Scripts/ci-capacity-fence.cjs'
 
   check:
-    if: inputs.part == 'peers'
+    if: inputs.part != 'bootstrap'
     name: Relay and Container fork checks
     runs-on: yieldd-macos
     timeout-minutes: 30
