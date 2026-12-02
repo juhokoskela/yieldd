@@ -51,7 +51,7 @@ struct ArchiveCacheVolume {
             mount: mountPoint(in: stateDirectory), maximumMiB: 0, ownershipDescriptor: ownershipDescriptor, executor: executor)
         var info = stat()
         guard lstat(volume.image.path, &info) == 0 else { if errno == ENOENT { return }; throw lastPOSIXError() }
-        _ = try storage.validate(stateDirectory: stateDirectory, executor: executor)
+        _ = try storage.validate(stateDirectory: stateDirectory)
         try storage.validatePath(volume.image)
         try volume.detach()
     }

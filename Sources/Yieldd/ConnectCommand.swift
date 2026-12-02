@@ -70,7 +70,7 @@ func runConnectedService(
         let startupExecutor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
         try removeUnleasedRunnerFiles(in: directory, ownershipDescriptor: ownershipDescriptor, executor: startupExecutor, checkCancellation: stop.check)
         let storage = try RunnerStorage.required(in: directory)
-        try storage.validate(stateDirectory: directory, executor: startupExecutor)
+        try storage.validate(stateDirectory: directory)
         try RunnerNetwork.requireRelay()
         let memory = RunnerMemoryAdmission()
         let cachePolicy = try loadJobCachePolicy(in: directory)

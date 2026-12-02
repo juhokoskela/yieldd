@@ -22,7 +22,7 @@ struct Doctor {
          relayURL: URL = RunnerNetwork.bundledRelayURL, supportsAppleSilicon: @escaping () -> Bool = HostCapabilities.supportsAppleSilicon) {
         self.executor = executor; self.executableLocator = executableLocator; self.supportsAppleSilicon = supportsAppleSilicon
         self.stateDirectory = stateDirectory; self.relayURL = relayURL
-        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory, executor: executor) }
+        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory) }
     }
 
     private func probe(_ name: String, passed: String = "available", _ body: () throws -> Void) -> DoctorCheck {

@@ -41,6 +41,23 @@ func macOSStorageLossStopsVMButRetainsCleanupObligation() throws {
 }
 
 @Test
+func macOSBackendRetainsCloneWhenCleanupDeadlineExpires() throws {
+    let fixture = try ProbeBundleFixture()
+    defer { fixture.remove() }
+    let clones = MacOSRunnerCloneStore(rootURL: fixture.cloneRootURL)
+    let clone = try clones.bundleURL(for: macOSBackendID)
+    try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
+    var deadline: DispatchTime? = .now()
+    let backend = try makeBackend(fixture, executor: RecordingProcessExecutor(outcomes: []),
+                                  maximumExecutionDeadline: { deadline }, makeMachine: { _, _, _ in throw TestFailure.create })
+    #expect(throws: MacOSVirtualizationProbeError.self) { try backend.destroy(macOSBackendID) }
+    #expect(FileManager.default.fileExists(atPath: clone.path))
+    deadline = nil
+    try backend.destroy(macOSBackendID)
+    #expect(!FileManager.default.fileExists(atPath: clone.path))
+}
+
+@Test
 func macOSBackendPinsSSHToResolvedTemplateAfterSymlinkRetargeting() throws {
     let fixture = try ProbeBundleFixture(); defer { fixture.remove() }
     let link = fixture.rootURL.appendingPathComponent("Current.bundle")

@@ -33,7 +33,7 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
         self.network = try network ?? RunnerNetwork(stateDirectory: stateDirectory, platform: .linux)
         self.checkCancellation = checkCancellation; self.maximumExecutionDeadline = maximumExecutionDeadline
         self.loadStorage = loadStorage ?? {
-            let storage = try RunnerStorage.validated(in: stateDirectory, executor: executor)
+            let storage = try RunnerStorage.validated(in: stateDirectory)
             try storage.validateContainer(containerExecutable: containerURL, executor: executor)
             return storage
         }
@@ -179,7 +179,7 @@ struct AppleContainerSystem {
     var loadStorage: (() throws -> RunnerStorage)?
 
     func start() throws {
-        let storage = try (loadStorage ?? { try RunnerStorage.validated(in: stateDirectory, executor: executor) })()
+        let storage = try (loadStorage ?? { try RunnerStorage.validated(in: stateDirectory) })()
         try storage.validatePath(storage.containerURL)
         try executor.run(
             containerURL,

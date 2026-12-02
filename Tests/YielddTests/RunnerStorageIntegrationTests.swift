@@ -25,14 +25,17 @@ func storageQuotaStopsWritesButNotRecoveryJournal() throws {
         }
         if !mounted { fx.remove() }
     }
-    struct Info: Decodable { let APFSContainerReference: String }
+    struct Info: Decodable { let APFSContainerReference: String; let VolumeUUID: String }
     let info = try PropertyListDecoder().decode(Info.self, from: run("/usr/sbin/diskutil", ["info", "-plist", base.path]).stdout)
     _ = try run("/usr/sbin/diskutil", ["apfs", "addVolume", info.APFSContainerReference, "APFS", quotaName, "-quota", "67108864"])
+    let quotaInfo = try PropertyListDecoder().decode(Info.self, from: run("/usr/sbin/diskutil", ["info", "-plist", volume.path]).stdout)
+    #expect(try APFSQuotaVolume.read(at: base) == APFSQuotaVolume(uuid: info.VolumeUUID, quotaBytes: 0))
     let leases = try RunnerLeaseStore(directory: fx.directory.appendingPathComponent("journal"))
     let legacy = leases.directory.appendingPathComponent("macos-runners")
     try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: false)
     try Data().write(to: legacy.appendingPathComponent(".DS_Store"))
     let storage = try configureRunnerStorage(volume: volume, leaseStore: leases)
+    #expect(storage.volumeUUID == quotaInfo.VolumeUUID)
     try #expect(configureRunnerStorage(volume: volume, leaseStore: leases) == storage && storage.validate(stateDirectory: leases.directory).quotaBytes == 64 * 1_024 * 1_024)
     let template = volume.appendingPathComponent("Template.bundle"), tmplFx = try ProbeBundleFixture()
     try FileManager.default.copyItem(at: tmplFx.templateURL, to: template)
@@ -97,7 +100,6 @@ private final class StorageContainerExecutor: ProcessExecuting {
     var listed = true, removeBundle = false, deleteCount = 0, startArguments: [String]?
     init(storage: RunnerStorage, id: RunnerID) { self.storage = storage; self.id = id }
     func execute(_ req: ProcessRequest) throws -> ProcessResult {
-        if req.executableURL.path == "/usr/sbin/diskutil" { return try ProcessExecutor().execute(req) }
         switch Array(req.arguments.prefix(2)) {
         case ["system", "start"]: startArguments = req.arguments; return processResult()
         case ["system", "status"]: return processResult(stdout: "{\"status\":\"running\",\"paths\":{\"appRoot\":\"\(storage.containerURL.path)\"}}")

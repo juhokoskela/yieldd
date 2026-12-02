@@ -41,9 +41,9 @@ struct RunnerStorage: Codable, Equatable {
         return storage
     }
 
-    static func validated(in directory: URL, executor: any ProcessExecuting = ProcessExecutor()) throws -> Self {
+    static func validated(in directory: URL) throws -> Self {
         let storage = try required(in: directory)
-        try storage.validate(stateDirectory: directory, executor: executor)
+        try storage.validate(stateDirectory: directory)
         return storage
     }
 
@@ -56,8 +56,8 @@ struct RunnerStorage: Codable, Equatable {
     }
 
     @discardableResult
-    func validate(stateDirectory: URL, executor: any ProcessExecuting = ProcessExecutor()) throws -> APFSQuotaVolume {
-        let volume = try APFSQuotaVolume.read(at: volumeURL, using: executor)
+    func validate(stateDirectory: URL) throws -> APFSQuotaVolume {
+        let volume = try APFSQuotaVolume.read(at: volumeURL)
         try validate(volume, stateDirectory: stateDirectory)
         return volume
     }
@@ -150,27 +150,34 @@ struct RunnerStorage: Codable, Equatable {
 struct APFSQuotaVolume: Equatable {
     let uuid: String, quotaBytes: UInt64
 
-    static func read(at url: URL, using executor: any ProcessExecuting) throws -> Self {
-        let diskutil = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        let infoRes = try executor.execute(ProcessRequest(executableURL: diskutil, arguments: ["info", "-plist", url.path],
-                                                          timeout: 15, outputCapture: .tail(maxBytes: 64 * 1_024), cancellable: false))
-        guard infoRes.terminationReason == .exit, infoRes.terminationStatus == 0 else { throw RunnerStorageError.volumeUnavailable(path: url.path) }
-        struct Info: Decodable { let VolumeUUID: String; let MountPoint: String?; let FilesystemType: String }
-        let info = try PropertyListDecoder().decode(Info.self, from: infoRes.stdout)
-        guard info.FilesystemType == "apfs", info.MountPoint == url.path else { throw RunnerStorageError.volumeUnavailable(path: url.path) }
-        let listRes = try executor.run(diskutil, ["apfs", "list", "-plist"], timeout: 15, outputCapture: .tail(maxBytes: 1_024 * 1_024), cancellable: false)
-        guard let volume = try decode(listRes.stdout).first(where: { $0.uuid == info.VolumeUUID }) else {
-            throw RunnerStorageError.volumeUnavailable(path: url.path)
-        }
-        return volume
-    }
+    static func read(at url: URL) throws -> Self {
+        let path = url.path
+        let unavailable = RunnerStorageError.volumeUnavailable(path: path)
+        let fd = open(path, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw unavailable }
+        defer { _ = close(fd) }
 
-    static func decode(_ data: Data) throws -> [Self] {
-        struct Volume: Decodable { let APFSVolumeUUID: String; let CapacityQuota: UInt64 }
-        struct Container: Decodable { let Volumes: [Volume]? }
-        struct List: Decodable { let Containers: [Container] }
-        return try PropertyListDecoder().decode(List.self, from: data).Containers.flatMap {
-            ($0.Volumes ?? []).map { Self(uuid: $0.APFSVolumeUUID, quotaBytes: $0.CapacityQuota) }
+        var fs = statfs()
+        guard fstatfs(fd, &fs) == 0, fs.f_flags & UInt32(MNT_SNAPSHOT) == 0,
+              withUnsafeBytes(of: fs.f_fstypename, { $0.starts(with: "apfs\0".utf8) }) else { throw unavailable }
+        let mountPoint = withUnsafeBytes(of: fs.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard mountPoint == path else { throw unavailable }
+
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.volattr = ATTR_VOL_INFO | UInt32(ATTR_VOL_UUID | ATTR_VOL_QUOTA_SIZE)
+
+        // Darwin packs the total length, UUID and off_t at four-byte boundaries.
+        let uuidOffset = MemoryLayout<UInt32>.size
+        let quotaOffset = uuidOffset + MemoryLayout<uuid_t>.size
+        let size = quotaOffset + MemoryLayout<off_t>.size
+        return try withUnsafeTemporaryAllocation(byteCount: size, alignment: MemoryLayout<UInt32>.alignment) { buffer in
+            guard fgetattrlist(fd, &attributes, buffer.baseAddress!, size, 0) == 0,
+                  buffer.load(as: UInt32.self) == size else { throw unavailable }
+            let uuid = buffer.loadUnaligned(fromByteOffset: uuidOffset, as: uuid_t.self)
+            let quota = buffer.loadUnaligned(fromByteOffset: quotaOffset, as: off_t.self)
+            guard quota >= 0 else { throw unavailable }
+            return Self(uuid: UUID(uuid: uuid).uuidString, quotaBytes: UInt64(quota))
         }
     }
 }

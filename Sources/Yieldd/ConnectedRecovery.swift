@@ -33,7 +33,7 @@ func recoverConnectedPlatforms(
             let id = RunnerID(value: lease.offer.runner)
             try withConnectedRunnerActivity(id.value) {
                 switch store.platform {
-                case .macOS: try removeMacOSRunnerFiles(id, in: directory, executor: executor, makeCloneStore: makeCloneStore)
+                case .macOS: try removeMacOSRunnerFiles(id, in: directory, makeCloneStore: makeCloneStore)
                 case .linux:
                     let reusing = linux != nil
                     do { try linuxBackend().destroy(id) }
