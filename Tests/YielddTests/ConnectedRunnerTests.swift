@@ -83,7 +83,11 @@ func connectedRecoveryReleasesSleepAssertionAfterDestruction(_ fail: Bool) throw
     backend.onOperation = { try expectRunnerPreventsIdleSleep(id) }
     let runner = f.runner(backend: backend, accept: { _ in throw TestFailure.unexpectedBackendCall },
                           complete: { _ in try expectRunnerPreventsIdleSleep(id) })
+    var reported = false
+    runner.stateChanged = { if $0 == .capacityReleased(id) { reported = true } }
+    backend.afterGuestRemoval = { #expect(reported) }
     if fail { #expect(throws: TestFailure.machineCleanup) { try runner.recover() } } else { try runner.recover() }
+    #expect(reported == !fail)
     #expect(try runnerSleepAssertions(id).isEmpty)
 }
 
@@ -182,6 +186,7 @@ func connectedRunnerLifecyclePersistenceAndCapacityReporting() throws {
     let runner = f.runner(backend: backend, accept: { offer in #expect(try f.store.load()?.offer == offer); return try testJIT() },
         complete: { _ throws in try #expect(backend.destroyed && (f.store.load() != nil)); acknowledged = true })
     runner.stateChanged = { if $0 == .capacityReleased(RunnerID(value: connectedOffer.runner)) { #expect(released); reported = true } }
+    backend.afterGuestRemoval = { #expect(reported) }
     try runner.run(connectedOffer, memory: .constrained, releaseCapacity: { released = true })
     try #expect(acknowledged && reported && (f.store.load() == nil) && backend.configuration == ["yieldd-configure-runner", "--jit"])
     let delivered = try #require(backend.payload.flatMap { String(data: $0, encoding: .utf8) })
@@ -751,6 +756,7 @@ private final class ConnectedBackend: RunnerBackend {
     var configuration: [String] = []
     var payload: Data?
     var onOperation: () throws -> Void = {}, onStatus: () throws -> Void = {}
+    var afterGuestRemoval: () -> Void = {}
     var statusFailure: (any Error)?, startFailure: (any Error)?, configurationFailure: (any Error)?
     var statuses = [#"{"phase":"exited","jobStarted":true,"exitStatus":0}"#]
     init(failure: Failure? = nil) { self.failure = failure }
@@ -776,4 +782,9 @@ private final class ConnectedBackend: RunnerBackend {
         return processResult()
     }
     func destroy(_ id: RunnerID) throws { try onOperation(); if failure == .destroy { throw TestFailure.machineCleanup }; destroys += 1 }
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
+        try destroy(id)
+        guestRemoved()
+        afterGuestRemoval()
+    }
 }
