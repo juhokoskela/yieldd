@@ -43,6 +43,27 @@ GIT_CEILING_DIRECTORIES="$scratch" git -C source apply "$patch_directory/local-c
 GIT_CEILING_DIRECTORIES="$scratch" git -C release apply "$patch_directory/listener-exit-status.patch"
 bash "$patch_directory/test-listener-status.sh" "$scratch/release"
 
+if [[ $platform == osx-arm64 ]]; then
+    zstd_version=1.5.7
+    zstd_sha=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+    curl --fail --location --silent --show-error --retry 3 \
+        "https://github.com/facebook/zstd/releases/download/v$zstd_version/zstd-$zstd_version.tar.gz" -o zstd.tar.gz
+    printf '%s  %s\n' "$zstd_sha" zstd.tar.gz | "${digest[@]}" -c -
+    tar -xzf zstd.tar.gz
+    MACOSX_DEPLOYMENT_TARGET=13.0 /usr/bin/make -j4 -C "zstd-$zstd_version/programs" zstd-release \
+        CC='/usr/bin/clang -arch arm64' HAVE_THREAD=1 HAVE_ZLIB=0 HAVE_LZMA=0 HAVE_LZ4=0
+    zstd_dir="$scratch/release/externals/zstd"
+    mkdir "$zstd_dir"
+    cp "zstd-$zstd_version/programs/zstd" "zstd-$zstd_version/LICENSE" "$zstd_dir/"
+    ln -s zstd "$zstd_dir/zstdmt"
+    ln -s zstd "$zstd_dir/unzstd"
+    /usr/bin/lipo -verify_arch arm64 "$zstd_dir/zstd"
+    if [[ $(uname -m) == arm64 ]]; then
+        [[ $("$zstd_dir/zstd" --quiet --version) == "$zstd_version" ]]
+        [[ $(printf 'yieldd' | "$zstd_dir/zstdmt" -qc | "$zstd_dir/unzstd" -qc) == yieldd ]]
+    fi
+fi
+
 # Compile one managed assembly against the exact binaries the guest will load.
 # The listener, SDK dependencies, bundled runtime and Node executables stay at the release pin.
 cd source/src/Runner.Worker

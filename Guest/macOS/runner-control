@@ -79,6 +79,9 @@ worker() {
     fi
     rm "$state_directory/jit-config"
     export ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/.yieldd-job-started.sh"
+    if [[ -d "$runner_directory/externals/zstd" ]]; then
+        export PATH="$PATH:$runner_directory/externals/zstd"
+    fi
     # Keep the supervisor alive to publish the listener's signal exit status.
     # A caught trap resets to the default disposition in the executed listener.
     trap ':' INT

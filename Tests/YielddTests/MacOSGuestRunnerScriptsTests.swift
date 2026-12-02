@@ -33,6 +33,22 @@ func macOSJITIsPrivateConsumedOnceAndReportsPickup() throws {
 }
 
 @Test
+func macOSRunnerFindsBundledToolsAfterTemplateTools() throws {
+    let fixture = try MacOSGuestRunnerFixture(runScript: """
+        #!/bin/bash
+        bundled-test-tool && [[ $(command -v sh) != "$PWD/externals/zstd/sh" ]]
+        """)
+    let tools = fixture.homeURL.appendingPathComponent("actions-runner/externals/zstd")
+    try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+    for name in ["bundled-test-tool", "sh"] {
+        try writeExecutable(at: tools.appendingPathComponent(name), contents: "#!/bin/sh\nexit 0\n")
+    }
+    try fixture.configure(); try fixture.startAndWaitForExit()
+    let status = fixture.controlRequest("status")
+    #expect(try ProcessExecutor().execute(status).requireSuccess(for: status).stdoutText.contains(#""exitStatus":0"#))
+}
+
+@Test
 func localCacheRequiresTheInstalledWorkerAndEnablesItForTheJob() throws {
     let fixture = try MacOSGuestRunnerFixture(runScript: "#!/bin/bash\necho \"$YIELDD_LOCAL_CACHE\" > \"$HOME/cache-mode\"\n")
     let configure = fixture.request(script: macOSConfigureRunnerURL, arguments: ["--jit", "--local-cache"], standardInput: Data("private-jit\n".utf8))
