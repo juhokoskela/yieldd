@@ -39,6 +39,20 @@ func runLinksFollowTheAssignmentThroughPickupInterruptionAndSlotReuse() throws {
 }
 
 @Test
+func latestRunFollowsGuestRemovalOrderWhenTheMacClockMovesBack() throws {
+    let f = try AgentControlFixture(linuxSlots: 1), worker = "linux-0"
+    for (name, id): (String, Int64) in [(testRunnerName, 11), (testRunnerSecond, 12)] {
+        let offer = testOffer(runner: name), runner = RunnerID(value: name)
+        try #require(f.control.beginAssignment(worker: worker, offer: offer))
+        f.control.session(worker: worker, state: .jobStarted(runner, workflowRunID: id))
+        f.control.session(worker: worker, state: .capacityReleased(runner))
+        f.control.finishAssignment(worker: worker)
+        f.advance(-60)
+    }
+    #expect(f.control.snapshot.lastRun?.workflowRunID == 12)
+}
+
+@Test
 func slowCleanupDoesNotReplaceANewerFinishedRun() throws {
     let f = try AgentControlFixture(linuxSlots: 2)
     let first = testOffer(), second = testOffer(runner: testRunnerSecond, slot: 1)

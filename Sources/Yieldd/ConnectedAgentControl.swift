@@ -179,9 +179,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private var resumeGeneration: UInt64 = 0, assignments: Set<String> = []
     private var phase: AgentServicePhase = .starting, memory: RunnerMemoryAdmission?
     private var workers: [String: AgentWorkerStatus] = [:], lastError: AgentReportedError?
-    private var lastRun: AgentRecentRun?
-    // Coordinator cleanup can finish in a different order than guest removal.
-    private var capacityReleasedAt: [String: Date] = [:]
+    private var lastRun: (instant: ContinuousClock.Instant, run: AgentRecentRun)?
+    // Order by guest removal even if coordinator replies arrive late or the wall clock changes.
+    private var capacityReleasedAt: [String: (instant: ContinuousClock.Instant, date: Date)] = [:]
     private var policyObservers: [any NSObjectProtocol] = []
 
     init(directory: URL, configuration: ConnectedAgentConfiguration? = nil,
@@ -391,7 +391,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             lock.withLock {
                 guard workers[worker]?.runner == id.value else { return }
                 workers[worker]?.phase = .cleaningUp
-                if capacityReleasedAt[worker] == nil { capacityReleasedAt[worker] = currentDate() }
+                if capacityReleasedAt[worker] == nil { capacityReleasedAt[worker] = (.now, currentDate()) }
             }
             notifyStateChanged()
         case let .executionStopped(_, reason):
@@ -429,12 +429,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
     func finishAssignment(worker: String) {
         lock.withLock {
             assignments.remove(worker)
-            let finishedAt = capacityReleasedAt.removeValue(forKey: worker) ?? currentDate()
+            let finish = capacityReleasedAt.removeValue(forKey: worker) ?? (.now, currentDate())
             if let status = workers[worker], let repository = status.repository, let id = status.displayedRunID,
-               lastRun.map({ $0.finishedAt <= finishedAt }) ?? true {
+               lastRun.map({ $0.instant <= finish.instant }) ?? true {
                 let interruption = status.lastInterruption
-                lastRun = AgentRecentRun(repository: repository, workflowRunID: id, finishedAt: finishedAt,
+                let run = AgentRecentRun(repository: repository, workflowRunID: id, finishedAt: finish.date,
                     interruption: interruption?.runner == status.runner ? interruption?.reason : nil)
+                lastRun = (finish.instant, run)
             }
             workers[worker]?.clearAssignment()
         }
@@ -698,7 +699,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             version: 1, instanceID: instanceID, resumeGeneration: resumeGeneration,
             paused: reasons.contains { $0 != .reclaiming }, ready: phase == .ready, activeAssignments: assignments.count,
             recordedAt: now, phase: phase, server: server, deviceID: deviceID, memory: memory?.status,
-            workers: workers.values.sorted { $0.id < $1.id }, lastError: lastError, lastRun: lastRun,
+            workers: workers.values.sorted { $0.id < $1.id }, lastError: lastError, lastRun: lastRun?.run,
             pauseOnBattery: pauseOnBattery, pausedByBattery: (pauseOnBattery || meetingMode) && env.power.source == .battery,
             manuallyPaused: paused, admissionReasons: meetingMode ? reasons + [.meetingMode] : reasons,
             pausedUntil: pausedUntil, meetingMode: meetingMode, meetingModeUntil: meetingModeUntil,
