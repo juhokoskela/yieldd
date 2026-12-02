@@ -1,22 +1,28 @@
 name: CI
+run-name: mixed ${{ inputs.sample }} ${{ inputs.arm }} ${{ inputs.part }}
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
   workflow_dispatch:
-
-# Only first attempts on the same pull request share a group.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
-  cancel-in-progress: true
+    inputs:
+      sample:
+        type: string
+        required: true
+      arm:
+        type: choice
+        options: [stock, small]
+        required: true
+      part:
+        type: choice
+        options: [peers, bootstrap]
+        required: true
 
 permissions:
   contents: read
+  statuses: read
 
 jobs:
   swift:
+    if: inputs.part == 'peers'
     name: Swift build and tests
     runs-on: yieldd-macos
     timeout-minutes: 20
@@ -108,10 +114,18 @@ jobs:
           YIELDD_TEST_RELAY: ${{ github.workspace }}/.build/yieldd.app/Contents/Helpers/yieldd-network-relay
           YIELDD_TEST_COORDINATOR: ${{ github.workspace }}/.build/coordinator-protocol-test
         run: swift test --no-parallel
+      - name: Confirm experiment guest cleanup
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE: ${{ inputs.sample }}
+        run: python3 Scripts/ci-capacity-fence.py
 
   bootstrap:
+    if: inputs.part == 'bootstrap'
     name: Bootstrap contract
-    runs-on: yieldd
+    runs-on: ${{ inputs.arm == 'small' && format('yieldd-exp-small-{0}', inputs.sample) || 'yieldd' }}
     timeout-minutes: 5
     steps:
       - name: Check out
@@ -121,8 +135,16 @@ jobs:
       - name: Test without GitHub credentials or runner registration
         # JIT runners use <runner root>/_work/_temp. The action runs on the bundled Node 24.
         run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" --test .github/actions/bootstrap-runner/index.test.cjs'
+      - name: Record actual guest capacity
+        run: |
+          echo "Runner $RUNNER_NAME, $(nproc) vCPUs"
+          grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+          for f in memory.peak memory.events memory.max cpu.stat; do
+            echo "$f"; cat "/sys/fs/cgroup/yieldd.slice/$f"
+          done
 
   coordinator:
+    if: inputs.part == 'peers'
     name: Coordinator contract
     runs-on: yieldd
     timeout-minutes: 10
@@ -154,3 +176,38 @@ jobs:
           bash test-compose.sh
           docker buildx build --load -t local/yieldd-coordinator:dev .
           bash test-image.sh
+      - name: Confirm experiment guest cleanup
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE: ${{ inputs.sample }}
+        run: python3 Scripts/ci-capacity-fence.py
+
+  check:
+    if: inputs.part == 'peers'
+    name: Relay and Container fork checks
+    runs-on: yieldd-macos
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: Prototypes/RunnerNetwork/go.mod
+          cache-dependency-path: Prototypes/RunnerNetwork/go.sum
+      - name: Build and check without a VM or installed Container service
+        # The sibling Swift job runs the host suite, as it does on a PR.
+        run: GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
+      - name: Build the Container installer without installing it
+        run: Scripts/build-runner-container.sh
+      - name: Confirm experiment guest cleanup
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE: ${{ inputs.sample }}
+        run: python3 Scripts/ci-capacity-fence.py
