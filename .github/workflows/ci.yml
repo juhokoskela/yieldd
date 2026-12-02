@@ -64,7 +64,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .build/ci-cache-server
-          key: yieldd-rust-products-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ steps.rust-tools.outputs.id }}-${{ hashFiles('Cache/host.rs', 'Cache/cache-server.patch', 'Scripts/build-cache-server.sh', 'Scripts/prepare-patched-source.sh', '.cargo/config', '.cargo/config.toml', '.github/workflows/ci.yml') }}
+          key: yieldd-rust-products-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ steps.rust-tools.outputs.id }}-${{ hashFiles('Cache/host.rs', 'Cache/cache-server.patch', 'Scripts/build-cache-server.sh', 'Scripts/prepare-patched-source.sh', '.cargo/config', '.cargo/config.toml') }}
 
       - name: Cache Rust build products and crate downloads
         if: steps.rust-products.outputs.cache-hit != 'true'
@@ -91,7 +91,7 @@ jobs:
         working-directory: Prototypes/RunnerNetwork
         env:
           YIELDD_TEST_CACHE: ${{ github.workspace }}/.build/yieldd.app/Contents/Helpers/yieldd-cache-server
-        run: go test -race -modfile ../../.build/network-relay.mod -run '^TestArchiveRouting$' .
+        run: go test -count=1 -race -modfile ../../.build/network-relay.mod -run '^TestArchiveRouting$' .
 
       - name: Build coordinator protocol fixture
         working-directory: Server
