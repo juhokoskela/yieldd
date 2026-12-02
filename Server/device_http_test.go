@@ -273,6 +273,41 @@ func TestDeviceRouterSchedulingAndIsolation(t *testing.T) {
 }
 
 func TestDeviceHTTPProtocolAndDrain(t *testing.T) {
+	t.Run("completion_returns_the_workers_recorded_workflow_run", func(t *testing.T) {
+		for _, busy := range []bool{false, true} {
+			c, w, store, req := localFixture(t)
+			mustAccept(t, c, req)
+			mustJobCompleted(t, c, req.Runner, c.state.Leases[req.Runner].RunnerID, 54321, "success")
+			c.state = mustLoad(t, store, c.state.Config)
+			w.busy = busy
+			_, router := startLoop(t, c)
+			handler := router.deviceHandler(testToken)
+
+			other := req
+			other.Slot++
+			denied := requestDevice(handler, "renew", other)
+			must(t, denied.Code == 200 && strings.TrimSpace(denied.Body.String()) == `{"continue":false}`, denied)
+			wrongDevice, wrongOwner, absent := req, req, req
+			wrongDevice.DeviceID, wrongOwner.Owner, absent.Runner = "different", "unknown", fixtureRunner
+			for _, wrong := range []deviceRequest{other, wrongDevice, wrongOwner} {
+				out := requestDevice(handler, "complete", wrong)
+				must(t, out.Code == 409 && !strings.Contains(out.Body.String(), "54321"), out)
+			}
+			missing := requestDevice(handler, "complete", absent)
+			must(t, missing.Code == 200 && strings.TrimSpace(missing.Body.String()) == "{}", missing)
+
+			const metadata = `{"workflow_run_id":54321}`
+			out := requestDevice(handler, "complete", req)
+			must(t, out.Code == 200 && strings.TrimSpace(out.Body.String()) == metadata, out)
+			want := "{}"
+			if busy {
+				want = metadata
+			}
+			replay := requestDevice(handler, "complete", req)
+			must(t, replay.Code == 200 && strings.TrimSpace(replay.Body.String()) == want, replay)
+		}
+	})
+
 	t.Run("validation_shutdown_and_job_result", func(t *testing.T) {
 		c, _, _, req := localFixture(t)
 		var logs bytes.Buffer
