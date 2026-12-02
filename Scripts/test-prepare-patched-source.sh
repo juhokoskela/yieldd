@@ -39,17 +39,18 @@ expect_rejection() {
 # must preserve the real index, including when a caller stages the patched files.
 checkout="$fixture/fresh clone"
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
-[[ "$(<"$checkout/source")" == patched && "$(<"$checkout/added")" == added ]]
+test "$(<"$checkout/source")" = patched
+test "$(<"$checkout/added")" = added
 git -C "$checkout" diff --cached --quiet
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
 git -C "$checkout" add source added
 staged_tree=$(git -C "$checkout" write-tree)
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
-[[ "$(git -C "$checkout" write-tree)" == "$staged_tree" ]]
+test "$(git -C "$checkout" write-tree)" = "$staged_tree"
 
 new_checkout clean-cache
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
-[[ "$(<"$checkout/source")" == patched ]]
+test "$(<"$checkout/source")" = patched
 
 for state in pristine patched staged; do
     new_checkout "$state-extra-edit"
@@ -63,37 +64,37 @@ for state in pristine patched staged; do
         git -C "$checkout" apply --reverse --check "$patch"
     fi
     expect_rejection
-    [[ "$(<"$checkout/other")" == experimental ]]
-    [[ "$(git -C "$checkout" write-tree)" == "$before" ]]
-    if [[ "$state" != patched ]]; then [[ "$(<"$checkout/source")" == original ]]; fi
+    test "$(<"$checkout/other")" = experimental
+    test "$(git -C "$checkout" write-tree)" = "$before"
+    if [[ "$state" != patched ]]; then test "$(<"$checkout/source")" = original; fi
 done
 
 new_checkout patched-file-edit
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
 printf 'extra line\n' >> "$checkout/source"
 expect_rejection
-[[ "$(tail -1 "$checkout/source")" == 'extra line' ]]
+test "$(tail -1 "$checkout/source")" = 'extra line'
 
 for extra in untracked.go ignored.go; do
     new_checkout "$extra"
     prepare_checkout "$repository" "$revision" "$checkout" "$patch"
     printf 'unexpected source\n' > "$checkout/$extra"
     expect_rejection
-    [[ -f "$checkout/$extra" ]]
+    test -f "$checkout/$extra"
 done
 
 new_checkout deleted-file
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
 mv "$checkout/other" "$fixture/deleted-other"
 expect_rejection
-[[ ! -e "$checkout/other" ]]
+test ! -e "$checkout/other"
 
 new_checkout executable-change
 prepare_checkout "$repository" "$revision" "$checkout" "$patch"
 git -C "$checkout" config core.fileMode false
 chmod +x "$checkout/other"
 expect_rejection
-[[ -x "$checkout/other" ]]
+test -x "$checkout/other"
 
 for flag in assume-unchanged skip-worktree; do
     new_checkout "$flag"
@@ -101,7 +102,7 @@ for flag in assume-unchanged skip-worktree; do
     git -C "$checkout" update-index "--$flag" other
     printf 'hidden edit\n' > "$checkout/other"
     expect_rejection
-    [[ "$(<"$checkout/other")" == 'hidden edit' ]]
+    test "$(<"$checkout/other")" = 'hidden edit'
 done
 
 new_checkout wrong-revision
@@ -117,7 +118,7 @@ prepare_checkout "$repository" "$revision" "$checkout" "$patch" .build generated
 prepare_checkout "$repository" "$revision" "$checkout" "$patch" .build generated/helper.swift
 printf 'unexpected sibling\n' > "$checkout/generated/other.swift"
 expect_rejection .build generated/helper.swift
-[[ -f "$checkout/generated/other.swift" ]]
+test -f "$checkout/generated/other.swift"
 
 first=$(patched_source_directory "$fixture/cache" "$revision" "$patch")
 prepare_checkout "$repository" "$revision" "$first" "$patch"
@@ -125,14 +126,35 @@ printf 'another patch\n' > "$repository/source"
 git -C "$repository" add source
 git -C "$repository" diff --cached --binary > "$fixture/next.patch"
 second=$(patched_source_directory "$fixture/cache" "$revision" "$fixture/next.patch")
-[[ "$first" != "$second" ]]
+test "$first" != "$second"
 prepare_checkout "$repository" "$revision" "$second" "$fixture/next.patch"
-[[ "$(<"$first/source")" == patched && "$(<"$second/source")" == 'another patch' ]]
-[[ "$(patched_source_directory "$fixture/cache" "$revision" "$patch")" == "$first" ]]
-[[ "$(patched_source_directory "$fixture/cache" different-revision "$patch")" != "$first" ]]
+test "$(<"$first/source")" = patched
+test "$(<"$second/source")" = 'another patch'
+test "$(patched_source_directory "$fixture/cache" "$revision" "$patch")" = "$first"
+test "$(patched_source_directory "$fixture/cache" different-revision "$patch")" != "$first"
 prepare_checkout "$repository" "$revision" "$first" "$patch"
 checkout="$first"
 printf 'unexpected edit\n' > "$checkout/other"
 expect_rejection
+
+# Fetch only the pinned commit when upstream has advanced, then reuse it offline.
+git -C "$repository" -c commit.gpgsign=false commit -qm newer
+checkout="$fixture/pinned"
+if prepare_checkout "file://$fixture/offline" "$revision" "$checkout" "$patch" >/dev/null 2>&1; then exit 1; fi
+test ! -e "$checkout"
+
+mkdir -p "$fixture/template/hooks"
+printf '#!/bin/sh\ntouch unexpected\n' > "$fixture/template/hooks/post-checkout"
+chmod +x "$fixture/template/hooks/post-checkout"
+if GIT_TEMPLATE_DIR="$fixture/template" prepare_checkout "file://$repository" "$revision" "$checkout" "$patch" >/dev/null 2>&1; then exit 1; fi
+test ! -e "$checkout"
+
+prepare_checkout "file://$repository" "$revision" "$checkout" "$patch" &
+first_builder=$!
+prepare_checkout "file://$repository" "$revision" "$checkout" "$patch"
+wait "$first_builder"
+test "$(git -C "$checkout" rev-list --count --all)" = 1
+mv "$repository" "$fixture/offline"
+prepare_checkout "file://$repository" "$revision" "$checkout" "$patch"
 
 echo 'Patched-source checks passed; unexpected changes were rejected without discarding them.'
