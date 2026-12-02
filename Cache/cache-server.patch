@@ -1,3 +1,16 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0648cf2..aad85ee 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23,7 +23,7 @@ prometheus = { version = "0.14", default-features = false, features = ["process"
+ pbjson = "0.9"
+ prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+ reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+-rustix = { version = "1", default-features = false, features = ["fs", "std"] }
++rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
+ sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+ sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+ serde = { version = "1", features = ["derive"] }
 diff --git a/src/http.rs b/src/http.rs
 index e671dc0..50ff7ed 100644
 --- a/src/http.rs
@@ -40,7 +53,7 @@ index e671dc0..50ff7ed 100644
      async fn accept(&mut self) -> (Self::Io, Self::Addr) {
          let (stream, address) = Listener::accept(&mut self.listener).await;
 diff --git a/src/main.rs b/src/main.rs
-index 3b57986..f55d83b 100644
+index 3b57986..75ab760 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -12,6 +12,9 @@ mod storage;
@@ -61,7 +74,7 @@ index 3b57986..f55d83b 100644
          verifier: Arc::new(TokenVerifier::new(&config)?),
          metrics: Arc::new(Metrics::new()?),
          cleanup: Arc::new(Cleanup::new(Arc::clone(&storage), &config)),
-@@ -92,9 +96,14 @@ async fn shutdown_signal() {
+@@ -92,9 +96,26 @@ async fn shutdown_signal() {
  async fn serve(config: Config) -> Result<()> {
      tracing::info!("🚀 Starting GitHub Actions Cache Server ({})", version());
      let (host, port) = (config.host.clone(), config.port);
@@ -72,12 +85,24 @@ index 3b57986..f55d83b 100644
      let state = build_state(config, adapter).await?;
 +    if let Some(socket) = socket {
 +        let listener = tokio::net::UnixListener::bind(std::path::Path::new(&socket))?;
++        #[cfg(target_os = "macos")]
++        {
++            use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
++
++            // Darwin defaults to 8 KiB. Accepted streams inherit the listener's buffer.
++            const MIN_SEND_BUFFER: usize = 256 * 1024;
++            if socket_send_buffer_size(&listener).is_ok_and(|size| size < MIN_SEND_BUFFER)
++                && let Err(error) = set_socket_send_buffer_size(&listener, MIN_SEND_BUFFER)
++            {
++                tracing::debug!(%error, "could not enlarge the archive socket send buffer");
++            }
++        }
 +        return serve_requests(listener, state).await;
 +    }
      let listener = match host {
          Some(host) => TcpListener::bind((host.as_str(), port)).await?,
          None => match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
-@@ -106,9 +115,17 @@ async fn serve(config: Config) -> Result<()> {
+@@ -106,9 +127,17 @@ async fn serve(config: Config) -> Result<()> {
              }
          },
      };
