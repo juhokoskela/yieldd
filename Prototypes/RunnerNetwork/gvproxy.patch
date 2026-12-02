@@ -52,6 +52,54 @@ index 7b00312a..e2f63ae3 100644
  		})
  		go func() {
  			p.Run()
+diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_proxy.go
+index 246c554f..e94018ec 100644
+--- a/pkg/services/forwarder/udp_proxy.go
++++ b/pkg/services/forwarder/udp_proxy.go
+@@ -79,10 +79,6 @@
+ 		_ = proxyConn.SetReadDeadline(time.Now().Add(UDPConnTrackTimeout))
+ 	again:
+ 		read, err := proxyConn.Read(readBuf)
+-		if read == 0 && err == nil {
+-			// treat this condition same as EOF
+-			return
+-		}
+ 		if err != nil {
+ 			if err, ok := err.(*net.OpError); ok && err.Err == syscall.ECONNREFUSED {
+ 				// This will happen if the last write failed
+@@ -94,12 +90,8 @@
+ 			}
+ 			return
+ 		}
+-		for i := 0; i != read; {
+-			written, err := proxy.listener.WriteTo(readBuf[i:read], clientAddr)
+-			if err != nil {
+-				return
+-			}
+-			i += written
++		if _, err := proxy.listener.WriteTo(readBuf[:read], clientAddr); err != nil {
++			return
+ 		}
+ 	}
+ }
+@@ -133,14 +125,9 @@
+ 			go proxy.replyLoop(proxyConn, from, fromKey)
+ 		}
+ 		proxy.connTrackLock.Unlock()
+-		for i := 0; i != read; {
+-			_ = proxyConn.SetReadDeadline(time.Now().Add(UDPConnTrackTimeout))
+-			written, err := proxyConn.Write(readBuf[i:read])
+-			if err != nil {
+-				log.Errorf("Can't proxy a datagram to udp: %s\n", err)
+-				break
+-			}
+-			i += written
++		_ = proxyConn.SetReadDeadline(time.Now().Add(UDPConnTrackTimeout))
++		if _, err := proxyConn.Write(readBuf[:read]); err != nil {
++			log.Errorf("Can't proxy a datagram to udp: %s\n", err)
+ 		}
+ 	}
+ }
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
 index 944b618f..081524cd 100644
 --- a/pkg/tap/switch.go
