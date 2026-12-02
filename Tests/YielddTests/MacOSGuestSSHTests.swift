@@ -5,6 +5,7 @@ import Testing
 
 private let sshURL = URL(fileURLWithPath: "/usr/bin/ssh")
 private let testSSHSocket = URL(fileURLWithPath: "/private/relay/n.ssh")
+private let probeStarted = "\0"
 
 private func makeSSH(templateURL: URL = URL(fileURLWithPath: "/unused"), socketURL: URL = testSSHSocket,
                      executor: any ProcessExecuting) -> MacOSGuestSSH {
@@ -12,12 +13,11 @@ private func makeSSH(templateURL: URL = URL(fileURLWithPath: "/unused"), socketU
 }
 
 @Test
-func guestSSHBuildsCompleteTransportAndValidationCommands() throws {
+func guestSSHChecksReadinessInOnePinnedConnection() throws {
     let template = try GuestSSHTemplateFixture()
-    let executor = RecordingProcessExecutor.succeeding(2)
+    let executor = RecordingProcessExecutor.succeeding(1)
     let ssh = makeSSH(templateURL: template.temp.url, executor: executor)
-    try ssh.checkTransport(timeout: 4.25)
-    try ssh.validateGuest(timeout: 4.25)
+    try ssh.waitUntilReady(timeout: 4.25, currentTime: { 0 })
     let knownHosts = template.knownHostsURL.path.replacingOccurrences(of: "%", with: "%%")
     let args = [
         "-o", "ProxyCommand=/usr/bin/nc -U '/private/relay/n.ssh'", "-F", "/dev/null",
@@ -26,11 +26,10 @@ func guestSSHBuildsCompleteTransportAndValidationCommands() throws {
         "-o", "HostKeyAlias=yieldd-macos-template", "-o", "IdentitiesOnly=yes", "-o", "KbdInteractiveAuthentication=no",
         "-o", "PasswordAuthentication=no", "-o", "StrictHostKeyChecking=yes",
         "-o", "UserKnownHostsFile=\"\(knownHosts)\"", "runner@yieldd-macos-template",
+        #"printf '\000'; /Users/runner/bin/yieldd-runner-control ready"#,
     ]
-    let req: (String) -> ProcessRequest = {
-        ProcessRequest(executableURL: sshURL, arguments: args + [$0], timeout: 4.25, outputCapture: .tail(maxBytes: MacOSGuestSSH.outputTailBytes))
-    }
-    #expect(executor.requests == [req("/usr/bin/true"), req("/Users/runner/bin/yieldd-runner-control ready")])
+    #expect(executor.requests == [ProcessRequest(executableURL: sshURL, arguments: args, timeout: 4.25,
+                                                outputCapture: .tail(maxBytes: MacOSGuestSSH.outputTailBytes))])
 }
 
 @Test
@@ -94,112 +93,124 @@ func guestSSHValidatesTemplateCredentialsAndRejectsSymlinks() throws {
 
 @Test
 func guestConnectionRetriesTransportGUISessionAndReadinessTransportFailures() throws {
-    let clock1 = GuestConnectionClock()
-    let exec1 = RecordingProcessExecutor(outcomes: [.success(processResult(status: 255)), .success(processResult()), .success(processResult())])
-    try MacOSGuestConnection(ssh: makeSSH(executor: exec1), currentTime: clock1.read).waitUntilReady(wait: clock1.wait)
-    #expect(clock1.waits == [0.5] && exec1.requests.count == 3)
-    #expect(exec1.requests.allSatisfy {
-        $0.arguments.contains("runner@yieldd-macos-template") && $0.arguments.contains("ProxyCommand=/usr/bin/nc -U '/private/relay/n.ssh'")
-    })
-
-    let clock2 = GuestConnectionClock()
-    let exec2 = RecordingProcessExecutor(outcomes: [
-        .success(processResult()),
-        .success(processResult(stderr: "the runner account is not logged in", status: 1)),
-        .success(processResult(stderr: "the runner GUI launchd domain is unavailable", status: 1)),
-        .success(processResult()),
-    ])
-    try MacOSGuestConnection(ssh: makeSSH(executor: exec2), currentTime: clock2.read).waitUntilReady(wait: clock2.wait)
-    #expect(clock2.waits == [0.5, 0.5])
-    #expect(exec2.requests.map(\.arguments.last) == [
-        "/usr/bin/true", "/Users/runner/bin/yieldd-runner-control ready",
-        "/Users/runner/bin/yieldd-runner-control ready", "/Users/runner/bin/yieldd-runner-control ready",
-    ])
-
-    let clock3 = GuestConnectionClock()
+    let clock = GuestConnectionClock()
     let req = ProcessRequest(executableURL: sshURL, arguments: [], timeout: 5)
-    let exec3 = RecordingProcessExecutor(outcomes: [
-        .success(processResult()), .failure(ProcessExecutionError.timedOut(request: req, result: processResult())),
-        .success(processResult(stderr: "connection refused", status: 255)), .success(processResult()),
+    let executor = RecordingProcessExecutor(outcomes: [
+        .success(processResult(stderr: "connection refused", status: 255)),
+        .success(processResult(stdout: probeStarted, stderr: "the runner account is not logged in", status: 1)),
+        .failure(ProcessExecutionError.timedOut(request: req, result: processResult())),
+        .success(processResult(stdout: probeStarted, stderr: "connection lost", status: 255)),
+        .success(processResult(stdout: probeStarted)),
     ])
-    try MacOSGuestConnection(ssh: makeSSH(executor: exec3), currentTime: clock3.read).waitUntilReady(wait: clock3.wait)
-    #expect(exec3.requests.count == 4 && clock3.waits == [0.5, 0.5])
+    try makeSSH(executor: executor).waitUntilReady(currentTime: clock.read, wait: clock.wait)
+    #expect(executor.requests.count == 5 && clock.waits == [0.5, 0.5, 0.5, 0.5])
+    #expect(executor.requests.allSatisfy { $0.timeout == 5 && $0.arguments.last == executor.requests.first?.arguments.last })
 }
 
 @Test
 func guestConnectionTransportTimeoutAndNonRetryableTransportErrors() throws {
     let clock = GuestConnectionClock()
-    var attempts = 0
-    let timeoutConn = MacOSGuestConnection(currentTime: clock.read,
-        checkTransport: { _ in attempts += 1; throw sshFailure() },
-        validateGuest: { _ in Issue.record("Guest validation must not run") })
-    let timeoutErr = try #require(#expect(throws: MacOSGuestConnectionError.self) { try timeoutConn.waitUntilReady(timeout: 1, wait: clock.wait) })
+    let offline = RecordingProcessExecutor(outcomes: Array(repeating: .success(processResult(status: 255)), count: 2))
+    let timeoutConn = makeSSH(executor: offline)
+    let timeoutErr = try #require(#expect(throws: MacOSGuestConnectionError.self) { try timeoutConn.waitUntilReady(timeout: 1, currentTime: clock.read, wait: clock.wait) })
     guard case let .transportTimedOut(lastError) = timeoutErr else { Issue.record("Unexpected: \(timeoutErr)"); return }
-    #expect(lastError != nil && attempts == 2 && clock.waits == [0.5, 0.5])
+    #expect(lastError != nil && offline.requests.count == 2 && clock.waits == [0.5, 0.5])
 
-    let clock2 = GuestConnectionClock(); attempts = 0
-    let exit1Conn = MacOSGuestConnection(currentTime: clock2.read,
-        checkTransport: { _ in attempts += 1; throw sshFailure(status: 1, stderr: "transport failed") },
-        validateGuest: { _ in Issue.record("Guest validation must not run") })
-    let exit1Err = try #require(#expect(throws: ProcessExecutionError.self) { try exit1Conn.waitUntilReady(wait: clock2.wait) })
+    let clock2 = GuestConnectionClock()
+    let shellFailure = RecordingProcessExecutor(outcomes: [.success(processResult(stderr: "transport failed", status: 1))])
+    let exit1Conn = makeSSH(executor: shellFailure)
+    let exit1Err = try #require(#expect(throws: ProcessExecutionError.self) { try exit1Conn.waitUntilReady(currentTime: clock2.read, wait: clock2.wait) })
     guard case let .nonZeroExit(_, res) = exit1Err else { Issue.record("Unexpected: \(exit1Err)"); return }
-    #expect(res.terminationStatus == 1 && res.stderrText == "transport failed" && attempts == 1 && clock2.waits.isEmpty)
+    #expect(res.terminationStatus == 1 && res.stderrText == "transport failed" && shellFailure.requests.count == 1 && clock2.waits.isEmpty)
 
     let clock3 = GuestConnectionClock()
     let req = ProcessRequest(executableURL: sshURL, arguments: [])
-    let localConn = MacOSGuestConnection(currentTime: clock3.read,
-        checkTransport: { _ in throw ProcessExecutionError.waitFailed(request: req, underlying: TestFailure.create) },
-        validateGuest: { _ in Issue.record("Guest validation must not run") })
-    let waitErr = try #require(#expect(throws: ProcessExecutionError.self) { try localConn.waitUntilReady(wait: clock3.wait) })
+    let local = RecordingProcessExecutor(outcomes: [.failure(ProcessExecutionError.waitFailed(request: req, underlying: TestFailure.create))])
+    let localConn = makeSSH(executor: local)
+    let waitErr = try #require(#expect(throws: ProcessExecutionError.self) { try localConn.waitUntilReady(currentTime: clock3.read, wait: clock3.wait) })
     guard case .waitFailed(req, _) = waitErr else { Issue.record("Unexpected: \(waitErr)"); return }
     #expect(clock3.waits.isEmpty)
+}
+
+@Test
+func guestConnectionReportsTransportFailureWhenSSHDisconnectsBeforeTheExitStatus() throws {
+    let clock = GuestConnectionClock()
+    let dropped = processResult(stdout: probeStarted, stderr: "connection lost", status: 255)
+    let executor = RecordingProcessExecutor(outcomes: Array(repeating: .success(dropped), count: 2))
+    let conn = makeSSH(executor: executor)
+    let err = try #require(#expect(throws: MacOSGuestConnectionError.self) {
+        try conn.waitUntilReady(timeout: 1, currentTime: clock.read, wait: clock.wait)
+    })
+    guard case let .transportTimedOut(cause) = err,
+          case let .nonZeroExit(_, result) = cause else { Issue.record("Unexpected: \(err)"); return }
+    #expect(result == dropped && executor.requests.count == 2 && clock.waits == [0.5, 0.5])
 }
 
 @Test(arguments: [Int32(2), 126, 127])
 func guestConnectionPropagatesGuestValidationFailureWithoutRetry(status: Int32) throws {
     let clock = GuestConnectionClock()
-    var transportAttempts = 0, validationAttempts = 0
-    let conn = MacOSGuestConnection(currentTime: clock.read,
-        checkTransport: { _ in transportAttempts += 1 },
-        validateGuest: { _ in validationAttempts += 1; throw sshFailure(status: status) })
-    let err = try #require(#expect(throws: ProcessExecutionError.self) { try conn.waitUntilReady(wait: clock.wait) })
+    let executor = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: probeStarted, status: status))])
+    let conn = makeSSH(executor: executor)
+    let err = try #require(#expect(throws: ProcessExecutionError.self) { try conn.waitUntilReady(currentTime: clock.read, wait: clock.wait) })
     guard case let .nonZeroExit(_, result) = err else { Issue.record("Unexpected: \(err)"); return }
-    #expect(result.terminationStatus == status && transportAttempts == 1 && validationAttempts == 1 && clock.waits.isEmpty)
+    #expect(result.terminationStatus == status && executor.requests.count == 1 && clock.waits.isEmpty)
+}
+
+@Test(arguments: [false, true])
+func guestConnectionReportsWhichSideOfSSHStalled(helperStarted: Bool) throws {
+    let clock = GuestConnectionClock()
+    let req = ProcessRequest(executableURL: sshURL, arguments: [], timeout: 0.75)
+    let result = processResult(stdout: helperStarted ? probeStarted : "")
+    let executor = RecordingProcessExecutor(outcomes: [
+        .failure(ProcessExecutionError.timedOut(request: req, result: result)),
+        .success(processResult(stdout: probeStarted, status: 255)),
+    ])
+    let conn = makeSSH(executor: executor)
+    let err = try #require(#expect(throws: MacOSGuestConnectionError.self) {
+        try conn.waitUntilReady(timeout: 0.75, currentTime: clock.read, wait: clock.wait)
+    })
+    switch err {
+    case let .guestReadinessTimedOut(cause):
+        guard case .timedOut = cause else { Issue.record("Unexpected: \(err)"); return }
+        #expect(helperStarted)
+    case .transportTimedOut: #expect(!helperStarted)
+    }
 }
 
 @Test
 func guestConnectionReadinessDeadlineAndCancellation() throws {
     let clock = GuestConnectionClock()
-    var transportAttempts = 0, timeouts: [TimeInterval] = []
     let diagnostic = "the runner GUI launchd domain is unavailable; enable automatic login for runner"
-    let conn = MacOSGuestConnection(currentTime: clock.read,
-        checkTransport: { _ in transportAttempts += 1; if transportAttempts == 1 { throw sshFailure() } },
-        validateGuest: { timeout in
-            timeouts.append(timeout)
-            if timeout < 0.5 {
-                clock.wait(timeout)
-                throw ProcessExecutionError.timedOut(request: ProcessRequest(executableURL: sshURL, arguments: [], timeout: timeout), result: processResult())
-            }
-            throw sshFailure(status: 1, stderr: diagnostic)
-        })
-    let err = try #require(#expect(throws: MacOSGuestConnectionError.self) { try conn.waitUntilReady(timeout: 1.75, wait: clock.wait) })
+    let req = ProcessRequest(executableURL: sshURL, arguments: [], timeout: 0.25)
+    let executor = RecordingProcessExecutor(outcomes: [
+        .success(processResult(status: 255)),
+        .success(processResult(stdout: probeStarted, stderr: diagnostic, status: 1)),
+        .success(processResult(stdout: probeStarted, status: 255)),
+        .failure(ProcessExecutionError.timedOut(request: req, result: processResult())),
+    ])
+    let conn = makeSSH(executor: executor)
+    let err = try #require(#expect(throws: MacOSGuestConnectionError.self) {
+        try conn.waitUntilReady(timeout: 1.75, currentTime: clock.read, wait: clock.wait)
+    })
     guard case let .guestReadinessTimedOut(lastError) = err else { Issue.record("Unexpected: \(err)"); return }
     #expect(lastError != nil && err.localizedDescription.contains(diagnostic))
-    #expect(transportAttempts == 2 && timeouts == [1.25, 0.75, 0.25] && clock.waits == [0.5, 0.5, 0.5, 0.25] && clock.value == 1.75)
+    #expect(executor.requests.map(\.timeout) == [1.75, 1.25, 0.75, 0.25])
+    #expect(clock.waits == [0.5, 0.5, 0.5, 0.25] && clock.value == 1.75)
 
-    let clock2 = GuestConnectionClock(); var validationAttempts = 0
-    let cancelConn = MacOSGuestConnection(currentTime: clock2.read, checkTransport: { _ in },
-        validateGuest: { _ in validationAttempts += 1; throw sshFailure(status: 1) })
+    let clock2 = GuestConnectionClock()
+    let cancel = RecordingProcessExecutor(outcomes: [.success(processResult(stdout: probeStarted, status: 1))])
+    let cancelConn = makeSSH(executor: cancel)
     #expect(throws: SignalInterruption(signal: SIGTERM)) {
-        try cancelConn.waitUntilReady(checkCancellation: { if validationAttempts > 0 { throw SignalInterruption(signal: SIGTERM) } }, wait: clock2.wait)
+        try cancelConn.waitUntilReady(currentTime: clock2.read, checkCancellation: { if !cancel.requests.isEmpty { throw SignalInterruption(signal: SIGTERM) } }, wait: clock2.wait)
     }
-    #expect(validationAttempts == 1 && clock2.waits == [0.5])
+    #expect(cancel.requests.count == 1 && clock2.waits == [0.5])
 
-    let clock3 = GuestConnectionClock(); let req = ProcessRequest(executableURL: sshURL, arguments: [])
-    let procCancel = MacOSGuestConnection(currentTime: clock3.read, checkTransport: { _ in }, validateGuest: { _ in
-        throw ProcessExecutionError.cancelled(request: req, result: processResult(), underlying: SignalInterruption(signal: SIGTERM))
-    })
-    let cancelErr = try #require(#expect(throws: ProcessExecutionError.self) { try procCancel.waitUntilReady(wait: clock3.wait) })
+    let clock3 = GuestConnectionClock()
+    let interrupted = RecordingProcessExecutor(outcomes: [
+        .failure(ProcessExecutionError.cancelled(request: req, result: processResult(), underlying: SignalInterruption(signal: SIGTERM))),
+    ])
+    let procCancel = makeSSH(executor: interrupted)
+    let cancelErr = try #require(#expect(throws: ProcessExecutionError.self) { try procCancel.waitUntilReady(currentTime: clock3.read, wait: clock3.wait) })
     guard case let .cancelled(actual, _, underlying) = cancelErr else { Issue.record("Unexpected: \(cancelErr)"); return }
     #expect(actual == req && underlying as? SignalInterruption == SignalInterruption(signal: SIGTERM) && clock3.waits.isEmpty)
 }
@@ -210,10 +221,6 @@ func macOSGuestScriptsAreExecutableAndParseAsBash(filename: String) throws {
     #expect(FileManager.default.isExecutableFile(atPath: url.path))
     let req = ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/bash"), arguments: ["-n", url.path])
     try ProcessExecutor().execute(req).requireSuccess(for: req)
-}
-
-private func sshFailure(status: Int32 = 255, stderr: String = "connection refused") -> ProcessExecutionError {
-    .nonZeroExit(request: ProcessRequest(executableURL: sshURL, arguments: []), result: processResult(stderr: stderr, status: status))
 }
 
 private final class GuestSSHTemplateFixture {

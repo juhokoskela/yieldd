@@ -63,7 +63,7 @@ func macOSBackendPinsSSHToResolvedTemplateAfterSymlinkRetargeting() throws {
     let link = fixture.rootURL.appendingPathComponent("Current.bundle")
     let replacement = fixture.rootURL.appendingPathComponent("Replacement.bundle")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.templateURL)
-    let executor = RecordingProcessExecutor.succeeding(4)
+    let executor = RecordingProcessExecutor.succeeding(2)
     let backend = try makeBackend(fixture, templateURL: link, executor: executor, makeMachine: { url, _, _ in
         let disk = try Data(contentsOf: url.appendingPathComponent("Disk.img"))
         #expect(disk == fixture.disk)
@@ -75,7 +75,7 @@ func macOSBackendPinsSSHToResolvedTemplateAfterSymlinkRetargeting() throws {
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: replacement)
     try backend.create(id: macOSBackendID, memory: .full)
     try backend.exec(["/usr/bin/true"], on: macOSBackendID)
-    #expect(executor.requests.count == 3)
+    #expect(executor.requests.count == 2)
     let resolved = fixture.templateURL.resolvingSymlinksInPath()
     for req in executor.requests {
         #expect(req.arguments.contains(resolved.appendingPathComponent("SSHPrivateKey").path))
@@ -86,7 +86,7 @@ func macOSBackendPinsSSHToResolvedTemplateAfterSymlinkRetargeting() throws {
 @Test
 func macOSBackendCreatesOnceAndDestroysRepeatedly() throws {
     let fixture = try ProbeBundleFixture(); defer { fixture.remove() }
-    let machine = ProbeVirtualMachine(), executor = RecordingProcessExecutor.succeeding(3)
+    let machine = ProbeVirtualMachine(), executor = RecordingProcessExecutor.succeeding(1)
     let backend = try makeBackend(fixture, executor: executor, makeMachine: { url, memory, socket in
         #expect(socket == BackendRelay.socket && url.lastPathComponent == "yieldd-macos-test.bundle")
         #expect(!FileManager.default.fileExists(atPath: fixture.cloneRootURL.appendingPathComponent("yieldd-macos-test.creating").path))
@@ -96,7 +96,7 @@ func macOSBackendCreatesOnceAndDestroysRepeatedly() throws {
     })
     try backend.create(id: macOSBackendID, memory: .constrained)
     try backend.create(id: macOSBackendID, memory: .constrained)
-    #expect(machine.startCount == 1 && executor.requests.count == 2)
+    #expect(machine.startCount == 1 && executor.requests.count == 1)
     for req in executor.requests {
         #expect(req.arguments.contains("runner@yieldd-macos-template")
             && req.arguments.contains("ProxyCommand=/usr/bin/nc -U '\(BackendRelay.socket.path).ssh'")
@@ -120,7 +120,7 @@ func macOSBackendCleansCloneAfterCreationOrBootFailure(failBoot: Bool) throws {
 func macOSBackendCleansUpAfterReadinessFailureCancellationOrBootTimeout() throws {
     let f1 = try ProbeBundleFixture(); defer { f1.remove() }
     let m1 = ProbeVirtualMachine(), n1 = BackendNetwork()
-    let b1 = try makeBackend(f1, executor: RecordingProcessExecutor(outcomes: [.success(processResult()), .failure(TestFailure.runnerConfiguration)]),
+    let b1 = try makeBackend(f1, executor: RecordingProcessExecutor(outcomes: [.failure(TestFailure.runnerConfiguration)]),
         network: n1, makeMachine: { _, _, _ in m1 })
     #expect(throws: TestFailure.runnerConfiguration) { try b1.create(id: macOSBackendID, memory: .full) }
     try #expect(m1.stopCount == 1 && m1.isStopped && n1.relays.first?.stops == 1 && f1.cloneRootContents().isEmpty)
@@ -176,13 +176,13 @@ func macOSBackendRelayFailureGuardsStartupBootAndExec() throws {
     try #expect(m2.isStopped && n2.relays.first?.stops == 1 && f2.cloneRootContents().isEmpty)
 
     let f3 = try ProbeBundleFixture(); defer { f3.remove() }
-    let n3 = BackendNetwork(), m3 = ProbeVirtualMachine(), exec3 = RecordingProcessExecutor.succeeding(2)
+    let n3 = BackendNetwork(), m3 = ProbeVirtualMachine(), exec3 = RecordingProcessExecutor.succeeding(1)
     let b3 = try makeBackend(f3, executor: exec3, network: n3, makeMachine: { _, _, _ in m3 })
     try b3.create(id: macOSBackendID, memory: .full)
     let relay = try #require(n3.relays.first)
     relay.failure = TestFailure.runnerJob
     #expect(throws: TestFailure.runnerJob) { try b3.exec(["true"], on: macOSBackendID) }
-    #expect(exec3.requests.count == 2)
+    #expect(exec3.requests.count == 1)
     try b3.destroy(macOSBackendID)
     try #expect(m3.isStopped && relay.stops == 1 && f3.cloneRootContents().isEmpty)
 }
@@ -263,12 +263,12 @@ func macOSBackendHonorsShutdownDeadlineReplacesDeadRelayAndSerializesCreation() 
     try #expect(Data(contentsOf: identityURL) == identity && f3.cloneRootContents().map(\.lastPathComponent) == [clone.url.lastPathComponent])
 
     let f4 = try ProbeBundleFixture(); defer { f4.remove() }
-    let m4 = ProbeVirtualMachine(), exec4 = RecordingProcessExecutor.succeeding(2)
+    let m4 = ProbeVirtualMachine(), exec4 = RecordingProcessExecutor.succeeding(1)
     let b4 = try makeBackend(f4, executor: exec4, makeMachine: { _, _, _ in m4 })
     DispatchQueue.concurrentPerform(iterations: 20) { _ in
         do { try b4.create(id: macOSBackendID, memory: .full) } catch { Issue.record(error) }
     }
-    try #expect(m4.startCount == 1 && exec4.requests.count == 2 && f4.cloneRootContents().count == 1)
+    try #expect(m4.startCount == 1 && exec4.requests.count == 1 && f4.cloneRootContents().count == 1)
     try b4.destroy(macOSBackendID)
     try #expect(f4.cloneRootContents().isEmpty)
 }

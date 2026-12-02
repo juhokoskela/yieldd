@@ -81,7 +81,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                 machine.start(completion: completion.complete)
                 try completion.wait(operation: "starting the macOS virtual machine", deadline: continuousMonotonicSeconds() + bootTimeout, checkCancellation: checkGuest)
                 let checkRunning = { try checkGuest(); try MacOSVirtualMachineLifecycle.requireRunning(machine) }
-                try MacOSGuestConnection(ssh: ssh).waitUntilReady(checkCancellation: checkRunning, wait: wait)
+                try ssh.waitUntilReady(checkCancellation: checkRunning, wait: wait)
                 try checkRunning()
                 stateLock.withLock { guest.phase = .ready(machine) }
             } catch {
