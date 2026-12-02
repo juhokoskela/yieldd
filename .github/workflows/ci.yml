@@ -49,7 +49,24 @@ jobs:
             .build/workspace-state.json
           key: yieldd-swift-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
 
+      - name: Identify Rust cache build tools
+        id: rust-tools
+        run: |
+          rust=$(Scripts/build-cache-server.sh --toolchain-version)
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          os=$(sw_vers -buildVersion)
+          id=$(printf '%s\n' "$rust" "$sdk" "$os" | shasum -a 256)
+          echo "id=${id%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache archive service and test executable
+        id: rust-products
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/ci-cache-server
+          key: yieldd-rust-products-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ steps.rust-tools.outputs.id }}-${{ hashFiles('Cache/host.rs', 'Cache/cache-server.patch', 'Scripts/build-cache-server.sh', 'Scripts/prepare-patched-source.sh', '.cargo/config', '.cargo/config.toml', '.github/workflows/ci.yml') }}
+
       - name: Cache Rust build products and crate downloads
+        if: steps.rust-products.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -59,11 +76,15 @@ jobs:
           key: yieldd-cargo-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Scripts/build-cache-server.sh', 'Cache/cache-server.patch') }}
           restore-keys: yieldd-cargo-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-
 
+      - name: Build archive service and test executable
+        if: steps.rust-products.outputs.cache-hit != 'true'
+        run: Scripts/build-cache-server.sh --ci-products
+
       - name: Build and verify signed app
-        run: Scripts/build-local-app.sh
+        run: Scripts/build-local-app.sh --ci-products
 
       - name: Test archive storage and cache policy
-        run: Scripts/build-cache-server.sh --test
+        run: .build/ci-cache-server/yieldd-cache-tests
 
       - name: Verify cache authorization and archive transfers
         working-directory: Prototypes/RunnerNetwork

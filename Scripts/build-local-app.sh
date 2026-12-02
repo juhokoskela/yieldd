@@ -7,6 +7,11 @@ repository_directory=$(dirname -- "$script_directory")
 executable="$repository_directory/.build/release/yieldd"
 entitlements="$repository_directory/Packaging/yieldd.entitlements"
 signing_identity=${YIELDD_SIGNING_IDENTITY:--}
+case "$#:${1:-}" in
+    0:) cache_products="$repository_directory/.build" ;;
+    1:--ci-products) cache_products="$repository_directory/.build/ci-cache-server" ;;
+    *) echo "Usage: $0 [--ci-products]" >&2; exit 2 ;;
+esac
 
 cd "$repository_directory"
 if [ "$signing_identity" != "-" ] && ! security find-identity -v -p codesigning |
@@ -17,7 +22,7 @@ then
 fi
 swift build -c release
 bash Scripts/build-network-relay.sh
-bash Scripts/build-cache-server.sh
+if [ "$#" -eq 0 ]; then bash Scripts/build-cache-server.sh; fi
 plutil -lint Packaging/Info.plist Packaging/dev.yieldd.agent.plist "$entitlements" >/dev/null
 
 staging=$(mktemp -d "$repository_directory/.build/.yieldd-package.XXXXXX")
@@ -32,8 +37,8 @@ cp Packaging/dev.yieldd.agent.plist "$application/Contents/Library/LaunchAgents/
 cp "$executable" "$application/Contents/MacOS/yieldd-menu"
 ln -s yieldd-menu "$application/Contents/MacOS/yieldd"
 mkdir -p "$application/Contents/Resources"
-cp .build/cache-server-LICENSE "$application/Contents/Resources/"
-cp .build/yieldd-network-relay .build/yieldd-cache-server "$application/Contents/Helpers/"
+cp "$cache_products/cache-server-LICENSE" "$application/Contents/Resources/"
+cp .build/yieldd-network-relay "$cache_products/yieldd-cache-server" "$application/Contents/Helpers/"
 codesign --force --sign "$signing_identity" --identifier dev.yieldd.cache-server \
     "$application/Contents/Helpers/yieldd-cache-server"
 codesign --force --sign "$signing_identity" --identifier dev.yieldd.network-relay \

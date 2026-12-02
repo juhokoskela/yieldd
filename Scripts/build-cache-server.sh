@@ -2,9 +2,18 @@
 set -euo pipefail
 
 case "$#:${1:-}" in
-    0:|1:--test) ;;
-    *) echo "Usage: $0 [--test]" >&2; exit 2 ;;
+    0:|1:--test|1:--ci-products|1:--toolchain-version) ;;
+    *) echo "Usage: $0 [--test | --ci-products | --toolchain-version]" >&2; exit 2 ;;
 esac
+
+toolchain=1.99
+if ! rustup run "$toolchain" cargo --version >/dev/null 2>&1; then
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update >&2
+fi
+if [[ "${1:-}" == --toolchain-version ]]; then
+    rustup run "$toolchain" rustc -vV
+    exec rustup run "$toolchain" cargo -vV
+fi
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$repo_root/Scripts/prepare-patched-source.sh"
@@ -20,14 +29,20 @@ build_hash=$( { printf '%s\n' "${source_dir##*/}"; cat "$YIELDD_CACHE_ADAPTER"; 
 export BUILD_HASH="${build_hash%% *}"
 export CARGO_TARGET_DIR="$repo_root/.build/cache-server-target"
 cd "$source_dir"
-toolchain=1.99
-if ! rustup run "$toolchain" cargo --version >/dev/null 2>&1; then
-    rustup toolchain install "$toolchain" --profile minimal --no-self-update
-fi
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo_args=(--release --locked --bin github-actions-cache-server)
 if [[ "${1:-}" == --test ]]; then
-    exec cargo "+$toolchain" test --release --locked --bin github-actions-cache-server
+    exec cargo "+$toolchain" test "${cargo_args[@]}"
 fi
-cargo "+$toolchain" build --release --locked --bin github-actions-cache-server
-cp "$CARGO_TARGET_DIR/release/github-actions-cache-server" "$repo_root/.build/yieldd-cache-server"
-cp LICENSE "$repo_root/.build/cache-server-LICENSE"
+cargo "+$toolchain" build "${cargo_args[@]}"
+destination="$repo_root/.build"
+if [[ "${1:-}" == --ci-products ]]; then
+    test_binary=$(cargo "+$toolchain" test "${cargo_args[@]}" --no-run --message-format=json-render-diagnostics |
+        jq -ers 'map(select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable)
+            | if length == 1 then .[0] else error("Expected one cache server test executable") end')
+    destination="$destination/ci-cache-server"
+    mkdir -p "$destination"
+    cp "$test_binary" "$destination/yieldd-cache-tests"
+fi
+cp "$CARGO_TARGET_DIR/release/github-actions-cache-server" "$destination/yieldd-cache-server"
+cp LICENSE "$destination/cache-server-LICENSE"
