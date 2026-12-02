@@ -149,6 +149,98 @@ func openCompanionMenuReplacesOfflineActionsWhenTheAgentRecovers() async throws 
 }
 
 @MainActor @Test
+func openCompanionMenuDropsLiveActionsWhileOfflineDiagnosticsArePending() async throws {
+    let fixture = try AgentControlFixture()
+    let online = Mutex(true), reads = Mutex(0), release = DispatchSemaphore(value: 0)
+    let model = CompanionModel(request: { command in
+        guard online.withLock({ $0 }) else { throw AgentControlError.unavailable }
+        return try fixture.control.request(command)
+    }, loadDiagnostics: {
+        reads.withLock { $0 += 1 }
+        _ = release.wait(timeout: .now() + 8)
+        return AgentStatusReport(registration: .requiresApproval, configuration: nil, live: nil,
+                                 unavailableReason: "unavailable", lastFailure: nil)
+    })
+    await model.update()
+    let menu = NSMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    try #require(menu.item(withTitle: "Pause New Jobs") != nil)
+    online.withLock { $0 = false }
+    delegate.menuWillOpen(menu)
+    defer {
+        release.signal()
+        delegate.menuDidClose(menu)
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    }
+
+    try await pollUntil { reads.withLock { $0 } > 0 && menu.item(withTitle: "Check Again") != nil }
+    #expect(menu.item(withTitle: "Pause New Jobs") == nil)
+    let retry = try #require(menu.item(withTitle: "Check Again"))
+    #expect(await model.update() != nil)
+    online.withLock { $0 = true }
+    #expect(NSApplication.shared.sendAction(try #require(retry.action), to: retry.target, from: retry))
+    try await pollUntil { menu.item(withTitle: "Pause New Jobs") != nil }
+    #expect(menu.item(withTitle: "Pause New Jobs") != nil && menu.item(withTitle: "Check Again") == nil)
+    #expect(reads.withLock { $0 } == 1)
+}
+
+@MainActor @Test(arguments: [false, true], [false, true])
+func companionCoalescesDiagnosticsAcrossConnectionChanges(startsOnline: Bool, endsOnline: Bool) async throws {
+    let fixture = try AgentControlFixture(), online = Mutex(startsOnline)
+    let reads = Mutex((active: 0, peak: 0, sources: [String]()))
+    let release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    @Sendable func read(_ source: String) -> AgentReportedError {
+        let count = reads.withLock {
+            $0.active += 1
+            $0.peak = max($0.peak, $0.active)
+            $0.sources.append(source)
+            return $0.sources.count
+        }
+        if count == 1 { _ = release.wait(timeout: .now() + 8) }
+        reads.withLock { $0.active -= 1 }
+        return AgentReportedError(message: "\(source) \(count)")
+    }
+
+    let model = CompanionModel(request: { command in
+        guard online.withLock({ $0 }) else { throw AgentControlError.unavailable }
+        return try fixture.control.request(command)
+    }, loadDiagnostics: {
+        AgentStatusReport(registration: .requiresApproval, configuration: nil, live: nil,
+                          unavailableReason: "unavailable", lastFailure: read("offline"))
+    }, loadRecordedFailure: { read("live") })
+    var published: [String] = []
+    model.historyChanged = { [weak model] in
+        if let message = model?.recordedFailure?.message { published.append(message) }
+    }
+    await model.update()
+    try await pollUntil { reads.withLock { $0.active == 1 } }
+    try #require(reads.withLock { $0.active == 1 })
+    let initialRead = try #require(model.diagnosticsTask)
+
+    for cycle in 0..<8 {
+        online.withLock { $0 = false }
+        #expect(await model.update() != nil && model.snapshot == nil)
+        online.withLock { $0 = true }
+        #expect(await model.update(cycle.isMultiple(of: 2) ? "pause" : "status") == nil && model.snapshot != nil)
+    }
+    if !endsOnline {
+        online.withLock { $0 = false }
+        #expect(await model.update() != nil && model.snapshot == nil)
+    }
+    #expect(reads.withLock { $0.sources.count } == 1)
+    release.signal()
+    await initialRead.value
+    await model.diagnosticsTask?.value
+
+    let finalSource = endsOnline ? "live" : "offline"
+    #expect(reads.withLock { $0.peak } == 1)
+    #expect(reads.withLock { $0.sources } == [startsOnline ? "live" : "offline", finalSource])
+    #expect(published == ["\(finalSource) 2"])
+    #expect(model.unavailableReport?.lastFailure?.message == (endsOnline ? nil : "offline 2"))
+}
+
+@MainActor @Test
 func companionRejectionPersistenceAndLostReplyRecovery() async throws {
     let fx = try AgentControlFixture()
     let rejectModel = CompanionModel { cmd in

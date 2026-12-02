@@ -221,18 +221,19 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
     let suite = "dev.yieldd.tests.history." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    func offlineModel(_ report: AgentStatusReport) -> CompanionModel {
-        CompanionModel(request: { _ in throw AgentControlError.unavailable }, loadDiagnostics: { report }, defaults: defaults)
+    func offlineModel(_ report: AgentStatusReport) async -> CompanionModel {
+        let model = CompanionModel(request: { _ in throw AgentControlError.unavailable }, loadDiagnostics: { report }, defaults: defaults)
+        await model.update()
+        await model.diagnosticsTask?.value
+        return model
     }
-    let offline = offlineModel(report)
-    await offline.update()
+    let offline = await offlineModel(report)
     #expect(offline.admission == "Approval required in Login Items" && offline.visibleFailure?.message == "Keychain locked")
     offline.dismissFailure()
-    let relaunched = offlineModel(report); await relaunched.update()
+    let relaunched = await offlineModel(report)
     #expect(relaunched.visibleFailure == nil)
-    let newer = offlineModel(.init(registration: .enabled, configuration: nil, live: nil, unavailableReason: "unavailable",
-                                   lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
-    await newer.update()
+    let newer = await offlineModel(.init(registration: .enabled, configuration: nil, live: nil, unavailableReason: "unavailable",
+                                         lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
     #expect(newer.visibleFailure?.message == "New failure")
 
     #expect(f.control.beginAssignment(worker: "linux-0", offer: offerLinux))
@@ -246,8 +247,7 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
     await onlineModel.update()
     #expect(onlineModel.snapshot?.instanceID == f.control.snapshot.instanceID && onlineModel.visibleFailure == nil)
     releaseHistory.signal()
-    let deadline = ContinuousClock.now + .seconds(2)
-    while onlineModel.visibleFailure == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    await onlineModel.diagnosticsTask?.value
     #expect(onlineModel.visibleFailure == report.lastFailure)
     let delegate = CompanionDelegate(model: onlineModel)
     let menu = NSMenu(); delegate.menuNeedsUpdate(menu)
@@ -281,14 +281,15 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
             diagEntered.withLock { $0 = true }; _ = releaseDiag.wait(timeout: .now() + 5)
             return AgentStatusReport(registration: .enabled, configuration: nil, live: nil, unavailableReason: "stale", lastFailure: nil)
         })
-    let refreshTask = Task { await raceModel.update() }
+    await raceModel.update()
+    let offlineDiagnostics = try #require(raceModel.diagnosticsTask)
     let dl = ContinuousClock.now + .seconds(2)
     while !diagEntered.withLock({ $0 }) && ContinuousClock.now < dl { try await Task.sleep(for: .milliseconds(5)) }
     #expect(diagEntered.withLock { $0 })
     _ = await raceModel.update("status")
     #expect(raceModel.snapshot != nil)
     releaseDiag.signal()
-    _ = await refreshTask.value
+    await offlineDiagnostics.value
     #expect(raceModel.snapshot != nil && raceModel.error == nil && raceModel.unavailableReport == nil)
 }
 

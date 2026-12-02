@@ -22,7 +22,8 @@ final class CompanionModel {
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var pendingRefresh = false
     private let request: @Sendable (String) throws -> AgentControlSnapshot
-    @ObservationIgnored private var historyTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var diagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDiagnostics = false
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
     private let loadRecordedFailure: @Sendable () -> AgentReportedError?
 
@@ -61,6 +62,34 @@ final class CompanionModel {
         return connectedAgentStatus(registration: AgentRegistrationState(service.status()), directory: dir, request: { throw AgentControlError.unavailable })
     }
 
+    private func refreshDiagnostics() {
+        pendingDiagnostics = true
+        guard diagnosticsTask == nil else { return }
+        diagnosticsTask = Task { [weak self, loadDiagnostics, loadRecordedFailure] in
+            // A synchronous read keeps its slot until it returns, even if the agent changes state.
+            while self?.pendingDiagnostics == true {
+                self?.pendingDiagnostics = false
+                let live = self?.snapshot != nil
+                let report: AgentStatusReport?, failure: AgentReportedError?
+                if live {
+                    report = nil
+                    failure = await runBlocking(qos: .utility, loadRecordedFailure)
+                } else {
+                    report = await runBlocking(qos: .utility, loadDiagnostics)
+                    failure = report?.lastFailure
+                }
+                guard let self else { return }
+                if pendingDiagnostics { continue }
+                if !live || recordedFailure != failure {
+                    unavailableReport = report
+                    recordedFailure = failure
+                    historyChanged?()
+                }
+            }
+            self?.diagnosticsTask = nil
+        }
+    }
+
     @discardableResult
     func update(_ command: String = "status") async -> String? {
         let refresh = command == "status"
@@ -71,7 +100,7 @@ final class CompanionModel {
         if refresh { refreshing = true } else { changing = true; pendingRefresh = false }
         revision += 1
         let current = revision
-        var resultMessage: String?, needsOffline = false
+        var resultMessage: String?
         do {
             let value = try await runBlocking(qos: .userInitiated) { [request] in try request(command) }
             if current == revision {
@@ -81,18 +110,15 @@ final class CompanionModel {
                 unavailableReport = nil
                 if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
                 checking = false
-                if changedInstance {
-                    historyTask?.cancel()
-                    historyTask = Task { [weak self, loadRecordedFailure] in
-                        let failure = await runBlocking(qos: .utility, loadRecordedFailure)
-                        guard !Task.isCancelled, let self, self.snapshot?.instanceID == value.instanceID, recordedFailure != failure else { return }
-                        recordedFailure = failure; historyChanged?()
-                    }
-                }
+                if changedInstance { refreshDiagnostics() }
             }
         } catch {
             if current == revision {
-                if refresh { snapshot = nil; historyTask?.cancel(); needsOffline = true }
+                if refresh {
+                    let needsDiagnostics = snapshot != nil || diagnosticsTask == nil
+                    snapshot = nil
+                    if needsDiagnostics { refreshDiagnostics() }
+                }
                 let message = describeError(error)
                 if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
                 self.error = message; checking = false; resultMessage = message
@@ -100,10 +126,6 @@ final class CompanionModel {
         }
         if refresh { refreshing = false } else { changing = false }
         if pendingRefresh && !refreshing && !changing { pendingRefresh = false; await update("status") }
-        if needsOffline && current == revision {
-            let report = await runBlocking(qos: .utility, loadDiagnostics)
-            if current == revision { unavailableReport = report; recordedFailure = report?.lastFailure; historyChanged?() }
-        }
         return resultMessage
     }
 
@@ -148,7 +170,11 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu(); menu.delegate = self; statusItem.menu = menu; item = statusItem
-        model.historyChanged = { [weak self] in if let self, let menu = openMenu { menuNeedsUpdate(menu) } }
+        model.historyChanged = { [weak self] in
+            guard let self else { return }
+            updateIcon()
+            if let menu = openMenu { menuNeedsUpdate(menu) }
+        }
         updateIcon()
         NSApp.mainMenu = buildMainMenu()
         var token: Int32 = 0
