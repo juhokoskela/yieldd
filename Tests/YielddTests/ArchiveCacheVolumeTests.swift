@@ -146,6 +146,50 @@ import Testing
     #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
 }
 
+@Test func archiveVolumeReopensAndDetachesAnUnmountedImage() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try RunnerNetworkDirectories.createPrivateDirectory(root)
+    let volume = ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil)
+    defer { if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) } }
+    let marker = try volume.open().directory.appendingPathComponent("kept")
+    try Data("keep".utf8).write(to: marker)
+    let executor = ProcessExecutor()
+    func unmount() throws {
+        _ = try executor.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), ["unmount", volume.mount.path], timeout: 30)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    try unmount()
+    let image = root.appendingPathComponent("archives.sparseimage").resolvingSymlinksInPath().path
+    let missingNode = ["dev-entry": root.appendingPathComponent("missing").path]
+    let incompleteListings: [[[String: Any]]] = [
+        [],
+        [["image-path": image, "system-entities": []]],
+        [["image-path": image, "system-entities": [missingNode]]],
+    ]
+    for images in incompleteListings {
+        let response = ProcessResult(stdout: try archiveInventory(images), stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+        let recorder = RecordingProcessExecutor(outcomes: Array(repeating: .success(response), count: 8))
+        var tested = volume
+        tested.executor = recorder
+        #expect(throws: (any Error).self) { try tested.detach() }
+        #expect(recorder.requests.count == 4 && recorder.requests.allSatisfy { $0.arguments == ["info", "-plist"] })
+    }
+    _ = try volume.open()
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
+    try unmount()
+    let info = IncompleteArchiveInventory()
+    info.replacements[1] = try archiveInventory([])
+    let cleanup = ArchiveCacheVolume(directory: root, mount: volume.mount, maximumMiB: 0, ownershipDescriptor: nil, executor: info)
+    try cleanup.detach()
+    // DiskImages holds the backing file open for the entire attachment, including while unmounted.
+    let fd = Darwin.open(image, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK)
+    try #require(fd >= 0)
+    close(fd)
+    _ = try volume.open()
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
+}
+
 private func archiveInventory(_ images: [[String: Any]]) throws -> Data {
     try PropertyListSerialization.data(fromPropertyList: ["images": images], format: .binary, options: 0)
 }
@@ -176,13 +220,15 @@ private func checkArchiveMountOwnership(_ volume: ArchiveCacheVolume, otherMount
 private final class IncompleteArchiveInventory: ProcessExecuting {
     var reads = 0, replacements: [Int: Data] = [:]
     func execute(_ request: ProcessRequest) throws -> ProcessResult {
-        if request.arguments == ["info", "-plist"] {
+        let result = try ProcessExecutor().execute(request)
+        if request.arguments == ["info", "-plist"], result.terminationReason == .exit, result.terminationStatus == 0 {
             reads += 1
             if let data = replacements[reads] {
-                return ProcessResult(stdout: data, stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+                return ProcessResult(stdout: data, stderr: result.stderr, terminationReason: result.terminationReason,
+                                     terminationStatus: result.terminationStatus)
             }
         }
-        return try ProcessExecutor().execute(request)
+        return result
     }
 }
 

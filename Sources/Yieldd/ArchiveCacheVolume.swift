@@ -23,17 +23,8 @@ struct ArchiveCacheVolume {
             try fm.moveItem(at: staging, to: image)
             try synchronizeRunnerState(directory)
         }
-        var info = stat()
-        guard lstat(image.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_nlink == 1 else {
-            throw VolumeError.wrongImage
-        }
-        if try !attached() {
-            try RunnerNetworkDirectories.createPrivateDirectory(mount)
-            guard try mountedDevice() == nil,
-                  try fm.contentsOfDirectory(atPath: mount.path).isEmpty else { throw VolumeError.wrongImage }
-            try run(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.path, image.path])
-            guard try attached() else { throw VolumeError.wrongImage }
-        }
+        try validateImage()
+        if try attachment() != .mounted { try mountImage(cancellable: true) }
         let size = try filesystemSize(mount, available: false)
         guard size <= maximumMiB << 20 else { throw VolumeError.quotaReduced(maximumMiB) }
         let store = mount.appendingPathComponent("store", isDirectory: true)
@@ -55,27 +46,70 @@ struct ArchiveCacheVolume {
         try volume.detach()
     }
 
-    func detach() throws { if try attached(cancellable: false) { try run(["detach", "-quiet", mount.path], cancellable: false) } }
+    func detach() throws {
+        switch try attachment(cancellable: false) {
+        case .absent: return
+        case .unmounted:
+            try validateImage()
+            try mountImage(cancellable: false)
+        case .mounted: break
+        }
+        try run(["detach", "-quiet", mount.path], cancellable: false)
+    }
 
-    private func attached(cancellable: Bool = true) throws -> Bool {
+    private func validateImage() throws {
+        var info = stat()
+        guard lstat(image.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_nlink == 1 else {
+            throw VolumeError.wrongImage
+        }
+    }
+
+    private func mountImage(cancellable: Bool) throws {
+        try RunnerNetworkDirectories.createPrivateDirectory(mount)
+        guard try mountedDevice() == nil, try FileManager.default.contentsOfDirectory(atPath: mount.path).isEmpty else { throw VolumeError.wrongImage }
+        try run(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.path, image.path], cancellable: cancellable)
+        guard try attachment(cancellable: cancellable) == .mounted else { throw VolumeError.wrongImage }
+    }
+
+    private enum Attachment { case absent, unmounted, mounted }
+
+    private func attachment(cancellable: Bool = true) throws -> Attachment {
         let imagePath = image.resolvingSymlinksInPath().path, mountPath = mount.resolvingSymlinksInPath().path
         // DiskImages can briefly omit a mounted image or retain an old entry after detach.
         for _ in 0..<4 {
             let listed = try Self.parseAttachedImage(run(["info", "-plist"], cancellable: cancellable),
                 imagePath: imagePath, mountPath: mountPath)
-            let mounted = try mountedDevice()
-            switch listed {
-            case .absent where mounted == nil: return false
-            case let .mounted(path):
-                var entry = stat()
-                if let mounted, lstat(path, &entry) == 0, entry.st_mode & S_IFMT == S_IFBLK, entry.st_rdev == mounted { return true }
+            switch (listed, try mountedDevice()) {
+            case let (.mounted(path), mounted?):
+                if Self.blockDevice(path) == mounted { return .mounted }
+            case (.absent, nil), (.unmounted, nil):
+                if try imageIsIdle() { return .absent }
+                if case let .unmounted(devices) = listed, !devices.isEmpty,
+                   devices.allSatisfy({ Self.blockDevice($0) != nil }) { return .unmounted }
             default: break
             }
         }
         throw VolumeError.wrongImage
     }
 
-    enum ImageListing: Equatable { case absent, unmounted, mounted(devicePath: String) }
+    private func imageIsIdle() throws -> Bool {
+        // DiskImages locks its backing file even while the filesystem is unmounted.
+        let fd = Darwin.open(image.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK)
+        if fd >= 0 { _ = Darwin.close(fd); return true }
+        switch errno {
+        case ENOENT: return true
+        case EWOULDBLOCK: return false
+        default: throw lastPOSIXError()
+        }
+    }
+
+    private static func blockDevice(_ path: String) -> dev_t? {
+        var entry = stat()
+        guard lstat(path, &entry) == 0, entry.st_mode & S_IFMT == S_IFBLK else { return nil }
+        return entry.st_rdev
+    }
+
+    enum ImageListing: Equatable { case absent, unmounted(devices: [String]), mounted(devicePath: String) }
 
     static func parseAttachedImage(_ output: Data, imagePath: String, mountPath: String) throws -> ImageListing {
         // hdiutil reports hyphenated plist keys. Ignore unrelated disk images on the Mac.
@@ -88,7 +122,10 @@ struct ArchiveCacheVolume {
         guard !matches.isEmpty else { return .absent }
         guard matches.count == 1, let entities = matches[0]["system-entities"] as? [[String: Any]] else { throw VolumeError.wrongImage }
         let mounted = entities.filter { $0["mount-point"] != nil }
-        guard !mounted.isEmpty else { return .unmounted }
+        guard !mounted.isEmpty else {
+            let devices = entities.compactMap { $0["dev-entry"] as? String }
+            return .unmounted(devices: devices.count == entities.count ? devices : [])
+        }
         guard mounted.count == 1, let path = mounted[0]["mount-point"] as? String,
               URL(fileURLWithPath: path).resolvingSymlinksInPath().path == mountPath,
               let device = mounted[0]["dev-entry"] as? String else { throw VolumeError.wrongImage }
