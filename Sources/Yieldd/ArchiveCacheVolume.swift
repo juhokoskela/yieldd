@@ -24,7 +24,7 @@ struct ArchiveCacheVolume {
             try synchronizeRunnerState(directory)
         }
         try validateImage()
-        if try attachment() != .mounted { try mountImage(cancellable: true) }
+        if try attachment() != .mounted { try mountImage() }
         let size = try filesystemSize(mount, available: false)
         guard size <= maximumMiB << 20 else { throw VolumeError.quotaReduced(maximumMiB) }
         let store = mount.appendingPathComponent("store", isDirectory: true)
@@ -51,7 +51,7 @@ struct ArchiveCacheVolume {
         case .absent: return
         case .unmounted:
             try validateImage()
-            try mountImage(cancellable: false)
+            try mountImage(forDetachment: true)
         case .mounted: break
         }
         try run(["detach", "-quiet", mount.path], cancellable: false)
@@ -64,11 +64,18 @@ struct ArchiveCacheVolume {
         }
     }
 
-    private func mountImage(cancellable: Bool) throws {
+    private func mountImage(forDetachment: Bool = false) throws {
         try RunnerNetworkDirectories.createPrivateDirectory(mount)
-        guard try mountedDevice() == nil, try FileManager.default.contentsOfDirectory(atPath: mount.path).isEmpty else { throw VolumeError.wrongImage }
-        try run(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.path, image.path], cancellable: cancellable)
-        guard try attachment(cancellable: cancellable) == .mounted else { throw VolumeError.wrongImage }
+        guard try mountedDevice() == nil else { throw VolumeError.wrongImage }
+        // A temporary remount for ejection can cover existing host files without changing them.
+        if !forDetachment, try !FileManager.default.contentsOfDirectory(atPath: mount.path).isEmpty { throw VolumeError.wrongImage }
+        do {
+            try run(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.path, image.path], cancellable: !forDetachment)
+        } catch let error as ProcessExecutionError where forDetachment {
+            guard case .nonZeroExit = error else { throw error }
+            throw VolumeError.cannotRemountForCleanup(image, error)
+        }
+        guard try attachment(cancellable: !forDetachment) == .mounted else { throw VolumeError.wrongImage }
     }
 
     private enum Attachment { case absent, unmounted, mounted }
@@ -155,11 +162,13 @@ struct ArchiveCacheVolume {
     }
 
     private enum VolumeError: LocalizedError {
-        case insufficientSpace, wrongImage, quotaReduced(UInt64)
+        case insufficientSpace, wrongImage, quotaReduced(UInt64), cannotRemountForCleanup(URL, ProcessExecutionError)
         var errorDescription: String? {
             switch self {
             case .insufficientSpace: "Runner storage needs more free space to create the archive disk."
             case let .quotaReduced(limit): "The archive disk exceeds the current \(limit) MiB allowance. Restore the previous runner quota or reset the archive store."
+            case let .cannotRemountForCleanup(image, error):
+                "Could not remount \(image.path) for cleanup. Inspect and eject this image in Disk Utility before restarting yieldd. \(error.localizedDescription)"
             case .wrongImage: "The archive disk or its private mount point does not match the configured store."
             }
         }

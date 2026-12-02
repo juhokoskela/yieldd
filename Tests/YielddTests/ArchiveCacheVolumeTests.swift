@@ -121,7 +121,7 @@ import Testing
     defer { if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) } }
     let empty = try archiveInventory([])
     let unmounted = try archiveInventory([["image-path": root.appendingPathComponent("archives.sparseimage").path, "system-entities": []]])
-    let inventory = IncompleteArchiveInventory()
+    let inventory = ArchiveTestExecutor()
     var tested = volume
     tested.executor = inventory
     inventory.replacements[2] = empty
@@ -178,7 +178,19 @@ import Testing
     _ = try volume.open()
     #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
     try unmount()
-    let info = IncompleteArchiveInventory()
+    try RunnerNetworkDirectories.createPrivateDirectory(volume.mount)
+    let hostFile = volume.mount.appendingPathComponent("host-file")
+    try Data("host contents".utf8).write(to: hostFile)
+    defer { try? FileManager.default.removeItem(at: hostFile) }
+    #expect(throws: (any Error).self) { try volume.open() }
+    let refused = ArchiveTestExecutor()
+    refused.attachFailure = processResult(stderr: "no mountable file systems", status: 1)
+    var failedCleanup = volume
+    failedCleanup.executor = refused
+    let failure = try #require(#expect(throws: (any Error).self) { try failedCleanup.detach() })
+    #expect(failure.localizedDescription.contains(volume.directory.appendingPathComponent("archives.sparseimage").path))
+    #expect(failure.localizedDescription.contains("no mountable file systems"))
+    let info = ArchiveTestExecutor()
     info.replacements[1] = try archiveInventory([])
     let cleanup = ArchiveCacheVolume(directory: root, mount: volume.mount, maximumMiB: 0, ownershipDescriptor: nil, executor: info)
     try cleanup.detach()
@@ -186,6 +198,8 @@ import Testing
     let fd = Darwin.open(image, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK)
     try #require(fd >= 0)
     close(fd)
+    #expect(try String(contentsOf: hostFile, encoding: .utf8) == "host contents")
+    try FileManager.default.removeItem(at: hostFile)
     _ = try volume.open()
     #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
 }
@@ -217,9 +231,11 @@ private func checkArchiveMountOwnership(_ volume: ArchiveCacheVolume, otherMount
     }
 }
 
-private final class IncompleteArchiveInventory: ProcessExecuting {
+private final class ArchiveTestExecutor: ProcessExecuting {
     var reads = 0, replacements: [Int: Data] = [:]
+    var attachFailure: ProcessResult?
     func execute(_ request: ProcessRequest) throws -> ProcessResult {
+        if request.arguments.first == "attach", let attachFailure { return attachFailure }
         let result = try ProcessExecutor().execute(request)
         if request.arguments == ["info", "-plist"], result.terminationReason == .exit, result.terminationStatus == 0 {
             reads += 1
