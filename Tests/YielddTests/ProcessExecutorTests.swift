@@ -139,10 +139,12 @@ func handlesHugeTimeoutRawArgumentsAndStandardInputEdges() throws {
 
 @Test
 func cancellationTerminatesProcessAndPreservesOutput() throws {
-    var checks = 0
-    let req = cmd("/bin/sh", ["-c", "echo 'started' >&2; while :; do :; done"])
+    let temp = try TempDirectory(prefix: "yieldd-cancel")
+    let ready = temp.child("ready")
+    let script = #"echo started >&2; : > "$1"; exec /bin/sleep 30"#
+    let req = cmd("/bin/sh", ["-c", script, "yieldd-cancel-test", ready.path], timeout: 5)
     let executor = ProcessExecutor(terminationGracePeriod: 0.05, cancellationPollInterval: 0.01) {
-        checks += 1; if checks == 3 { throw TestFailure.cancelled }
+        if FileManager.default.fileExists(atPath: ready.path) { throw TestFailure.cancelled }
     }
     let err = try #require(#expect(throws: ProcessExecutionError.self) { try executor.execute(req) })
     guard case let .cancelled(actual, result, underlying) = err else { Issue.record("Unexpected: \(err)"); return }
