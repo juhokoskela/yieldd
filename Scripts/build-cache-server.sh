@@ -14,14 +14,20 @@ source_dir=$(patched_source_directory "$repo_root/.build/cache-server" "$revisio
 mkdir -p "$repo_root/.build"
 prepare_checkout https://github.com/falcondev-oss/github-actions-cache-server.git "$revision" "$source_dir" "$patch"
 export YIELDD_CACHE_ADAPTER="$repo_root/Cache/host.rs"
+# Cargo shares dependency artifacts between prepared trees. The upstream crate
+# reads BUILD_HASH, so switching either source input recompiles the binary.
+build_hash=$( { printf '%s\n' "${source_dir##*/}"; cat "$YIELDD_CACHE_ADAPTER"; } | shasum -a 256)
+export BUILD_HASH="${build_hash%% *}"
 export CARGO_TARGET_DIR="$repo_root/.build/cache-server-target"
 cd "$source_dir"
-# The shipped service only needs the compiler at build time.
-rustup toolchain install 1.99 --profile minimal --no-self-update
+toolchain=1.99
+if ! rustup run "$toolchain" cargo --version >/dev/null 2>&1; then
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update
+fi
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 if [[ "${1:-}" == --test ]]; then
-    exec cargo +1.99 test --release --locked --bin github-actions-cache-server
+    exec cargo "+$toolchain" test --release --locked --bin github-actions-cache-server
 fi
-cargo +1.99 build --release --locked --bin github-actions-cache-server
+cargo "+$toolchain" build --release --locked --bin github-actions-cache-server
 cp "$CARGO_TARGET_DIR/release/github-actions-cache-server" "$repo_root/.build/yieldd-cache-server"
 cp LICENSE "$repo_root/.build/cache-server-LICENSE"
