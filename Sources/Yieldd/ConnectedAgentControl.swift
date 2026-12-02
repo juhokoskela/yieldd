@@ -42,7 +42,7 @@ struct AgentControlSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-struct AgentControlRequest: Codable, Equatable, Sendable {
+struct AgentControlRequest: Codable, Hashable, Sendable {
     let version: Int
     let action: String
     let durationSeconds: TimeInterval?

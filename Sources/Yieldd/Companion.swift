@@ -80,7 +80,7 @@ final class CompanionModel {
                 }
                 guard let self else { return }
                 if pendingDiagnostics { continue }
-                if !live || recordedFailure != failure {
+                if unavailableReport != report || recordedFailure != failure {
                     unavailableReport = report
                     recordedFailure = failure
                     historyChanged?()
@@ -155,7 +155,7 @@ func runCompanion() {
     withExtendedLifetime(delegate) { app.run() }
 }
 
-private struct WorkerTarget: Equatable { let worker: String; let runner: String }
+private struct WorkerTarget: Hashable { let worker: String; let runner: String }
 
 @MainActor
 final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
@@ -243,13 +243,13 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     private func command(_ title: String, _ action: Selector, key: String = "", subtitle: String? = nil,
-                         object: Any? = nil, enabled: Bool = true) -> NSMenuItem {
+                         object: AnyHashable? = nil, enabled: Bool = true) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self; item.subtitle = subtitle; item.representedObject = object; item.isEnabled = enabled
         return item
     }
 
-    private func control(_ title: String, _ payload: Any, subtitle: String? = nil) -> NSMenuItem {
+    private func control(_ title: String, _ payload: AnyHashable, subtitle: String? = nil) -> NSMenuItem {
         command(title, #selector(sendControl(_:)), subtitle: subtitle, object: payload, enabled: !model.changing)
     }
 
@@ -257,8 +257,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; return item
     }
 
-    private func submenuItem(_ title: String, subtitle: String? = nil, items: [NSMenuItem]) -> NSMenuItem {
+    private func submenuItem(_ title: String, id: String, subtitle: String? = nil, items: [NSMenuItem]) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.subtitle = subtitle
+        item.identifier = NSUserInterfaceItemIdentifier(id)
         let sub = NSMenu(); sub.autoenablesItems = false
         for child in items { sub.addItem(child) }
         item.submenu = sub
@@ -277,7 +278,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let target = menu.highlightedItem?.representedObject, target is URL || target is WorkerTarget else {
+        guard menu.highlightedItem != nil else {
             populateMenu(menu)
             return
         }
@@ -289,9 +290,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private func updateTrackedMenu(_ menu: NSMenu, from updated: NSMenu) {
         let selected = menu.highlightedItem
         let replacement = updated.items.first { item in
-            if let url = selected?.representedObject as? URL { return item.representedObject as? URL == url }
-            guard let target = selected?.representedObject as? WorkerTarget else { return false }
-            return item.representedObject as? WorkerTarget == target && item.action == selected?.action && item.title == selected?.title
+            guard let selected, item.action == selected.action, item.identifier == selected.identifier,
+                  item.representedObject as? AnyHashable == selected.representedObject as? AnyHashable else { return false }
+            return selected.identifier != nil || selected.representedObject is URL || item.title == selected.title
         }
         // AppKit closes an open submenu when its highlighted parent item is removed.
         for item in menu.items where replacement == nil || item !== selected { menu.removeItem(item) }
@@ -339,7 +340,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 }
             }
             if idleItems.count > 1 {
-                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", items: idleItems))
+                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", id: "idle-runners", items: idleItems))
             } else if let item = idleItems.first {
                 menu.addItem(item)
             }
@@ -434,7 +435,8 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             .compactMap { $0 }.joined(separator: "\n")
         details.append(command("Copy Runner Details", #selector(copyText(_:)), object: copyText))
 
-        let row = submenuItem(several ? "\(platformName) · Slot \(worker.slot + 1)" : platformName, subtitle: subtitle, items: details)
+        let row = submenuItem(several ? "\(platformName) · Slot \(worker.slot + 1)" : platformName, id: worker.id,
+                              subtitle: subtitle, items: details)
         if let runner = worker.runner { row.representedObject = WorkerTarget(worker: worker.id, runner: runner) }
         row.setAccessibilityLabel([row.title, row.subtitle].compactMap { $0 }.joined(separator: ", "))
         return row
@@ -452,7 +454,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                  subtitle: "Pause new jobs and stop \(stoppable.count) active runner(s)", enabled: !model.changing))
         }
         if !manual {
-            menu.addItem(submenuItem("Pause Temporarily", items: [
+            menu.addItem(submenuItem("Pause Temporarily", id: "timed-pause", items: [
                 control("For 30 Minutes", AgentControlRequest(action: "pause", durationSeconds: 30 * 60)),
                 control("For 1 Hour", AgentControlRequest(action: "pause", durationSeconds: 60 * 60)),
             ]))
@@ -483,7 +485,8 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 control("Enable for 1 Hour", AgentControlRequest(action: "meeting-mode", durationSeconds: 60 * 60, enabled: true)),
             ]
         }
-        menu.addItem(submenuItem(inMeeting ? "Meeting Mode (On)" : "Meeting Mode", subtitle: meetingSubtitle, items: meetingItems))
+        menu.addItem(submenuItem(inMeeting ? "Meeting Mode (On)" : "Meeting Mode", id: "meeting-mode",
+                                 subtitle: meetingSubtitle, items: meetingItems))
     }
 
     @discardableResult

@@ -111,7 +111,7 @@ enum AgentRegistrationState: String, Codable {
     }
 }
 
-struct AgentStatusReport: Encodable {
+struct AgentStatusReport: Encodable, Equatable {
     let version = 1
     let registration: AgentRegistrationState
     let configuration: ConnectedAgentConfiguration?

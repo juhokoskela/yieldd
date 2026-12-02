@@ -119,3 +119,35 @@ func companionRefreshesOpenWorkerDetailsWithoutRetargetingTheSlot() async throws
     #expect((newDetail.item(withTitle: "Open GitHub Run…")?.representedObject as? URL)?.lastPathComponent == "999")
     #expect(try #require(newDetail.item(withTitle: "Abort Job")) !== abort)
 }
+
+@MainActor @Test(arguments: ["Idle Runners (2)", "Linux · Slot 2", "Meeting Mode", "Pause Temporarily"])
+func companionKeepsOpenSubmenusAcrossSiblingJobPickup(title: String) async throws {
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: title == "Idle Runners (2)" ? 3 : 2)
+    let offer = testOffer(), runner = RunnerID(value: offer.runner)
+    try #require(fixture.control.beginAssignment(worker: "linux-0", offer: offer))
+    let model = CompanionModel { try fixture.control.request($0) }
+    await model.update()
+    let menu = SelectingRunMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let row = try #require(menu.item(withTitle: title)), original = try #require(row.submenu)
+    let detail = SelectingRunMenu()
+    for item in original.items {
+        original.removeItem(item)
+        detail.addItem(item)
+    }
+    row.submenu = detail
+    let child = try #require(detail.items.first(where: { $0.submenu != nil || $0.action != nil }))
+    let childMenu = child.submenu
+    row.tag = SelectingRunMenu.selectedTag
+    child.tag = SelectingRunMenu.selectedTag
+
+    fixture.control.session(worker: "linux-0", state: .jobStarted(runner, workflowRunID: 729))
+    await model.update()
+    delegate.menuNeedsUpdate(menu)
+    #expect(menu.item(withTitle: title) === row && detail.supermenu === menu)
+    #expect(child.menu === detail && child.submenu === childMenu)
+    if title == "Pause Temporarily" {
+        #expect(child.representedObject as? AgentControlRequest == AgentControlRequest(action: "pause", durationSeconds: 30 * 60))
+    }
+    #expect(menu.item(withTitle: "Open Run for \(offer.repository)…") != nil)
+}

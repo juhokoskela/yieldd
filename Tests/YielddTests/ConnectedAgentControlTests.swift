@@ -241,6 +241,25 @@ func companionCoalescesDiagnosticsAcrossConnectionChanges(startsOnline: Bool, en
 }
 
 @MainActor @Test
+func companionPublishesOnlyChangedOfflineDiagnostics() async {
+    let registration = Mutex(AgentRegistrationState.notRegistered)
+    let model = CompanionModel(request: { _ in throw AgentControlError.unavailable }, loadDiagnostics: {
+        AgentStatusReport(registration: registration.withLock { $0 }, configuration: nil, live: nil,
+                          unavailableReason: nil, lastFailure: nil)
+    })
+    var updates: [AgentRegistrationState] = []
+    model.historyChanged = { [weak model] in
+        if let state = model?.unavailableReport?.registration { updates.append(state) }
+    }
+    for state: AgentRegistrationState in [.notRegistered, .notRegistered, .requiresApproval, .requiresApproval] {
+        registration.withLock { $0 = state }
+        await model.update()
+        await model.diagnosticsTask?.value
+    }
+    #expect(updates == [.notRegistered, .requiresApproval])
+}
+
+@MainActor @Test
 func companionRejectionPersistenceAndLostReplyRecovery() async throws {
     let fx = try AgentControlFixture()
     let rejectModel = CompanionModel { cmd in
