@@ -3,7 +3,7 @@ import Foundation
 
 struct ArchiveCacheVolume {
     let directory: URL, mount: URL, maximumMiB: UInt64, ownershipDescriptor: Int32?
-    var executor = ProcessExecutor()
+    var executor: any ProcessExecuting = ProcessExecutor()
     private var image: URL { directory.appendingPathComponent("archives.sparseimage") }
 
     struct Store { let directory: URL; let evictionBytes: UInt64 }
@@ -29,12 +29,11 @@ struct ArchiveCacheVolume {
         }
         if try !attached() {
             try RunnerNetworkDirectories.createPrivateDirectory(mount)
-            guard try device(mount) == device(mount.deletingLastPathComponent()),
+            guard try mountedDevice() == nil,
                   try fm.contentsOfDirectory(atPath: mount.path).isEmpty else { throw VolumeError.wrongImage }
             try run(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.path, image.path])
             guard try attached() else { throw VolumeError.wrongImage }
         }
-        guard try device(mount) != device(mount.deletingLastPathComponent()) else { throw VolumeError.wrongImage }
         let size = try filesystemSize(mount, available: false)
         guard size <= maximumMiB << 20 else { throw VolumeError.quotaReduced(maximumMiB) }
         let store = mount.appendingPathComponent("store", isDirectory: true)
@@ -59,11 +58,26 @@ struct ArchiveCacheVolume {
     func detach() throws { if try attached(cancellable: false) { try run(["detach", "-quiet", mount.path], cancellable: false) } }
 
     private func attached(cancellable: Bool = true) throws -> Bool {
-        try Self.parseAttachedImage(run(["info", "-plist"], cancellable: cancellable),
-            imagePath: image.resolvingSymlinksInPath().path, mountPath: mount.resolvingSymlinksInPath().path)
+        let imagePath = image.resolvingSymlinksInPath().path, mountPath = mount.resolvingSymlinksInPath().path
+        // DiskImages can briefly omit a mounted image or retain an old entry after detach.
+        for _ in 0..<4 {
+            let listed = try Self.parseAttachedImage(run(["info", "-plist"], cancellable: cancellable),
+                imagePath: imagePath, mountPath: mountPath)
+            let mounted = try mountedDevice()
+            switch listed {
+            case .absent where mounted == nil: return false
+            case let .mounted(path):
+                var entry = stat()
+                if let mounted, lstat(path, &entry) == 0, entry.st_mode & S_IFMT == S_IFBLK, entry.st_rdev == mounted { return true }
+            default: break
+            }
+        }
+        throw VolumeError.wrongImage
     }
 
-    static func parseAttachedImage(_ output: Data, imagePath: String, mountPath: String) throws -> Bool {
+    enum ImageListing: Equatable { case absent, unmounted, mounted(devicePath: String) }
+
+    static func parseAttachedImage(_ output: Data, imagePath: String, mountPath: String) throws -> ImageListing {
         // hdiutil reports hyphenated plist keys. Ignore unrelated disk images on the Mac.
         let plist = try PropertyListSerialization.propertyList(from: output, format: nil)
         guard let images = (plist as? [String: Any])?["images"] as? [[String: Any]] else { throw VolumeError.wrongImage }
@@ -71,12 +85,14 @@ struct ArchiveCacheVolume {
             guard let path = item["image-path"] as? String else { return false }
             return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == imagePath
         }
-        guard !matches.isEmpty else { return false }
-        let mounts = (matches.first?["system-entities"] as? [[String: Any]])?.compactMap { entity in
-            (entity["mount-point"] as? String).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
-        }
-        guard matches.count == 1, mounts == [mountPath] else { throw VolumeError.wrongImage }
-        return true
+        guard !matches.isEmpty else { return .absent }
+        guard matches.count == 1, let entities = matches[0]["system-entities"] as? [[String: Any]] else { throw VolumeError.wrongImage }
+        let mounted = entities.filter { $0["mount-point"] != nil }
+        guard !mounted.isEmpty else { return .unmounted }
+        guard mounted.count == 1, let path = mounted[0]["mount-point"] as? String,
+              URL(fileURLWithPath: path).resolvingSymlinksInPath().path == mountPath,
+              let device = mounted[0]["dev-entry"] as? String else { throw VolumeError.wrongImage }
+        return .mounted(devicePath: device)
     }
 
     @discardableResult
@@ -84,10 +100,15 @@ struct ArchiveCacheVolume {
         try executor.run(URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments, timeout: 90, cancellable: cancellable, ownershipDescriptor: ownershipDescriptor).stdout
     }
 
-    private func device(_ url: URL) throws -> dev_t {
-        var value = stat()
-        guard lstat(url.path, &value) == 0, value.st_mode & S_IFMT == S_IFDIR else { throw VolumeError.wrongImage }
-        return value.st_dev
+    private func mountedDevice() throws -> dev_t? {
+        var target = stat(), parent = stat()
+        guard lstat(mount.path, &target) == 0 else {
+            if errno == ENOENT { return nil }
+            throw lastPOSIXError()
+        }
+        guard target.st_mode & S_IFMT == S_IFDIR,
+              lstat(mount.deletingLastPathComponent().path, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR else { throw VolumeError.wrongImage }
+        return target.st_dev == parent.st_dev ? nil : target.st_dev
     }
 
     private func filesystemSize(_ url: URL, available: Bool) throws -> UInt64 {

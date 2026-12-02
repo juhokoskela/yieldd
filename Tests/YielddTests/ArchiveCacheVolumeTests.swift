@@ -53,6 +53,7 @@ import Testing
     let v2 = ArchiveCacheVolume(directory: r2, mount: ArchiveCacheVolume.mountPoint(in: r2), maximumMiB: 128, ownershipDescriptor: nil)
     defer { if (try? v2.detach()) != nil { try? FileManager.default.removeItem(at: r2) } }
     let store2 = try v2.open(), stop = RunnerPoolStop(); stop.request()
+    try checkArchiveMountOwnership(v1, otherMount: v2.mount)
     var stopping = v2; stopping.executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: { .now() })
     let deadlineErr = try #require(#expect(throws: ProcessExecutionError.self) { try stopping.detach() })
     guard case let .executionDeadlineExceeded(req, nil) = deadlineErr else { Issue.record("Unexpected: \(deadlineErr)"); return }
@@ -104,13 +105,85 @@ import Testing
     <plist version="1.0"><dict><key>images</key><array>
         <dict><key>image-path</key><integer>42</integer><key>system-entities</key><string>unexpected</string></dict>
         <dict><key>image-path</key><string>/tmp/archive.sparseimage</string><key>system-entities</key><array>
-            <dict><key>mount-point</key><string>/tmp/archive-mount</string></dict>
+            <dict><key>mount-point</key><string>/tmp/archive-mount</string><key>dev-entry</key><string>/dev/disk1s2</string></dict>
         </array></dict>
     </array></dict></plist>
     """
     let data = Data(plist.utf8)
-    #expect(try ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/archive.sparseimage", mountPath: "/tmp/archive-mount"))
-    #expect(try !ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/other.sparseimage", mountPath: "/tmp/archive-mount"))
+    #expect(try ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/archive.sparseimage", mountPath: "/tmp/archive-mount") == .mounted(devicePath: "/dev/disk1s2"))
+    #expect(try ArchiveCacheVolume.parseAttachedImage(data, imagePath: "/tmp/other.sparseimage", mountPath: "/tmp/archive-mount") == .absent)
+}
+
+@Test func archiveVolumeRecoversFromIncompleteDiskImageInventory() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try RunnerNetworkDirectories.createPrivateDirectory(root)
+    let volume = ArchiveCacheVolume(directory: root, mount: ArchiveCacheVolume.mountPoint(in: root), maximumMiB: 128, ownershipDescriptor: nil)
+    defer { if (try? volume.detach()) != nil { try? FileManager.default.removeItem(at: root) } }
+    let empty = try archiveInventory([])
+    let unmounted = try archiveInventory([["image-path": root.appendingPathComponent("archives.sparseimage").path, "system-entities": []]])
+    let inventory = IncompleteArchiveInventory()
+    var tested = volume
+    tested.executor = inventory
+    inventory.replacements[2] = empty
+    let store = try tested.open()
+    let marker = store.directory.appendingPathComponent("kept")
+    try Data("keep".utf8).write(to: marker)
+
+    inventory.replacements[inventory.reads + 1] = empty
+    #expect(try tested.open().directory == store.directory)
+    inventory.replacements[inventory.reads + 1] = empty
+    try tested.detach()
+    #expect(!FileManager.default.fileExists(atPath: marker.path))
+    inventory.replacements[inventory.reads + 1] = unmounted
+    _ = try tested.open()
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
+
+    let other = root.appendingPathComponent("other")
+    try RunnerNetworkDirectories.createPrivateDirectory(other)
+    let foreign = ArchiveCacheVolume(directory: other, mount: volume.mount, maximumMiB: 128, ownershipDescriptor: nil)
+    #expect(throws: (any Error).self) { try foreign.open() }
+    #expect(throws: (any Error).self) { try foreign.detach() }
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "keep")
+}
+
+private func archiveInventory(_ images: [[String: Any]]) throws -> Data {
+    try PropertyListSerialization.data(fromPropertyList: ["images": images], format: .binary, options: 0)
+}
+
+private func checkArchiveMountOwnership(_ volume: ArchiveCacheVolume, otherMount: URL) throws {
+    let image = volume.directory.appendingPathComponent("archives.sparseimage").path
+    func listing(deviceAt mounted: URL) throws -> Data {
+        var fs = statfs()
+        guard statfs(mounted.path, &fs) == 0 else { throw lastPOSIXError() }
+        let device = withUnsafeBytes(of: &fs.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return try archiveInventory([["image-path": image, "system-entities": [["mount-point": volume.mount.path, "dev-entry": device]]]])
+    }
+    let missing = try archiveInventory([]), foreign = try listing(deviceAt: otherMount), owned = try listing(deviceAt: volume.mount)
+    for (data, verified) in [(missing, false), (foreign, false), (owned, true)] {
+        let response = ProcessResult(stdout: data, stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+        let recorder = RecordingProcessExecutor(outcomes: Array(repeating: .success(response), count: 8))
+        var tested = volume; tested.executor = recorder
+        if verified {
+            try tested.detach()
+            #expect(recorder.requests.map(\.arguments) == [["info", "-plist"], ["detach", "-quiet", volume.mount.path]])
+        } else {
+            #expect(throws: (any Error).self) { try tested.detach() }
+            #expect(recorder.requests.count == 4 && recorder.requests.allSatisfy { $0.arguments == ["info", "-plist"] })
+        }
+    }
+}
+
+private final class IncompleteArchiveInventory: ProcessExecuting {
+    var reads = 0, replacements: [Int: Data] = [:]
+    func execute(_ request: ProcessRequest) throws -> ProcessResult {
+        if request.arguments == ["info", "-plist"] {
+            reads += 1
+            if let data = replacements[reads] {
+                return ProcessResult(stdout: data, stderr: Data(), terminationReason: .exit, terminationStatus: 0)
+            }
+        }
+        return try ProcessExecutor().execute(request)
+    }
 }
 
 private func fillArchiveVolume(_ file: URL, bytes: Int) throws -> Int {
