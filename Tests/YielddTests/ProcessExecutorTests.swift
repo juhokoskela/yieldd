@@ -158,17 +158,19 @@ func cancellationTerminatesTheOwnedProcessGroup() throws {
     let pidURL = temp.child("group.pid")
     defer { killRecordedGroup(at: pidURL) }
     let script = """
-        /bin/sh -c 'trap "" HUP TERM; while :; do :; done' &
-        echo $$ > "$1"; trap '' TERM; while :; do :; done
+        trap '' HUP TERM
+        /bin/sleep 30 &
+        echo $$ > "$1"
+        exec /bin/sleep 30
         """
-    let req = cmd("/bin/sh", ["-c", script, "yieldd-cancel-test", pidURL.path])
+    let req = cmd("/bin/sh", ["-c", script, "yieldd-cancel-test", pidURL.path], timeout: 5)
     let executor = ProcessExecutor(terminationGracePeriod: 0.05, cancellationPollInterval: 0.01) {
-        if FileManager.default.fileExists(atPath: pidURL.path) { throw TestFailure.cancelled }
+        if recordedPID(at: pidURL) != nil { throw TestFailure.cancelled }
     }
     let err = try #require(#expect(throws: ProcessExecutionError.self) { try executor.execute(req) })
     guard case let .cancelled(_, result, underlying) = err else { Issue.record("Unexpected: \(err)"); return }
     #expect(result.terminationReason == .uncaughtSignal && result.terminationStatus == SIGKILL && underlying as? TestFailure == .cancelled)
-    #expect(!processGroupExists(try #require(recordedPID(at: pidURL))))
+    #expect(waitForProcessGroupExit(try #require(recordedPID(at: pidURL))))
 }
 
 @Test
@@ -215,10 +217,11 @@ func timeoutHandlesDescendantHoldingOutput(action: String, reason: Process.Termi
     let pidURL = temp.child("group.pid")
     defer { killRecordedGroup(at: pidURL) }
     let script = """
-        /bin/sh -c 'trap "" HUP TERM; exec /bin/sleep 30' &
+        trap '' HUP TERM
+        /bin/sleep 30 &
         echo $$ > "$1"; echo 'waiting forever' >&2
         if [ "$2" = exit ]; then exit 0; fi
-        trap '' TERM; while :; do :; done
+        exec /bin/sleep 30
         """
     let req = cmd("/bin/sh", ["-c", script, "yieldd-timeout-test", pidURL.path, action], timeout: 0.2)
     let outcome = Mutex<Result<ProcessResult, any Error>?>(nil)
@@ -231,7 +234,7 @@ func timeoutHandlesDescendantHoldingOutput(action: String, reason: Process.Termi
     let waitResult = done.wait(timeout: .now() + 2)
     if waitResult == .timedOut { killRecordedGroup(at: pidURL); _ = done.wait(timeout: .now() + 2) }
     try #require(waitResult == .success)
-    #expect(!(recordedPID(at: pidURL).map(processGroupExists) ?? false))
+    #expect(waitForProcessGroupExit(try #require(recordedPID(at: pidURL))))
     let result = try #require(outcome.withLock { $0 })
     let err = try #require(#expect(throws: ProcessExecutionError.self) { _ = try result.get() })
     guard case let .timedOut(actual, proc) = err else { Issue.record("Unexpected: \(err)"); return }
@@ -255,4 +258,14 @@ private func recordedPID(at url: URL) -> Int32? {
 
 private func processGroupExists(_ pgid: Int32) -> Bool {
     Darwin.kill(-pgid, 0) == 0 || errno == EPERM
+}
+
+private func waitForProcessGroupExit(_ pgid: Int32) -> Bool {
+    // waitpid reaps the group leader. Its orphaned children can still be exiting after SIGKILL.
+    let deadline = ContinuousClock.now + .seconds(1)
+    while processGroupExists(pgid) {
+        guard ContinuousClock.now < deadline else { return false }
+        usleep(1_000)
+    }
+    return true
 }
