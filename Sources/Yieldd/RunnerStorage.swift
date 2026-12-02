@@ -107,11 +107,19 @@ struct RunnerStorage: Codable, Equatable {
         }
     }
 
+    static func containerStatusRequest(_ executable: URL) -> ProcessRequest {
+        ProcessRequest(executableURL: executable, arguments: ["system", "status", "--format", "json"],
+                       timeout: 15, outputCapture: .tail(maxBytes: 64 * 1_024), cancellable: false)
+    }
+
     func validateContainer(containerExecutable: URL, executor: any ProcessExecuting = ProcessExecutor()) throws {
+        try validateContainer { try executor.execute(Self.containerStatusRequest(containerExecutable)) }
+    }
+
+    func validateContainer(readStatus: () throws -> ProcessResult) throws {
         try validatePaths([containerURL] + ["containers", "content", "snapshots", "volumes", "plugin-state", Self.machinesPath]
             .map { containerURL.appendingPathComponent($0) })
-        let res = try executor.execute(ProcessRequest(executableURL: containerExecutable, arguments: ["system", "status", "--format", "json"],
-                                                      timeout: 15, outputCapture: .tail(maxBytes: 64 * 1_024), cancellable: false))
+        let res = try readStatus()
         guard res.terminationReason == .exit, res.terminationStatus == 0 else { throw RunnerStorageError.containerUnavailable(detail: res.stderrText) }
         struct Status: Decodable { struct Paths: Decodable { let appRoot: String }; let status: String; let paths: Paths?; let appRoot: String? }
         let status: Status
