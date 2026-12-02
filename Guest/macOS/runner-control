@@ -19,7 +19,8 @@ status_file="$state_directory/exit-status"
 output_file="$state_directory/output.log"
 pending_output_file="$state_directory/output.pending"
 output_limit_bytes=$((1024 * 1024))
-control_script="$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+control_script="$0"
+[[ "$control_script" == /* ]] || control_script="$PWD/$control_script"
 
 usage() {
     echo "usage: yieldd-runner-control ready|start|stop|status|output" >&2
