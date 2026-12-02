@@ -202,15 +202,21 @@ struct DockerReadiness {
     }
 
     func wait(probe: () throws -> Void) throws {
-        var lastError: (any Error)?
         for attempt in 1...attempts {
             try checkCancellation()
-            do { try probe(); return }
-            catch let error as ProcessExecutionError { if case .launchFailed = error { throw error }; lastError = error }
-            catch { lastError = error }
-            try checkCancellation()
-            if attempt < attempts { try wait(retryDelay) }
+            do {
+                try probe()
+                return
+            } catch let error as ProcessExecutionError {
+                switch error {
+                case .nonZeroExit, .timedOut:
+                    try checkCancellation()
+                    guard attempt < attempts else { throw error }
+                    try wait(retryDelay)
+                default:
+                    throw error
+                }
+            }
         }
-        throw lastError!
     }
 }
