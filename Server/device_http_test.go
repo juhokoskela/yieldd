@@ -31,12 +31,15 @@ func TestDeviceRouterSchedulingAndIsolation(t *testing.T) {
 			local := loops[0]
 			mustInvoke(t, local, func(context.Context) error {
 				local.worker.state.Config.LocalOnly, local.worker.state.Config.Fallback = true, ""
+				worlds[0].generateErr = io.ErrUnexpectedEOF
 				worlds[0].lookupErr = context.DeadlineExceeded
 				return nil
 			})
 			router.queue.pollNow(0)
 			mustLoopDemand(t, local, 1)
-			time.Sleep(offerLifetime)
+			req := requestFor(mustOffer(t, router.queue, 0))
+			must(t, requestDevice(router.deviceHandler(testToken), "accept", req).Code == http.StatusServiceUnavailable, "expected interrupted registration")
+			time.Sleep(registrationLifetime)
 			synctest.Wait()
 			must(t, singleLease(local.worker.state) != nil && singleLease(local.worker.state).CleanupIntent && router.queue.slots[0].owner == local.worker.state.Owner, "failed cleanup lost slot")
 			must(t, mustLoopDemand(t, loops[1], 1) == 1 && worlds[1].dispatched == 1, "app fallback blocked")

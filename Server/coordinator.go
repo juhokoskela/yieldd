@@ -926,7 +926,7 @@ func (a *assignment) reconcileWithRun(ctx context.Context, recoverOnly bool, obs
 		return true, nil
 	}
 	if l.CleanupIntent {
-		return a.finishCleanup(ctx, recoverOnly)
+		return a.retireLease(ctx, l.Conclusion, recoverOnly)
 	}
 	if l.Local != nil {
 		return a.reconcileLocal(ctx, recoverOnly, liveDemand)
@@ -1004,6 +1004,11 @@ func (a *assignment) recoverMissingRun(ctx context.Context, recoverOnly bool) (b
 }
 
 func (a *assignment) retireLease(ctx context.Context, conclusion string, recoverOnly bool) (bool, error) {
+	// Registration can only start after acceptance has been journaled.
+	if local := a.lease.Local; local != nil && (local.Phase == localOffered || local.Phase == localDeclined) {
+		err := a.replace(nil)
+		return err == nil, err
+	}
 	if err := a.beginCleanup(conclusion); err != nil {
 		return false, err
 	}

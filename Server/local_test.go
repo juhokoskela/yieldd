@@ -125,6 +125,35 @@ func TestLocalLifecycleAndFailureRecovery(t *testing.T) {
 	}
 }
 
+func TestRetireUnacceptedOfferDuringRunnerLookupOutage(t *testing.T) {
+	for _, action := range []string{"withdraw", "decline", "resume_cleanup"} {
+		t.Run(action, func(t *testing.T) {
+			c, w, store, req := localFixture(t)
+			switch action {
+			case "decline":
+				noErr(t, c.declineDevice(req))
+			case "resume_cleanup":
+				noErr(t, c.assigned(req.Runner).beginCleanup(""))
+				c.state = mustLoad(t, store, c.state.Config)
+			}
+			lookups, saves := 0, 0
+			w.onGetRunner = func(context.Context, string) (*scaleset.RunnerReference, error) {
+				lookups++
+				return nil, &apiError{503}
+			}
+			c.save = func(s *state) error {
+				saves++
+				return store.save(s)
+			}
+			remaining := mustDemand(t, c, 0)
+			if remaining != 0 || lookups != 0 || saves != 1 {
+				t.Fatalf("remaining leases = %d, lookups = %d, journal writes = %d", remaining, lookups, saves)
+			}
+			must(t, c.device.slots[0].owner == "" && len(mustLoad(t, store, c.state.Config).Leases) == 0, "slot or journal still contains the offer")
+		})
+	}
+}
+
 func TestDeviceHTTPListenerAndLoopSafety(t *testing.T) {
 	t.Run("auth_replay_binding_and_input_validation", func(t *testing.T) {
 		c, _, _, req := localFixture(t)
