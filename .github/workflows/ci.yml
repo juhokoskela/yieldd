@@ -120,7 +120,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SAMPLE: ${{ inputs.sample }}
-        run: python3 Scripts/ci-capacity-fence.py
+        run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" Scripts/ci-capacity-fence.cjs'
 
   bootstrap:
     if: inputs.part == 'bootstrap'
@@ -182,7 +182,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SAMPLE: ${{ inputs.sample }}
-        run: python3 Scripts/ci-capacity-fence.py
+        run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" Scripts/ci-capacity-fence.cjs'
 
   check:
     if: inputs.part == 'peers'
@@ -210,4 +210,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SAMPLE: ${{ inputs.sample }}
-        run: python3 Scripts/ci-capacity-fence.py
+        run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" Scripts/ci-capacity-fence.cjs'
