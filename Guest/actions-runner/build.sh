@@ -59,8 +59,10 @@ if [[ $platform == osx-arm64 ]]; then
     ln -s zstd "$zstd_dir/unzstd"
     /usr/bin/lipo -verify_arch arm64 "$zstd_dir/zstd"
     if [[ $(uname -m) == arm64 ]]; then
-        test "$("$zstd_dir/zstd" --quiet --version)" = "$zstd_version"
-        test "$(printf 'yieldd' | "$zstd_dir/zstdmt" -qc | "$zstd_dir/unzstd" -qc)" = yieldd
+        bundled_version=$("$zstd_dir/zstd" --quiet --version)
+        test "$bundled_version" = "$zstd_version"
+        decoded=$(printf 'yieldd' | "$zstd_dir/zstdmt" -qc | "$zstd_dir/unzstd" -qc)
+        test "$decoded" = yieldd
     fi
 fi
 
