@@ -40,6 +40,8 @@ printf '%s  %s\n' "$source_sha" source.tar.gz "$release_sha" release.tar.gz | "$
 tar -xzf source.tar.gz --strip-components=1 -C source
 tar -xzf release.tar.gz -C release
 GIT_CEILING_DIRECTORIES="$scratch" git -C source apply "$patch_directory/local-cache.patch"
+GIT_CEILING_DIRECTORIES="$scratch" git -C release apply "$patch_directory/listener-exit-status.patch"
+bash "$patch_directory/test-listener-status.sh" "$scratch/release"
 
 # Compile one managed assembly against the exact binaries the guest will load.
 # The listener, SDK dependencies, bundled runtime and Node executables stay at the release pin.
