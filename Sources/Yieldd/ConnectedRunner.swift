@@ -29,7 +29,11 @@ final class ConnectedRunner {
         try lease.requireRecoveryIdentity(server: server, deviceID: deviceID)
         try withConnectedRunnerActivity(lease.offer.runner) {
             let id = RunnerID(value: lease.offer.runner)
-            if absent != id { try backend.destroy(id, guestRemoved: releaseCapacity); absent = id }
+            if absent != id {
+                try backend.destroy(id, guestRemoved: releaseCapacity)
+                absent = id
+                stateChanged(.capacityReleased(id))
+            }
             else { releaseCapacity() }
             try acknowledgeConnectedRunner(lease.offer, complete: complete)
             try store.clear()

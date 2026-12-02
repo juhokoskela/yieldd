@@ -56,7 +56,7 @@ func validateRunnerServiceTemplate(_ templateURL: URL, stateDirectory: URL) thro
 func reportRunnerServiceState(_ state: RunnerSessionState, output: RunnerServiceOutput) {
     switch state {
     case let .listenerStarted(id): output.info("Runner listener \(id.value) started; waiting for job pickup.")
-    case let .jobStarted(id): output.info("Runner \(id.value) reported job start.")
+    case let .jobStarted(id, _): output.info("Runner \(id.value) reported job start.")
     case let .listenerExited(id, status): output.info("Runner listener \(id.value) exited with status \(status).")
     case let .interrupted(id, reason): output.info("Stopping runner \(id.value): \(describeError(reason))")
     case let .executionStopped(id, reason): output.warning("Stopping runner \(id.value): \(reason)")

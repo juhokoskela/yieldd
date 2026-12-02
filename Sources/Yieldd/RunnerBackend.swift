@@ -78,7 +78,7 @@ enum RunnerBackendError: Error, Equatable, LocalizedError {
 }
 
 enum RunnerSessionState: Equatable {
-    case listenerStarted(RunnerID), jobStarted(RunnerID), listenerExited(RunnerID, status: Int32)
+    case listenerStarted(RunnerID), jobStarted(RunnerID, workflowRunID: Int64? = nil), listenerExited(RunnerID, status: Int32)
     case interrupted(RunnerID, reason: ConnectedExecutionError), executionStopped(RunnerID, reason: String)
     case capacityReleased(RunnerID), cleanupCompleted(RunnerID)
 }

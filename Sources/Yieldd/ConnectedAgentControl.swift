@@ -20,6 +20,7 @@ struct AgentControlSnapshot: Codable, Equatable, Sendable {
     let memory: RunnerMemoryStatus?
     let workers: [AgentWorkerStatus]
     let lastError: AgentReportedError?
+    var lastRun: AgentRecentRun?
     var pauseOnBattery: Bool? = nil
     var pausedByBattery: Bool? = nil
     var manuallyPaused: Bool? = nil
@@ -178,6 +179,9 @@ final class ConnectedAgentControl: @unchecked Sendable {
     private var resumeGeneration: UInt64 = 0, assignments: Set<String> = []
     private var phase: AgentServicePhase = .starting, memory: RunnerMemoryAdmission?
     private var workers: [String: AgentWorkerStatus] = [:], lastError: AgentReportedError?
+    private var lastRun: AgentRecentRun?
+    // Coordinator cleanup can finish in a different order than guest removal.
+    private var capacityReleasedAt: [String: Date] = [:]
     private var policyObservers: [any NSObjectProtocol] = []
 
     init(directory: URL, configuration: ConnectedAgentConfiguration? = nil,
@@ -334,6 +338,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
         let changed = lock.withLock {
             guard workers[worker]?.runner == runner, workers[worker]?.workflowRunID != runID else { return false }
             workers[worker]?.workflowRunID = runID
+            if workers[worker]?.lastInterruption?.runner == runner {
+                let url = workers[worker]?.githubRunURL
+                workers[worker]?.lastInterruption?.runURL = url
+            }
             return true
         }
         if changed { notifyStateChanged() }
@@ -361,8 +369,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
     func session(worker: String, state: RunnerSessionState) {
         switch state {
         case .listenerStarted: update(worker: worker, phase: .waitingForJob)
-        case .jobStarted:
-            lock.withLock { workers[worker]?.phase = .running; workers[worker]?.jobStartedAt = currentDate() }
+        case let .jobStarted(id, runID):
+            lock.withLock {
+                guard workers[worker]?.runner == id.value else { return }
+                workers[worker]?.phase = .running
+                workers[worker]?.jobStartedAt = currentDate()
+                workers[worker]?.guestWorkflowRunID = runID
+            }
             notifyStateChanged()
         case let .interrupted(id, reason):
             lock.withLock {
@@ -373,7 +386,14 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 workers[worker]?.phase = .cleaningUp
             }
             notifyStateChanged()
-        case .listenerExited, .capacityReleased: update(worker: worker, phase: .cleaningUp)
+        case .listenerExited: update(worker: worker, phase: .cleaningUp)
+        case let .capacityReleased(id):
+            lock.withLock {
+                guard workers[worker]?.runner == id.value else { return }
+                workers[worker]?.phase = .cleaningUp
+                if capacityReleasedAt[worker] == nil { capacityReleasedAt[worker] = currentDate() }
+            }
+            notifyStateChanged()
         case let .executionStopped(_, reason):
             lock.withLock { lastError = AgentReportedError(message: reason, occurredAt: currentDate()); workers[worker]?.phase = .cleaningUp }
             notifyStateChanged()
@@ -409,6 +429,13 @@ final class ConnectedAgentControl: @unchecked Sendable {
     func finishAssignment(worker: String) {
         lock.withLock {
             assignments.remove(worker)
+            let finishedAt = capacityReleasedAt.removeValue(forKey: worker) ?? currentDate()
+            if let status = workers[worker], let repository = status.repository, let id = status.displayedRunID,
+               lastRun.map({ $0.finishedAt <= finishedAt }) ?? true {
+                let interruption = status.lastInterruption
+                lastRun = AgentRecentRun(repository: repository, workflowRunID: id, finishedAt: finishedAt,
+                    interruption: interruption?.runner == status.runner ? interruption?.reason : nil)
+            }
             workers[worker]?.clearAssignment()
         }
         notifyAdmissionChanged()
@@ -671,7 +698,7 @@ final class ConnectedAgentControl: @unchecked Sendable {
             version: 1, instanceID: instanceID, resumeGeneration: resumeGeneration,
             paused: reasons.contains { $0 != .reclaiming }, ready: phase == .ready, activeAssignments: assignments.count,
             recordedAt: now, phase: phase, server: server, deviceID: deviceID, memory: memory?.status,
-            workers: workers.values.sorted { $0.id < $1.id }, lastError: lastError,
+            workers: workers.values.sorted { $0.id < $1.id }, lastError: lastError, lastRun: lastRun,
             pauseOnBattery: pauseOnBattery, pausedByBattery: (pauseOnBattery || meetingMode) && env.power.source == .battery,
             manuallyPaused: paused, admissionReasons: meetingMode ? reasons + [.meetingMode] : reasons,
             pausedUntil: pausedUntil, meetingMode: meetingMode, meetingModeUntil: meetingModeUntil,

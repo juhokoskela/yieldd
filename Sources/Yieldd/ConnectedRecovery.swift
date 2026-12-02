@@ -42,6 +42,7 @@ func recoverConnectedPlatforms(
                     }
                 }
             }
+            control?.session(worker: store.platform.connectedWorkerID(slot: store.slot), state: .capacityReleased(id))
             staged.append((store, lease.offer))
         } catch is CancellationError { throw CancellationError() }
         catch { firstFailure = firstFailure ?? error; output.error(describeError(error)) }

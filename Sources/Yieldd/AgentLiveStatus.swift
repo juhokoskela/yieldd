@@ -41,12 +41,26 @@ struct AgentRunnerInterruption: Codable, Equatable, Sendable {
     let runner: String
     let reason: Reason
     let occurredAt: Date
-    let runURL: URL?
+    var runURL: URL?
 
     var summary: String {
         let cause = switch reason { case .sleep: "system sleep"; case .reclaim: "local reclaim"; case .operatorAbort: "an operator request" }
         return "Stopped \(runner) for \(cause) at \(occurredAt.ISO8601Format())."
     }
+}
+
+struct AgentRecentRun: Codable, Equatable, Sendable {
+    let repository: String
+    let workflowRunID: Int64
+    let finishedAt: Date
+    var interruption: AgentRunnerInterruption.Reason? = nil
+
+    var url: URL? { githubWorkflowRunURL(repository: repository, runID: workflowRunID) }
+}
+
+private func githubWorkflowRunURL(repository: String, runID: Int64) -> URL? {
+    guard runID > 0 else { return nil }
+    return URL(string: "https://github.com/\(repository)/actions/runs/\(runID)")
 }
 
 struct AgentWorkerStatus: Codable, Equatable, Sendable {
@@ -60,6 +74,7 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
     var repository: String?
     var jobStartedAt: Date?
     var workflowRunID: Int64?
+    var guestWorkflowRunID: Int64?
     var reclaiming: Bool?
     var slotFault: String?
     var quotaWarning: String?
@@ -70,14 +85,16 @@ struct AgentWorkerStatus: Codable, Equatable, Sendable {
         runner != nil && reclaiming != true && [.provisioning, .waitingForJob, .running].contains(phase)
     }
 
+    var displayedRunID: Int64? { workflowRunID ?? guestWorkflowRunID }
+
     var githubRunURL: URL? {
-        guard let repository, let workflowRunID, workflowRunID > 0 else { return nil }
-        return URL(string: "https://github.com/\(repository)/actions/runs/\(workflowRunID)")
+        guard let repository, let runID = displayedRunID else { return nil }
+        return githubWorkflowRunURL(repository: repository, runID: runID)
     }
 
     mutating func clearAssignment() {
         phase = .idle; finishingForMeeting = nil; runner = nil; quotaWarning = nil
-        repository = nil; jobStartedAt = nil; workflowRunID = nil; reclaiming = nil
+        repository = nil; jobStartedAt = nil; workflowRunID = nil; guestWorkflowRunID = nil; reclaiming = nil
     }
 }
 
@@ -170,6 +187,7 @@ func renderAgentStatus(_ report: AgentStatusReport) -> String {
         lines.append(parts.compactMap { $0 }.joined(separator: ", "))
         if let stop = w.lastInterruption { lines.append(stop.summary + (stop.runURL.map { " " + $0.absoluteString } ?? "")) }
     }
+    if let url = status.lastRun?.url { lines.append("Last GitHub run: \(url.absoluteString)") }
     if let f = report.lastFailure { lines.append("Last recorded failure (\(f.occurredAt.formatted(.iso8601))): \(f.message)") }
     if let e = status.lastError { lines.append("Last error (\(e.occurredAt.formatted(.iso8601))): \(e.message)") }
     return lines.joined(separator: "\n")

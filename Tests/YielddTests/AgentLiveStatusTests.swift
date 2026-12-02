@@ -4,6 +4,60 @@ import Testing
 @testable import Yieldd
 
 @Test
+func runLinksFollowTheAssignmentThroughPickupInterruptionAndSlotReuse() throws {
+    let f = try AgentControlFixture(linuxSlots: 1), worker = "linux-0"
+    let first = testOffer(), second = testOffer(runner: testRunnerSecond, repository: "owner/next")
+    let firstID = RunnerID(value: first.runner), secondID = RunnerID(value: second.runner)
+    #expect(f.control.beginAssignment(worker: worker, offer: first))
+    f.control.session(worker: worker, state: .jobStarted(firstID, workflowRunID: 45))
+    let early = try #require(f.control.snapshot.workers.first)
+    #expect(early.githubRunURL?.absoluteString == "https://github.com/owner/repo/actions/runs/45")
+    #expect(early.workflowRunID == nil)
+    f.control.session(worker: worker, state: .interrupted(firstID, reason: .operatorAborted))
+    f.control.session(worker: worker, state: .capacityReleased(firstID))
+    f.control.recordWorkflowRun(worker: worker, runner: first.runner, runID: 46)
+    f.control.finishAssignment(worker: worker)
+    let finished = f.control.snapshot
+    let corrected = "https://github.com/owner/repo/actions/runs/46"
+    #expect(finished.lastRun?.url?.absoluteString == corrected && finished.lastRun?.interruption == .operatorAbort)
+    #expect(finished.workers.first?.lastInterruption?.runURL?.absoluteString == corrected)
+    #expect(finished.workers.first?.githubRunURL == nil)
+    let report = AgentStatusReport(registration: .enabled, configuration: nil, live: finished,
+                                   unavailableReason: nil, lastFailure: nil)
+    #expect(renderAgentStatus(report).contains("Last GitHub run: " + corrected))
+
+    #expect(f.control.beginAssignment(worker: worker, offer: second))
+    f.control.recordWorkflowRun(worker: worker, runner: first.runner, runID: 100)
+    f.control.session(worker: worker, state: .jobStarted(firstID, workflowRunID: 101))
+    #expect(f.control.snapshot.workers.first?.githubRunURL == nil && f.control.snapshot.workers.first?.phase == .provisioning)
+    f.control.recordWorkflowRun(worker: worker, runner: second.runner, runID: 55)
+    f.control.session(worker: worker, state: .jobStarted(secondID, workflowRunID: 56))
+    #expect(f.control.snapshot.workers.first?.githubRunURL?.absoluteString == "https://github.com/owner/next/actions/runs/55")
+    f.control.finishAssignment(worker: worker)
+    #expect(f.control.snapshot.lastRun?.workflowRunID == 55 && f.control.snapshot.lastRun?.interruption == nil)
+    #expect(f.control.snapshot.workers.first?.lastInterruption?.runURL?.absoluteString == corrected)
+}
+
+@Test
+func slowCleanupDoesNotReplaceANewerFinishedRun() throws {
+    let f = try AgentControlFixture(linuxSlots: 2)
+    let first = testOffer(), second = testOffer(runner: testRunnerSecond, slot: 1)
+    #expect(f.control.beginAssignment(worker: "linux-0", offer: first))
+    #expect(f.control.beginAssignment(worker: "linux-1", offer: second))
+    f.control.session(worker: "linux-0", state: .capacityReleased(RunnerID(value: first.runner)))
+    f.advance(10)
+    f.control.session(worker: "linux-1", state: .jobStarted(RunnerID(value: second.runner), workflowRunID: 20))
+    f.control.session(worker: "linux-1", state: .capacityReleased(RunnerID(value: second.runner)))
+    f.control.finishAssignment(worker: "linux-1")
+    f.advance(50)
+    f.control.recordWorkflowRun(worker: "linux-0", runner: first.runner, runID: 10)
+    f.control.finishAssignment(worker: "linux-0")
+    let settled = f.control.snapshot
+    #expect(settled.lastRun?.workflowRunID == 20)
+    #expect(try JSONDecoder().decode(AgentControlSnapshot.self, from: JSONEncoder().encode(settled)).lastRun == settled.lastRun)
+}
+
+@Test
 func liveStatusKeepsCleanupActiveAfterMachineCapacityIsReleased() throws {
     let fx = try AgentControlFixture(ready: false)
     let memory = RunnerMemoryAdmission(physicalMemoryBytes: 16 * .gib, readMemoryPressure: { .normal })

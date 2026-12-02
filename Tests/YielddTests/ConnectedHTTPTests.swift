@@ -211,23 +211,31 @@ func startupRecoveryReportsCompletedWorkersAndTheRemainingRetry(failedSlot: Int)
 
 @Test
 func startupRecoveryRetriesHealthySlotDespiteIndependentFailure() throws {
-    let temp = try TempDirectory(prefix: "recovery-indep")
-    _ = try RunnerLeaseStore(directory: temp.url)
-    let attempts = Mutex(0)
-    let server = try ConnectedHTTPFixture { _ in httpResponse(attempts.withLock { $0 += 1; return $0 == 1 ? 503 : 200 }, "Response") }
-    let client = server.makeClient()
-    for slot in 0..<2 {
+    let fx = try AgentControlFixture(ready: false)
+    let completionAttempts = Mutex<[Int]>([])
+    let server = try ConnectedHTTPFixture { request in
+        let slot = request.contains(#""slot":1"#) ? 1 : 2
+        fx.advance(10)
+        let first = completionAttempts.withLock { $0.append(slot); return $0.count == 1 }
+        if first { return httpResponse(503, "Response") }
+        return httpResponse(200, body: #"{"workflow_run_id":\#(slot)}"#)
+    }
+    let client = server.makeClient(), clones = testCloneStore(in: fx.temp.url)
+    for slot in 0..<3 {
         let offer = testOffer(.macOS, runner: "yieldd-bootstrap-\(UUID().uuidString.lowercased())", slot: slot)
-        try ConnectedRunnerStore(directory: temp.url, platform: .macOS, slot: slot)
+        try ConnectedRunnerStore(directory: fx.temp.url, platform: .macOS, slot: slot)
             .save(ConnectedLease(server: slot == 0 ? "https://old.example/" : client.server.absoluteString, deviceID: client.deviceID, offer: offer))
     }
     #expect(throws: ConnectedRunnerError.self) {
-        try recoverConnectedPlatforms(directory: temp.url, server: client.server, deviceID: client.deviceID, loadToken: { client.token },
-            confirmation: nil, stop: RunnerPoolStop(), makeCloneStore: testCloneStore(in: temp.url))
+        try recoverConnectedPlatforms(directory: fx.temp.url, server: client.server, deviceID: client.deviceID, loadToken: { client.token },
+            confirmation: nil, stop: RunnerPoolStop(), makeCloneStore: { fx.advance(1); return clones() }, control: fx.control)
     }
-    #expect(attempts.withLock { $0 } == 2)
-    #expect(try ConnectedRunnerStore(directory: temp.url, platform: .macOS, slot: 0).load() != nil)
-    #expect(try ConnectedRunnerStore(directory: temp.url, platform: .macOS, slot: 1).load() == nil)
+    #expect(completionAttempts.withLock { $0 } == [1, 2, 1])
+    #expect(fx.control.snapshot.lastRun?.workflowRunID == 2)
+    #expect(try ConnectedRunnerStore(directory: fx.temp.url, platform: .macOS, slot: 0).load() != nil)
+    for slot in 1...2 {
+        #expect(try ConnectedRunnerStore(directory: fx.temp.url, platform: .macOS, slot: slot).load() == nil)
+    }
 }
 
 @Test(arguments: ["poll", "accept", "renew"])
