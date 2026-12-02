@@ -140,21 +140,32 @@ ready() {
 }
 
 status() {
-    local started=false
+    local phase=listening started=false exit_field= run_field= run_id exit_status
+    local run_link="$state_directory/workflow-run-id" LC_ALL=C
     local process_group
     if [[ -f "$status_file" ]]; then
-        [[ ! -f "$state_directory/job-started" ]] || started=true
-        printf '{"phase":"exited","jobStarted":%s,"exitStatus":%s}\n' "$started" "$(read_status)"
-        return
+        exit_status="$(read_status)" || return 1
+        phase=exited
+        exit_field=",\"exitStatus\":$exit_status"
+    else
+        process_group="$(read_process_group)" || return 1
+        if ! process_group_is_running "$process_group"; then
+            if [[ -f "$status_file" ]]; then status; return; fi
+            echo "the runner stopped without recording an exit status" >&2
+            return 1
+        fi
     fi
-    process_group="$(read_process_group)" || return 1
-    if ! process_group_is_running "$process_group"; then
-        if [[ -f "$status_file" ]]; then status; return; fi
-        echo "the runner stopped without recording an exit status" >&2
-        return 1
+    if [[ -f "$state_directory/job-started" ]]; then
+        started=true
+        # Read the link itself. The NUL delimiter preserves trailing newlines for validation.
+        if [[ -L "$run_link" ]] &&
+            IFS= read -r -d '' run_id < <(/usr/bin/readlink -n "$run_link" 2>/dev/null && printf '\0') &&
+            [[ $run_id =~ ^[1-9][0-9]{0,18}$ ]] &&
+            [[ ${#run_id} -lt 19 || $run_id < 9223372036854775808 ]]; then
+            run_field=",\"workflowRunID\":$run_id"
+        fi
     fi
-    [[ ! -f "$state_directory/job-started" ]] || started=true
-    printf '{"phase":"listening","jobStarted":%s}\n' "$started"
+    printf '{"phase":"%s","jobStarted":%s%s%s}\n' "$phase" "$started" "$exit_field" "$run_field"
 }
 
 stop() {

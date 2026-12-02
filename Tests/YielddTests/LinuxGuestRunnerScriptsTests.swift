@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import Yieldd
@@ -26,7 +27,7 @@ func linuxJITDeliveryArgumentValidationAndReservedRunnerResult() throws {
 
     let status = fx.request("control", ["status"])
     let statusRes = try exec.execute(status).requireSuccess(for: status)
-    #expect(statusRes.stdoutText == "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":7}\n")
+    #expect(statusRes.stdoutText == "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":7,\"workflowRunID\":98765432101}\n")
     let replay = try exec.execute(fx.request("control", ["output"]))
     #expect(replay.terminationStatus == 0 && replay.stdoutText == "listener output\n")
     let (backend, rec) = try readyLinuxBackend(outcomes: [.success(processResult()), .success(statusRes), .success(replay)],
@@ -54,6 +55,36 @@ func linuxWorkerPublishesGroupInterruptAndFinalOutput(handlesInterrupt: Bool) th
     #expect(try exec.execute(output).requireSuccess(for: output).stdoutText == (handlesInterrupt ? "listening\nshutdown\n" : "listening\n"))
 }
 
+@Test
+func linuxGuestStatusIgnoresUnusableRunHints() throws {
+    let fixture = try LinuxRunnerScriptFixture()
+    let state = fixture.temp.child("runner/.yieldd-runner")
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+    let hint = state.appendingPathComponent("workflow-run-id"), start = state.appendingPathComponent("job-started")
+    try FileManager.default.createSymbolicLink(atPath: hint.path, withDestinationPath: "12345")
+    let executor = ProcessExecutor()
+    let configure = fixture.request("configure", ["--jit"], input: "fixture\n")
+    #expect(try executor.execute(configure).terminationStatus == 2)
+
+    try "0\n".write(to: state.appendingPathComponent("exit-status"), atomically: true, encoding: .utf8)
+    let status = fixture.request("control", ["status"])
+    func report() throws -> String { try executor.execute(status).requireSuccess(for: status).stdoutText }
+    #expect(try report() == "{\"phase\":\"exited\",\"jobStarted\":false,\"exitStatus\":0}\n")
+
+    try "started\n".write(to: start, atomically: true, encoding: .utf8)
+    let legacy = "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":0}\n"
+    let invalid = ["0", "0123", "123\n", "9223372036854775808", "https://example.com/"]
+    for target in invalid {
+        try FileManager.default.removeItem(at: hint)
+        try FileManager.default.createSymbolicLink(atPath: hint.path, withDestinationPath: target)
+        #expect(try report() == legacy)
+    }
+    try FileManager.default.removeItem(at: hint)
+    #expect(try report() == legacy)
+    try #require(mkfifo(hint.path, 0o600) == 0)
+    #expect(try report() == legacy)
+}
+
 private final class LinuxRunnerScriptFixture {
     let temp: TempDirectory
     init() throws {
@@ -69,7 +100,7 @@ private final class LinuxRunnerScriptFixture {
             try writeExecutable(at: temp.child(dst), contents: text)
         }
         try writeExecutable(at: runner.appendingPathComponent("config.sh"), contents: "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$HOME/config-arguments\"\n")
-        try writeExecutable(at: runner.appendingPathComponent("run.sh"), contents: "#!/bin/bash\nprintf 'start\\n' >> \"$HOME/starts\"\nprintf '%s' \"${ACTIONS_RUNNER_INPUT_JITCONFIG:-}\" > \"$HOME/jit-received\"\n\"$ACTIONS_RUNNER_HOOK_JOB_STARTED\"\nprintf 'listener output\\n'\nexit 7\n")
+        try writeExecutable(at: runner.appendingPathComponent("run.sh"), contents: "#!/bin/bash\nprintf 'start\\n' >> \"$HOME/starts\"\nprintf '%s' \"${ACTIONS_RUNNER_INPUT_JITCONFIG:-}\" > \"$HOME/jit-received\"\nGITHUB_RUN_ID=98765432101 GITHUB_RUN_ATTEMPT=3 \"$ACTIONS_RUNNER_HOOK_JOB_STARTED\"\nprintf 'listener output\\n'\nexit 7\n")
         try writeExecutable(at: bin.appendingPathComponent("install"), contents: "#!/bin/bash\nmkdir -p \"${@: -1}\"\n")
         try writeExecutable(at: bin.appendingPathComponent("flock"), contents: "#!/bin/bash\nshift\nexec \"$@\"\n")
         try writeExecutable(at: bin.appendingPathComponent("systemctl"), contents: "#!/bin/bash\nexit 1\n")

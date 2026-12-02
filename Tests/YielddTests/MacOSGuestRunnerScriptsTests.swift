@@ -13,7 +13,7 @@ func macOSJITIsPrivateConsumedOnceAndReportsPickup() throws {
         #!/bin/bash
         test "$ACTIONS_RUNNER_INPUT_JITCONFIG" = private-jit || exit 9
         test ! -f "$HOME/actions-runner/.yieldd-runner/jit-config" || exit 10
-        "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
+        /usr/bin/env -u GITHUB_RUN_ID "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
         printf 'started\\n' >> "$HOME/runner-starts"
         """, configScript: "#!/bin/bash\nexit 11\n")
     #expect(try ProcessExecutor().execute(fixture.controlRequest("output")).terminationStatus != 0)
@@ -29,7 +29,7 @@ func macOSJITIsPrivateConsumedOnceAndReportsPickup() throws {
     try ProcessExecutor().execute(run).requireSuccess(for: run)
     try ProcessExecutor().execute(run).requireSuccess(for: run)
     try #expect(fixture.recordedLines("runner-starts").count == 1 && !FileManager.default.fileExists(atPath: file.path))
-    #expect(try ProcessExecutor().execute(fixture.controlRequest("status")).stdoutText.contains("\"jobStarted\":true"))
+    #expect(try ProcessExecutor().execute(fixture.controlRequest("status")).stdoutText == "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":0}\n")
 }
 
 @Test
@@ -87,14 +87,14 @@ func macOSStopPublishesSignalExitAndFinalListenerOutput(handlesInterrupt: Bool) 
 @Test
 func macOSReservedRunnerPublishesJobStartAndImmutableCompletion() throws {
     let fixture = try MacOSGuestRunnerFixture(
-        runScript: "#!/bin/bash\n\"$ACTIONS_RUNNER_HOOK_JOB_STARTED\"\nprintf 'reserved job output\\n'\nexit 7\n",
+        runScript: "#!/bin/bash\nGITHUB_RUN_ID=98765432101 GITHUB_RUN_ATTEMPT=3 \"$ACTIONS_RUNNER_HOOK_JOB_STARTED\"\nprintf 'reserved job output\\n'\nexit 7\n",
         configScript: "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$HOME/config-arguments\"\n")
     let configure = fixture.request(script: macOSConfigureRunnerURL, arguments: ["--jit"], standardInput: Data("token\n".utf8))
     try ProcessExecutor().execute(configure).requireSuccess(for: configure)
     try fixture.startAndWaitForExit()
     let status = fixture.controlRequest("status")
     let first = try ProcessExecutor().execute(status).requireSuccess(for: status)
-    #expect(first.stdoutText == "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":7}\n")
+    #expect(first.stdoutText == "{\"phase\":\"exited\",\"jobStarted\":true,\"exitStatus\":7,\"workflowRunID\":98765432101}\n")
     try fixture.start()
     #expect(try ProcessExecutor().execute(status).stdout == first.stdout)
     #expect(try ProcessExecutor().execute(configure).terminationStatus == 2)
