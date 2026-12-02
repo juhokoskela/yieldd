@@ -33,7 +33,7 @@ func connectedHTTPRejectsAnotherWorkersOfferBeforeSendingCredentialsOrCleanup() 
         #expect(throws: ConnectedRunnerError.invalidOffer) {
             switch action {
             case "accept": _ = try client.accept(offer)
-            case "renew": _ = try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue
+            case "renew": _ = try client.renew(offer, checkDeadline: {})
             default: try client.complete(offer)
             }
         }
@@ -85,7 +85,7 @@ func connectedHTTPErrorsIdentifyTheRequestAndCoordinatorReason(_ platform: Runne
         case "accept": _ = try client.accept(offer)
         case "decline": try client.decline(offer)
         case "complete": try client.complete(offer)
-        default: _ = try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue
+        default: _ = try client.renew(offer, checkDeadline: {})
         }
     })
     let prefix = platform == .linux ? "/v1/" : "/v1/macos/"
@@ -113,7 +113,7 @@ func connectedHTTPPreservesEachRepositoryQueueIdentity(_ platform: RunnerPlatfor
         for action in ["accept", "renew", "complete", "decline"] {
             switch action {
             case "accept": #expect(try client.accept(offer) == "fixture")
-            case "renew": #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue)
+            case "renew": #expect(try client.renew(offer, checkDeadline: {}))
             case "decline": try client.decline(offer)
             default: try client.complete(offer)
             }
@@ -129,13 +129,30 @@ func connectedHTTPPreservesEachRepositoryQueueIdentity(_ platform: RunnerPlatfor
 
 @Test(arguments: [RunnerPlatform.linux, .macOS], [true, false])
 func connectedHTTPAuthorizationUsesIdentityAndDeadline(_ platform: RunnerPlatform, authorized: Bool) throws {
-    let body = authorized ? #"{"continue":true}"# : #"{"continue":false}"#
+    let body = #"{"continue":\#(authorized),"workflow_run_id":424242}"#
     let server = try ConnectedHTTPFixture(response: httpResponse(200, body: body))
-    let client = server.makeClient(platform: platform), offer = testOffer(platform)
-    #expect(try client.renewWithMetadata(offer, checkDeadline: {}).shouldContinue == authorized)
+    let offer = testOffer(platform)
+    var reported: [Int64] = []
+    let client = server.makeClient(platform: platform, onWorkflowRun: { runner, id in
+        #expect(runner == offer.runner); reported.append(id)
+    })
+    #expect(try client.renew(offer, checkDeadline: {}) == authorized)
     #expect(server.request.contains(platform == .linux ? "POST /v1/renew " : "POST /v1/macos/renew "))
     #expect(server.request.contains(offer.runner) && server.request.contains(offer.owner))
-    #expect(throws: ConnectedExecutionError.expired) { try client.renewWithMetadata(offer, checkDeadline: { throw ConnectedExecutionError.expired }) }
+    #expect(throws: ConnectedExecutionError.expired) { try client.renew(offer, checkDeadline: { throw ConnectedExecutionError.expired }) }
+    #expect(reported == [424242])
+}
+
+@Test(arguments: ["", "{}", #"{"workflow_run_id":null}"#, #"{"workflow_run_id":"invalid"}"#, #"{"workflow_run_id":-1}"#, #"{"workflow_run_id":513}"#])
+func completionAcceptsOlderRepliesAndReportsOnlyAKnownRun(_ body: String) throws {
+    let server = try ConnectedHTTPFixture(response: httpResponse(200, body: body))
+    let offer = testOffer()
+    var reported: [Int64] = []
+    let client = server.makeClient(onWorkflowRun: { runner, id in
+        #expect(runner == offer.runner); reported.append(id)
+    })
+    try client.complete(offer)
+    #expect(reported == (body.contains("513") ? [513] : []))
 }
 
 @Test(arguments: [false, true])
@@ -221,7 +238,7 @@ func malformedCoordinatorResponseEndsAttemptWithoutDisablingSlot(action: String)
     #expect(throws: ConnectedRunnerError.invalidResponse) {
         if action == "poll" { _ = try client.poll(stop: RunnerPoolStop()) }
         else if action == "accept" { _ = try client.accept(testOffer()) }
-        else { _ = try client.renewWithMetadata(testOffer(), checkDeadline: {}) }
+        else { _ = try client.renew(testOffer(), checkDeadline: {}) }
     }
     #expect(changes.withLock { $0 } == [.retrying])
     var faults = ConnectedSlotFailures()
@@ -273,10 +290,11 @@ private final class ConnectedHTTPFixture: @unchecked Sendable {
     func makeClient(platform: RunnerPlatform = .linux, slot: Int = 0,
                     checkCancellation: @escaping () throws -> Void = {},
                     maximumExecutionDeadline: @escaping () -> DispatchTime? = { nil },
+                    onWorkflowRun: @escaping (String, Int64) -> Void = { _, _ in },
                     connectionChanged: @escaping (AgentConnectionState, String?) -> Void = { _, _ in }) -> ConnectedHTTPClient {
         ConnectedHTTPClient(server: URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/")!, deviceID: testOwnerUUID,
             token: token, platform: platform, slot: slot, checkCancellation: checkCancellation,
-            maximumExecutionDeadline: maximumExecutionDeadline, connectionChanged: connectionChanged)
+            maximumExecutionDeadline: maximumExecutionDeadline, onWorkflowRun: onWorkflowRun, connectionChanged: connectionChanged)
     }
 
     convenience init(response: String?) throws { try self.init(respond: { _ in response }) }

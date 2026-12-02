@@ -329,10 +329,10 @@ final class ConnectedAgentControl: @unchecked Sendable {
         if changed { notifyStateChanged() }
     }
 
-    func recordWorkflowRun(worker: String, runID: Int64) {
+    func recordWorkflowRun(worker: String, runner: String, runID: Int64) {
         guard runID > 0 else { return }
         let changed = lock.withLock {
-            guard workers[worker]?.workflowRunID != runID else { return false }
+            guard workers[worker]?.runner == runner, workers[worker]?.workflowRunID != runID else { return false }
             workers[worker]?.workflowRunID = runID
             return true
         }

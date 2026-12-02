@@ -145,9 +145,9 @@ private func runConnectedWorkerSlot(
     let workerID = worker.id, platform = worker.backend.platform
     let client = ConnectedHTTPClient(server: serverURL, deviceID: deviceID, token: token, platform: platform, slot: worker.slot,
         checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline,
+        onWorkflowRun: { control?.recordWorkflowRun(worker: workerID, runner: $0, runID: $1) },
         connectionChanged: { control?.connection(worker: workerID, state: $0, error: $1) })
-    let authorization = ConnectedExecutionAuthorization(renewWithMetadata: client.renewWithMetadata, checkCancellation: stop.check,
-        onWorkflowRunID: { control?.recordWorkflowRun(worker: workerID, runID: $0) })
+    let authorization = ConnectedExecutionAuthorization(renew: client.renew, checkCancellation: stop.check)
     let waitForAssignment: (TimeInterval) throws -> Void = { seconds in
         try stop.wait(for: seconds) { if let failure = authorization.failure { throw failure }; return true }
     }

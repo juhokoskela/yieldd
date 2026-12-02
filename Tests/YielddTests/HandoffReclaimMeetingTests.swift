@@ -42,7 +42,7 @@ private func startStubbornRelay(prefix: String) throws -> (relay: RunnerNetworkR
 @Test
 func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
     var now: TimeInterval = 100
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
     auth.start(offerLinux)
     now = 159; try auth.check()
     now = 160; #expect(throws: ConnectedExecutionError.expired) { try auth.check() }
@@ -54,12 +54,8 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
 
 @Test
 func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
-    let observedRun = Mutex<Int64?>(nil)
-    let auth = ConnectedExecutionAuthorization(
-        renewWithMetadata: { _, _ in .init(shouldContinue: true, workflowRunID: 424242) },
-        checkCancellation: {}, currentTime: { 10 }, onWorkflowRunID: { id in observedRun.withLock { $0 = id } })
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {}, currentTime: { 10 })
     auth.start(offerLinux); try auth.check()
-    #expect(observedRun.withLock { $0 } == 424242)
     #expect(!auth.abort(reason: .reclaimed, expectedRunner: offerLinuxSecond.runner))
     try auth.check()
     #expect(auth.abort(reason: .reclaimed, expectedRunner: offerLinux.runner))
@@ -67,7 +63,7 @@ func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
 
     // Abort after prepare() latches and survives start().
     var now: TimeInterval = 100
-    let prep = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now })
+    let prep = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now })
     prep.prepare(runner: offerLinux.runner)
     #expect(prep.abort(reason: .reclaimed, expectedRunner: offerLinux.runner))
     prep.start(offerLinux)
@@ -76,29 +72,28 @@ func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
 
     // markJobStarted anchors to lastAuthorizedAt + 300, never now + 300.
     now = 100
-    let anchor = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
+    let anchor = ConnectedExecutionAuthorization(renew: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
     anchor.start(offerLinux)
     now = 155; try anchor.markJobStarted()
     now = 399; try anchor.check()
     now = 400; #expect(throws: ConnectedExecutionError.expired) { try anchor.check() }
     anchor.stop()
 
-    // Late renewal from job A cannot revoke or leak workflowRunID onto job B.
+    // A late renewal for job A cannot revoke job B.
     let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
-    let leakedRuns = Mutex<[Int64]>([])
     let gen = ConnectedExecutionAuthorization(
-        renewWithMetadata: { offer, _ in
-            guard offer.runner == offerLinux.runner else { return .init(shouldContinue: true) }
+        renew: { offer, _ in
+            guard offer.runner == offerLinux.runner else { return true }
             started.signal(); _ = release.wait(timeout: .now() + 5)
-            return .init(shouldContinue: false, workflowRunID: 99999)
-        }, checkCancellation: {}, currentTime: { 100 }, onWorkflowRunID: { id in leakedRuns.withLock { $0.append(id) } })
+            return false
+        }, checkCancellation: {}, currentTime: { 100 })
     gen.start(offerLinux)
     Thread.detachNewThread { _ = try? gen.check(); done.signal() }
     #expect(started.wait(timeout: .now() + 2) == .success)
     gen.stop(); gen.start(offerLinuxSecond); release.signal()
     #expect(done.wait(timeout: .now() + 2) == .success)
     try gen.check()
-    #expect(leakedRuns.withLock { $0 }.isEmpty)
+    #expect(gen.failure == nil)
 }
 
 @Test
@@ -237,7 +232,7 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
     #expect(newer.visibleFailure?.message == "New failure")
 
     #expect(f.control.beginAssignment(worker: "linux-0", offer: offerLinux))
-    f.control.recordWorkflowRun(worker: "linux-0", runID: 777)
+    f.control.recordWorkflowRun(worker: "linux-0", runner: offerLinux.runner, runID: 777)
     f.control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: offerLinux.runner)))
 
     let releaseHistory = DispatchSemaphore(value: 0)
@@ -503,7 +498,7 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     // 2. Foreground sleep coordinator aborts, severs, holds across sleep, 30s after wake
     let now = Mutex(Date(timeIntervalSince1970: 5_000_000))
     let coord = ConnectedSleepCoordinator(currentDate: { now.withLock { $0 } })
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
     let severed = Mutex(false)
     coord.register(worker: "linux-0", handler: .init(
         abort: { auth.abort(reason: $0, expectedRunner: $1) }, severNetwork: { _ in severed.withLock { $0 = true } }, applyCPUQuota: { _, _ in }))
@@ -545,7 +540,7 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     // 4. Reclaim captures runner UUID and never aborts replacement after resume
     let f4 = try AgentControlFixture(linuxSlots: 1)
     #expect(f4.control.beginAssignment(worker: "linux-0", offer: offerLinux))
-    let auth4 = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let auth4 = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
     auth4.start(offerLinux)
     let abortEntered = DispatchSemaphore(value: 0), allowAbort = DispatchSemaphore(value: 0), reclaimDone = DispatchSemaphore(value: 0)
     let captured = Mutex<[String?]>([])
@@ -644,7 +639,7 @@ func connectedRunnerCPUQuotaOrderingAndFailureTolerance(exitCode: Int32) throws 
     var warnings: [String] = []
     let runner = ConnectedRunner(backend: backend, store: ConnectedRunnerStore(directory: dir.url, platform: .linux, slot: 0),
         server: "http://127.0.0.1:18080", deviceID: testOwnerUUID, accept: { _ in try testJIT() }, complete: { _ in },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}),
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}),
         wait: { _ in }, initialLinuxCPUs: { 2 }, onWarning: { warnings.append($0) })
     try runner.run(offerLinux, memory: .full)
     let pIdx = try #require(backend.steps.lastIndex(where: { $0.hasPrefix("protocol-") }))
@@ -723,7 +718,7 @@ func reclaimAndAbortJobLatchAbortBeforeWakingWorkers() throws {
         let dir = try TempDirectory(prefix: "abort-order-\(action)")
         _ = try RunnerLeaseStore(directory: dir.url)
         let stop = RunnerPoolStop()
-        let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+        let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
         auth.start(offerLinux)
         let control = ConnectedAgentControl(directory: dir.url, powerStatus: { hostPower() },
             thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)

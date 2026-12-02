@@ -53,6 +53,7 @@ func recoverConnectedPlatforms(
         let workerID = store.platform.connectedWorkerID(slot: store.slot)
         let client = confirmation == nil ? ConnectedHTTPClient(server: server, deviceID: deviceID, token: token,
             platform: store.platform, slot: store.slot, checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline,
+            onWorkflowRun: { control?.recordWorkflowRun(worker: workerID, runner: $0, runID: $1) },
             connectionChanged: { control?.connection(worker: workerID, state: $0, error: $1) }) : nil
         return (store, offer, client, workerID)
     }
