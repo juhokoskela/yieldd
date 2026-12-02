@@ -1,0 +1,87 @@
+import AppKit
+import Testing
+@testable import Yieldd
+
+@MainActor private final class SelectingRunMenu: NSMenu {
+    nonisolated static let selectedTag = 123
+    override var highlightedItem: NSMenuItem? { item(withTag: Self.selectedTag) }
+}
+
+@MainActor @Test
+func companionLinksDistinctRunsAndKeepsSelectionOnTheSameURL() async throws {
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: 5)
+    for (slot, repo, run): (Int, String, Int64) in [(0, "owner/render", 729), (1, "owner/render", 729), (2, "owner/tests", 730)] {
+        let runner = "yieldd-bootstrap-" + UUID().uuidString.lowercased()
+        let offer = testOffer(runner: runner, slot: slot, repository: repo), worker = "linux-\(slot)"
+        try #require(fixture.control.beginAssignment(worker: worker, offer: offer))
+        fixture.control.session(worker: worker, state: .jobStarted(RunnerID(value: offer.runner), workflowRunID: run))
+    }
+    let model = CompanionModel { try fixture.control.request($0) }
+    await model.update()
+    let menu = SelectingRunMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let links = menu.items.filter { $0.representedObject is URL }
+    try #require(links.count == 2)
+    #expect(links[0].title.contains("owner/render") && links[0].subtitle == "Run 729 · 2 slots")
+    #expect(links[1].title.contains("owner/tests") && links[1].accessibilityLabel()?.contains("Linux Slot 3") == true)
+    #expect(menu.item(withTitle: "Idle Runners (2)")?.submenu?.items.count == 2)
+    let detail = try #require(menu.item(withTitle: "Linux · Slot 3")?.submenu)
+    #expect(detail.item(withTitle: "Abort Job") != nil)
+    #expect(detail.item(withTitle: "Open GitHub Run…")?.representedObject as? URL == links[1].representedObject as? URL)
+
+    let selected = links[1], url = try #require(selected.representedObject as? URL)
+    selected.tag = SelectingRunMenu.selectedTag
+    fixture.control.finishAssignment(worker: "linux-2")
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    #expect(menu.item(withTitle: "Open Last Run…") === selected && selected.representedObject as? URL == url)
+    fixture.control.finishAssignment(worker: "linux-0")
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    #expect(selected.menu == nil && selected.representedObject as? URL == url)
+    #expect(menu.item(withTitle: "Open Last Run…") == nil && menu.items.count(where: { $0.representedObject is URL }) == 1)
+}
+
+@MainActor @Test(arguments: [false, true])
+func companionCanOpenTheLastRunOnItsFirstRefresh(interrupted: Bool) async throws {
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: 1)
+    let offer = testOffer(repository: "owner/render"), runner = RunnerID(value: offer.runner)
+    try #require(fixture.control.beginAssignment(worker: "linux-0", offer: offer))
+    fixture.control.session(worker: "linux-0", state: .jobStarted(runner, workflowRunID: 729))
+    if interrupted { fixture.control.session(worker: "linux-0", state: .interrupted(runner, reason: .operatorAborted)) }
+    fixture.control.finishAssignment(worker: "linux-0")
+
+    let model = CompanionModel { try fixture.control.request($0) }
+    await model.update()
+    let menu = NSMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let last = try #require(menu.item(withTitle: "Open Last Run…"))
+    #expect((last.representedObject as? URL)?.absoluteString == "https://github.com/owner/render/actions/runs/729")
+    let label = try #require(last.accessibilityLabel())
+    #expect(label.contains("owner/render") && label.contains("Run 729") && label.contains("Stopped on this Mac") == interrupted)
+    let interruption = menu.item(withTitle: "Linux")?.submenu?.item(withTitle: "Open Interrupted Run…")
+    #expect(interruption?.representedObject as? URL == (interrupted ? last.representedObject as? URL : nil))
+}
+
+@MainActor @Test
+func companionKeepsAFullMatrixRunLabelShortAndEachSlotLinkAvailable() async throws {
+    let slots = RunnerPlatform.linux.maximumSlots
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: slots)
+    for slot in 0..<slots {
+        let runner = "yieldd-bootstrap-" + UUID().uuidString.lowercased()
+        let offer = testOffer(runner: runner, slot: slot, repository: "owner/render")
+        let worker = "linux-\(slot)"
+        try #require(fixture.control.beginAssignment(worker: worker, offer: offer))
+        fixture.control.session(worker: worker, state: .jobStarted(RunnerID(value: runner), workflowRunID: 729))
+    }
+    let model = CompanionModel { try fixture.control.request($0) }
+    await model.update()
+    let menu = NSMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let shortcuts = menu.items.filter { $0.representedObject is URL }
+    try #require(shortcuts.count == 1)
+    let url = try #require(shortcuts[0].representedObject as? URL)
+    #expect(shortcuts[0].subtitle == "Run 729 · \(slots) slots")
+    for slot in 0..<slots {
+        let link = menu.item(withTitle: "Linux · Slot \(slot + 1)")?.submenu?.item(withTitle: "Open GitHub Run…")
+        #expect(link?.representedObject as? URL == url)
+    }
+}

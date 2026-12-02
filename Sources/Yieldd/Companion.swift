@@ -277,6 +277,28 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let selected = menu.highlightedItem, let url = selected.representedObject as? URL else {
+            populateMenu(menu)
+            return
+        }
+        let updated = NSMenu()
+        populateMenu(updated)
+        let replacement = updated.items.first { $0.representedObject as? URL == url }
+        // AppKit clears keyboard and pointer selection when a highlighted item is removed.
+        for item in menu.items where replacement == nil || item !== selected { menu.removeItem(item) }
+        for (index, item) in updated.items.enumerated() {
+            if item === replacement {
+                selected.title = item.title
+                selected.subtitle = item.subtitle
+                selected.setAccessibilityLabel(item.accessibilityLabel())
+            } else {
+                updated.removeItem(item)
+                menu.insertItem(item, at: index)
+            }
+        }
+    }
+
+    private func populateMenu(_ menu: NSMenu) {
         menu.removeAllItems(); menu.autoenablesItems = false
         let running = model.runningCount
         let title = running == 0 ? model.admission : "\(model.admission) · \(running) running"
@@ -288,13 +310,28 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.addItem(headerItem)
 
         if let snapshot = model.snapshot {
+            addRunItems(to: menu, snapshot: snapshot)
             if let memory = snapshot.memory {
                 var parts = [String(format: "%.0f/%.0f GiB RAM", memory.reservedGiB, memory.budgetGiB)]
                 if memory.pressure != .normal { parts.append("\(memory.pressure.rawValue) pressure") }
                 if let thermal = snapshot.thermalState, thermal.isElevated { parts.append("thermal \(thermal.rawValue)") }
                 menu.addItem(infoItem(parts.joined(separator: " · ")))
             }
-            for worker in snapshot.workers { menu.addItem(workerMenuItem(worker, in: snapshot)) }
+            var idleItems: [NSMenuItem] = []
+            for worker in snapshot.workers {
+                let item = workerMenuItem(worker, in: snapshot)
+                let connectionIssue = worker.connection == .failed || worker.connection == .retrying
+                if worker.phase == .idle, worker.runner == nil, worker.slotFault == nil, !connectionIssue {
+                    idleItems.append(item)
+                } else {
+                    menu.addItem(item)
+                }
+            }
+            if idleItems.count > 1 {
+                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", items: idleItems))
+            } else if let item = idleItems.first {
+                menu.addItem(item)
+            }
             menu.addItem(.separator())
             addControlItems(to: menu, snapshot: snapshot)
         } else if !model.checking {
@@ -319,6 +356,28 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.addItem(.separator())
         menu.addItem(command("Settings…", #selector(showSettings), key: ","))
         menu.addItem(command("Quit yieldd", #selector(quit), key: "q"))
+    }
+
+    private func addRunItems(to menu: NSMenu, snapshot: AgentControlSnapshot) {
+        let groups = Dictionary(grouping: snapshot.workers, by: \.githubRunURL)
+        var displayed = Set<URL>()
+        func add(_ title: String, subtitle: String, url: URL) {
+            let item = command(title, #selector(openURL(_:)), subtitle: subtitle, object: url)
+            item.setAccessibilityLabel("\(title), \(subtitle)")
+            menu.addItem(item)
+        }
+        for worker in snapshot.workers {
+            guard let url = worker.githubRunURL, let repo = worker.repository, let run = worker.displayedRunID,
+                  displayed.insert(url).inserted else { continue }
+            let count = groups[url, default: []].count
+            let slots = count > 1 ? "\(count) slots" : "\(worker.platform == .macOS ? "macOS" : "Linux") Slot \(worker.slot + 1)"
+            add("Open Run for \(repo)…", subtitle: "Run \(run) · \(slots)", url: url)
+        }
+        if let last = snapshot.lastRun, let url = last.url, displayed.insert(url).inserted {
+            let details = [last.repository, "Run \(last.workflowRunID)", last.finishedAt.formatted(.relative(presentation: .named)),
+                           last.interruption == nil ? nil : "Stopped on this Mac"].compactMap { $0 }.joined(separator: " · ")
+            add("Open Last Run…", subtitle: details, url: url)
+        }
     }
 
     private func workerMenuItem(_ worker: AgentWorkerStatus, in snapshot: AgentControlSnapshot) -> NSMenuItem {

@@ -73,6 +73,10 @@ To upgrade: bump `CFBundleVersion` in `Packaging/Info.plist`, reuse the signing 
 
 ### Controls and live status
 
+Open the yieldd menu and select a GitHub run to see its workflow and jobs. Once a runner finishes cleanup, **Open Last Run…** takes you back to the most recent known run on this Mac. The login agent keeps this link in memory. The same link appears in `yieldd agent status`.
+
+New guests report the GitHub run ID at job pickup. Rebuild the Linux image or update both runner scripts in the macOS template to get links at pickup. Older guests can still show a link when the coordinator learns which run GitHub assigned.
+
 ```sh
 yieldd agent status
 yieldd agent status --json
