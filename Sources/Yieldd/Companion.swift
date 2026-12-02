@@ -155,7 +155,7 @@ func runCompanion() {
     withExtendedLifetime(delegate) { app.run() }
 }
 
-private struct AbortJobTarget { let worker: String; let runner: String }
+private struct WorkerTarget: Equatable { let worker: String; let runner: String }
 
 @MainActor
 final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
@@ -277,20 +277,31 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let selected = menu.highlightedItem, let url = selected.representedObject as? URL else {
+        guard let target = menu.highlightedItem?.representedObject, target is URL || target is WorkerTarget else {
             populateMenu(menu)
             return
         }
         let updated = NSMenu()
         populateMenu(updated)
-        let replacement = updated.items.first { $0.representedObject as? URL == url }
-        // AppKit clears keyboard and pointer selection when a highlighted item is removed.
+        updateTrackedMenu(menu, from: updated)
+    }
+
+    private func updateTrackedMenu(_ menu: NSMenu, from updated: NSMenu) {
+        let selected = menu.highlightedItem
+        let replacement = updated.items.first { item in
+            if let url = selected?.representedObject as? URL { return item.representedObject as? URL == url }
+            guard let target = selected?.representedObject as? WorkerTarget else { return false }
+            return item.representedObject as? WorkerTarget == target && item.action == selected?.action && item.title == selected?.title
+        }
+        // AppKit closes an open submenu when its highlighted parent item is removed.
         for item in menu.items where replacement == nil || item !== selected { menu.removeItem(item) }
         for (index, item) in updated.items.enumerated() {
-            if item === replacement {
+            if item === replacement, let selected {
                 selected.title = item.title
                 selected.subtitle = item.subtitle
+                selected.isEnabled = item.isEnabled
                 selected.setAccessibilityLabel(item.accessibilityLabel())
+                if let submenu = selected.submenu, let fresh = item.submenu { updateTrackedMenu(submenu, from: fresh) }
             } else {
                 updated.removeItem(item)
                 menu.insertItem(item, at: index)
@@ -416,7 +427,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if let runner = worker.runner, worker.canStop {
             details.append(command(worker.phase == .running ? "Abort Job" : "Stop Runner", #selector(abortWorkerJob(_:)),
                                    subtitle: "Stops this runner without pausing yieldd",
-                                   object: AbortJobTarget(worker: worker.id, runner: runner), enabled: !model.changing))
+                                   object: WorkerTarget(worker: worker.id, runner: runner), enabled: !model.changing))
         }
         let copyText = [worker.id, subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact,
                         worker.slotFault, worker.quotaWarning, worker.lastInterruption?.summary, worker.lastInterruption?.runURL?.absoluteString]
@@ -424,6 +435,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         details.append(command("Copy Runner Details", #selector(copyText(_:)), object: copyText))
 
         let row = submenuItem(several ? "\(platformName) · Slot \(worker.slot + 1)" : platformName, subtitle: subtitle, items: details)
+        if let runner = worker.runner { row.representedObject = WorkerTarget(worker: worker.id, runner: runner) }
         row.setAccessibilityLabel([row.title, row.subtitle].compactMap { $0 }.joined(separator: ", "))
         return row
     }
@@ -461,7 +473,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             for worker in finishing where worker.canStop {
                 guard let runner = worker.runner else { continue }
                 meetingItems.append(command("Stop Runner on " + worker.id, #selector(abortWorkerJob(_:)),
-                                            object: AbortJobTarget(worker: worker.id, runner: runner), enabled: !model.changing))
+                                            object: WorkerTarget(worker: worker.id, runner: runner), enabled: !model.changing))
             }
             meetingItems.append(control("Turn Off Meeting Mode", AgentControlRequest(action: "meeting-mode", enabled: false)))
         } else {
@@ -514,7 +526,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc private func abortWorkerJob(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? AbortJobTarget,
+        guard let target = item.representedObject as? WorkerTarget,
               let worker = model.snapshot?.workers.first(where: { $0.id == target.worker && $0.runner == target.runner }),
               worker.canStop, confirmStop("Stop this runner?", workers: [worker]) else { return }
         sendRequest(AgentControlRequest(action: "abort-job", worker: target.worker, runner: target.runner))

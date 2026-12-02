@@ -85,3 +85,37 @@ func companionKeepsAFullMatrixRunLabelShortAndEachSlotLinkAvailable() async thro
         #expect(link?.representedObject as? URL == url)
     }
 }
+
+@MainActor @Test
+func companionRefreshesOpenWorkerDetailsWithoutRetargetingTheSlot() async throws {
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: 2), control = fixture.control
+    let neighbor = testOffer(repository: "owner/other"), waiting = testOffer(runner: testRunnerSecond, slot: 1)
+    try #require(control.beginAssignment(worker: "linux-0", offer: neighbor))
+    control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: neighbor.runner), workflowRunID: 655))
+    try #require(control.beginAssignment(worker: "linux-1", offer: waiting))
+    control.session(worker: "linux-1", state: .listenerStarted(RunnerID(value: waiting.runner)))
+    let model = CompanionModel { try control.request($0) }
+    await model.update()
+    let menu = SelectingRunMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let row = try #require(menu.item(withTitle: "Linux · Slot 2")), detail = try #require(row.submenu)
+    row.tag = SelectingRunMenu.selectedTag
+    #expect(detail.item(withTitle: "Stop Runner") != nil && detail.item(withTitle: "Open GitHub Run…") == nil)
+
+    control.session(worker: "linux-1", state: .jobStarted(RunnerID(value: waiting.runner), workflowRunID: 729))
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    #expect(row.menu === menu && row.submenu === detail && detail.supermenu === menu)
+    let link = try #require(detail.item(withTitle: "Open GitHub Run…")), abort = try #require(detail.item(withTitle: "Abort Job"))
+    #expect((link.representedObject as? URL)?.lastPathComponent == "729" && detail.item(withTitle: "Stop Runner") == nil)
+
+    control.finishAssignment(worker: "linux-1")
+    let replacement = testOffer(runner: "yieldd-bootstrap-31234567-89ab-4def-8123-456789abcdef", slot: 1)
+    try #require(control.beginAssignment(worker: "linux-1", offer: replacement))
+    control.session(worker: "linux-1", state: .jobStarted(RunnerID(value: replacement.runner), workflowRunID: 999))
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    let newDetail = try #require(menu.item(withTitle: "Linux · Slot 2")?.submenu)
+    #expect(row.menu == nil && detail.supermenu == nil)
+    #expect((link.representedObject as? URL)?.lastPathComponent == "729")
+    #expect((newDetail.item(withTitle: "Open GitHub Run…")?.representedObject as? URL)?.lastPathComponent == "999")
+    #expect(try #require(newDetail.item(withTitle: "Abort Job")) !== abort)
+}
