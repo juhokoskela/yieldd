@@ -1,35 +1,70 @@
 name: CI
-run-name: Relay burst diagnostic
+run-name: Relay race and dependency cache on yieldd
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  diagnose:
-    name: Measure TCP burst on hosted macOS
-    runs-on: macos-26
+  measure:
+    name: Measure both Relay versions on one yieldd guest
+    runs-on: yieldd-macos
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 97f74debe49650645bb42ad07309cc1b242fddeb
+          path: .build/stock-source
+          persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version-file: Prototypes/RunnerNetwork/go.mod
           cache-dependency-path: Prototypes/RunnerNetwork/go.sum
-      - name: Compare processor counts in the original race test
+      - name: Compile the two race suites
         shell: bash
         run: |
           set -euo pipefail
-          bash Scripts/build-network-relay.sh
-          cd Prototypes/RunnerNetwork
-          go test -c -race -modfile ../../.build/network-relay.mod -o "$RUNNER_TEMP/relay-tests"
-          export YIELDD_RELAY_TEST=TestAcceptVfkitRawEthernetFirstFrameAndTCPBurst
-          cpus=$(sysctl -n hw.ncpu)
-          for n in "$cpus" 1 2 4 4 2 1 "$cpus"; do
-            echo "GOMAXPROCS=$n"
-            if ! GOMAXPROCS="$n" "$RUNNER_TEMP/relay-tests" -test.run="^$YIELDD_RELAY_TEST$" -test.v; then
-              echo "Burst exceeded original limit with GOMAXPROCS=$n"
-            fi
+          sysctl hw.ncpu hw.memsize
+          for version in stock fixed; do
+            root="$GITHUB_WORKSPACE"
+            if [ "$version" = stock ]; then root="$root/.build/stock-source"; fi
+            bash "$root/Scripts/build-network-relay.sh"
+            (cd "$root/Prototypes/RunnerNetwork" && go test -c -race -modfile "$root/.build/network-relay.mod" -o "$RUNNER_TEMP/relay-$version")
           done
-          GOMAXPROCS="$cpus" "$RUNNER_TEMP/relay-tests" -test.run="^$YIELDD_RELAY_TEST$" -test.cpuprofile="$RUNNER_TEMP/burst.cpu" || true
-          go tool pprof -top -nodecount=20 "$RUNNER_TEMP/relay-tests" "$RUNNER_TEMP/burst.cpu"
+      - name: Run both complete suites in both orders
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Prototypes/RunnerNetwork
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import os, resource, subprocess, sys, time
+          failed = False
+          for version in ('stock', 'fixed', 'fixed', 'stock'):
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              start = time.monotonic()
+              result = subprocess.run([os.path.join(sys.argv[1], 'relay-' + version), '-test.v', '-test.timeout=90s'])
+              elapsed = time.monotonic() - start
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+              print(f'RELAY_RESULT {version} {result.returncode} {elapsed:.3f} {cpu:.3f}', flush=True)
+              failed |= version == 'fixed' and result.returncode != 0
+          sys.exit(failed)
+          PY
+      - name: Resolve the pinned Swift dependencies
+        id: swift
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_root="$GITHUB_WORKSPACE"
+          prototype_dir="$repo_root/Prototypes/RunnerNetwork"
+          source Scripts/prepare-runner-container.sh
+          pins=$(shasum -a 256 "$container_source/Package.resolved" | cut -d' ' -f1)
+          echo "pins=$pins" >> "$GITHUB_OUTPUT"
+          swift package --package-path "$container_source" resolve
+          git -C "$container_source" diff --exit-code HEAD -- Package.resolved
+      - name: Save SwiftPM dependency repositories
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-yieldd-macos-${{ steps.swift.outputs.pins }}
