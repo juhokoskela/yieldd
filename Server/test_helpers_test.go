@@ -423,6 +423,11 @@ func mustComplete(t *testing.T, c *coordinator, req deviceRequest) {
 	noErr(t, c.completeDevice(t.Context(), req))
 }
 
+func (s *stateStore) load(cfg config) (*state, error) {
+	p := platformCoordinator{store: s}
+	return p.loadState(cfg, true)
+}
+
 func mustLoad(t *testing.T, store *stateStore, cfg config) *state {
 	t.Helper()
 	saved, err := store.load(cfg)

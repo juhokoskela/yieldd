@@ -291,6 +291,52 @@ func TestSupervisorRequiresDurabilityBarrierBeforeAcknowledgingCompletion(t *tes
 	})
 }
 
+func TestColdStartupJournalSyncs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		existing    bool
+		migrate     bool
+		recoverOnly bool
+		wantSyncs   int
+	}{
+		{name: "create", wantSyncs: 1},
+		{name: "change route", existing: true, migrate: true, wantSyncs: 1},
+		{name: "reopen", existing: true, wantSyncs: 1},
+		{name: "create for recovery", recoverOnly: true, wantSyncs: 1},
+		{name: "change route for recovery", existing: true, migrate: true, recoverOnly: true, wantSyncs: 1},
+		{name: "reopen for recovery", existing: true, recoverOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := openStore(filepath.Join(t.TempDir(), "state"))
+			noErr(t, err)
+			defer store.Close()
+			cfg := testConfig
+			if tc.existing {
+				noErr(t, store.save(&state{Config: cfg, Owner: testDevice, ScaleSetID: 7}))
+			}
+			if tc.migrate {
+				cfg.Infrastructure = "example/new-infrastructure"
+			}
+			syncs := 0
+			store.syncDir = func(dir *os.File) error {
+				syncs++
+				return dir.Sync()
+			}
+			p := &platformCoordinator{store: store}
+			saved, err := p.loadState(cfg, tc.recoverOnly)
+			noErr(t, err)
+			noErr(t, p.startupJournalErr)
+			durable, err := store.read()
+			noErr(t, err)
+			must(t, durable.Owner == saved.Owner && durable.Config.sameRoute(cfg), "journal identity or route changed")
+			if tc.existing {
+				must(t, durable.Owner == testDevice && durable.ScaleSetID == 7, "lost existing identity")
+			}
+			mustf(t, syncs == tc.wantSyncs, "synced the journal directory %d times, want %d", syncs, tc.wantSyncs)
+		})
+	}
+}
+
 func TestColdStartupUnwritableOfferDefersToSupervisionWithoutBlockingSibling(t *testing.T) {
 	c, w, store, req := localFixture(t)
 	dir := store.root.Name()

@@ -117,14 +117,17 @@ func openStore(path string) (*stateStore, error) {
 
 func (s *stateStore) Close() error { return errors.Join(s.lock.Close(), s.root.Close()) }
 
-func (s *stateStore) load(c config) (*state, error) {
-	value, err := s.read()
+func (p *platformCoordinator) loadState(c config, recoverOnly bool) (*state, error) {
+	value, err := p.store.read()
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		value = &state{Config: c, Owner: uuid.NewString()}
 	case err != nil:
 		return nil, err
 	case value.Config.sameRoute(c):
+		if !recoverOnly {
+			p.startupJournalErr = p.store.dropOffers(value)
+		}
 		return value, nil
 	default:
 		if err := value.validateRouteChange(c); err != nil {
@@ -132,8 +135,13 @@ func (s *stateStore) load(c config) (*state, error) {
 		}
 		value.Config = c
 	}
-	if err := s.save(value); err != nil {
-		return value, &journalWriteError{err}
+	if err := p.store.save(value); err != nil {
+		failure := &journalWriteError{err}
+		if recoverOnly {
+			return value, failure
+		}
+		p.startupJournalErr = failure
+		p.pendingInitialSave = true
 	}
 	return value, nil
 }

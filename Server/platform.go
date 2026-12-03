@@ -127,19 +127,12 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 			closeCoordinators(p)
 		}
 	}()
-	saved, err := store.load(cfg)
+	saved, err := p.loadState(cfg, recoverOnly)
 	if err != nil {
-		if recoverOnly || !isJournalWrite(err) {
-			return nil, err
-		}
-		p.startupJournalErr = err
-		p.pendingInitialSave = true
+		return nil, err
 	}
 	p.initialize = func(ctx context.Context, saved *state) error {
 		return p.initializeLoop(ctx, saved, token, recoverOnly, maxFallbackRunners)
-	}
-	if !recoverOnly && p.startupJournalErr == nil {
-		p.startupJournalErr = store.dropOffers(saved)
 	}
 	if err := p.initialize(ctx, saved); err != nil {
 		return nil, err
