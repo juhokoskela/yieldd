@@ -1,12 +1,12 @@
 name: CI
-run-name: Compare the gVisor upgrade with main on one yieldd guest
+run-name: Compare ordinary relay throughput on one yieldd guest
 on: workflow_dispatch
 permissions:
   contents: read
 
 jobs:
   compare:
-    name: Relay race suite and ordinary TCP transfer
+    name: Ordinary TCP with a fixed guest and paired revisions
     runs-on: yieldd-macos
     timeout-minutes: 20
     steps:
@@ -27,7 +27,7 @@ jobs:
         with:
           go-version-file: trial/pr/Prototypes/RunnerNetwork/go.mod
           cache: false
-      - name: Compile the committed race suites and identical ordinary TCP workloads
+      - name: Build both relays and transfer drivers
         shell: bash
         run: |
           set -euo pipefail
@@ -40,32 +40,35 @@ jobs:
             go version -m "$root/.build/yieldd-network-relay"
             (
               cd "$root/Prototypes/RunnerNetwork"
-              go test -mod=readonly -modfile "$root/.build/network-relay.mod" -c -race -o "$RUNNER_TEMP/race-$revision"
               cp "$GITHUB_WORKSPACE/.github/experiments/relay_bulk_test.go" relay_bulk_probe_test.go
               go test -mod=readonly -modfile "$root/.build/network-relay.mod" -c -o "$RUNNER_TEMP/bulk-$revision"
             )
           done
-      - name: Run each revision in both orders
+      - name: Compare ordinary TCP throughput in balanced pairs
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os, resource, subprocess, time
+          python3 - <<'PYTHON'
+          import os, random, re, subprocess
           from pathlib import Path
           binaries = Path(os.environ["RUNNER_TEMP"])
-          failed = False
-          for mode in ("race", "bulk"):
-              for revision in ("base", "pr", "pr", "base"):
-                  args = [binaries / f"{mode}-{revision}", "-test.v", "-test.timeout=90s"]
-                  if mode == "bulk":
-                      args.append("-test.run=^TestRelayBulkTransfer$")
-                  before = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  start = time.monotonic()
-                  result = subprocess.run(args, cwd=Path("trial", revision, "Prototypes/RunnerNetwork"))
-                  wall = time.monotonic() - start
-                  after = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-                  print(f"RELAY_RESULT {mode} {revision} {result.returncode} {wall:.3f} {cpu:.3f}", flush=True)
-                  failed |= result.returncode != 0
-          raise SystemExit(failed)
-          PY
+          trials = Path("trial").resolve()
+          for mode, test in [("egress", "TestRelayBulkTransfer"), ("ssh", "TestRelayBinaryBulkTransfer")]:
+              orders = [("base", "pr"), ("pr", "base")] * 8
+              random.Random(75).shuffle(orders)
+              for pair, order in enumerate(orders, start=1):
+                  for position, revision in enumerate(order, start=1):
+                      driver = "base" if mode == "ssh" else revision
+                      args = [binaries / f"bulk-{driver}", "-test.v", "-test.timeout=90s", f"-test.run=^{test}$"]
+                      env = dict(os.environ, RELAY_BINARY=str(trials / revision / ".build/yieldd-network-relay"))
+                      result = subprocess.run(args, cwd=trials / driver / "Prototypes/RunnerNetwork",
+                                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                      if result.returncode:
+                          print(result.stdout, flush=True)
+                          result.check_returncode()
+                      metrics = re.search(r"TRANSFER_RESULT (\d+ [\d.]+ \d+ \d+)", result.stdout)
+                      cpu = re.search(r"HELPER_CPU ([\d.]+)", result.stdout)
+                      if not metrics or (mode == "ssh" and not cpu):
+                          raise RuntimeError(result.stdout)
+                      print(f"PAIRED_RESULT {mode} {pair} {position} {revision} {metrics[1]} {cpu[1] if cpu else '-'}", flush=True)
+          PYTHON
