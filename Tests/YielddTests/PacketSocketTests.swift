@@ -5,123 +5,82 @@ import Testing
 import Virtualization
 
 struct PacketSocketTests {
-    @Test func delayedDestructionPreservesReplacementEndpoint() throws {
-        let fixture = try SocketFixture()
-        try fixture.bindRelay()
-        var previous: PacketSocket? = try PacketSocket(path: fixture.path)
-        try #require(previous).handle.write(contentsOf: Data([1]))
-        #expect(unlink(fixture.path + ".vm") == 0)
-        let replacement = try PacketSocket(path: fixture.path)
-        previous = nil
-        withExtendedLifetime(replacement) {
-            #expect(FileManager.default.fileExists(atPath: fixture.path + ".vm"))
-        }
-    }
+    @Test func connectsTransfersPreservesReplacementAndCleansOwnEndpoint() throws {
+        let f1 = try SocketFixture(); try f1.bindRelay()
+        var prev: PacketSocket? = try PacketSocket(path: f1.path)
+        try #require(prev).handle.write(contentsOf: Data([1]))
+        #expect(unlink(f1.path + ".vm") == 0)
+        let rep = try PacketSocket(path: f1.path)
+        prev = nil
+        withExtendedLifetime(rep) { #expect(FileManager.default.fileExists(atPath: f1.path + ".vm")) }
 
-    @Test func connectsAndRemovesOnlyItsOwnEndpoint() throws {
-        let fixture = try SocketFixture()
-        try fixture.bindRelay()
+        let f2 = try SocketFixture(); try f2.bindRelay()
         do {
-            let socket = try PacketSocket(path: fixture.path)
-            #expect(fcntl(socket.handle.fileDescriptor, F_GETFD) & FD_CLOEXEC != 0)
-            let attributes = try FileManager.default.attributesOfItem(atPath: fixture.path + ".vm")
-            #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
-            let device = socket.device()
-            #expect(device.macAddress.string == "02:00:00:00:00:02")
-            #expect(device.attachment is VZFileHandleNetworkDeviceAttachment)
-            try socket.handle.write(contentsOf: Data([1, 2, 3, 4]))
-            #expect(try fixture.handle.read(upToCount: 4) == Data([1, 2, 3, 4]))
+            let sock = try PacketSocket(path: f2.path)
+            try #expect(fcntl(sock.handle.fileDescriptor, F_GETFD) & FD_CLOEXEC != 0 && permissions(of: URL(fileURLWithPath: f2.path + ".vm")) == 0o600)
+            let dev = sock.device()
+            #expect(dev.macAddress.string == "02:00:00:00:00:02" && dev.attachment is VZFileHandleNetworkDeviceAttachment)
+            try sock.handle.write(contentsOf: Data([1, 2, 3, 4]))
+            #expect(try f2.handle.read(upToCount: 4) == Data([1, 2, 3, 4]))
         }
-        #expect(!FileManager.default.fileExists(atPath: fixture.path + ".vm"))
-        #expect(FileManager.default.fileExists(atPath: fixture.path))
+        #expect(!FileManager.default.fileExists(atPath: f2.path + ".vm") && FileManager.default.fileExists(atPath: f2.path))
     }
 
-    @Test func missingRelayRemovesPartiallyCreatedEndpoint() throws {
-        let fixture = try SocketFixture()
-        #expect(throws: POSIXError.self) { try PacketSocket(path: fixture.path) }
-        #expect(!FileManager.default.fileExists(atPath: fixture.path + ".vm"))
-    }
+    @Test func rejectsMissingRelayOccupiedSharedSymlinkInvalidAndOversizedPaths() throws {
+        let f1 = try SocketFixture()
+        #expect(throws: POSIXError.self) { try PacketSocket(path: f1.path) }
+        #expect(!FileManager.default.fileExists(atPath: f1.path + ".vm"))
 
-    @Test func existingEndpointIsNotRemovedOnFailure() throws {
-        let fixture = try SocketFixture()
-        let occupied = URL(fileURLWithPath: fixture.path + ".vm")
-        let original = Data("owned by another attachment".utf8)
-        try original.write(to: occupied)
-        #expect(throws: POSIXError.self) { try PacketSocket(path: fixture.path) }
-        #expect(try Data(contentsOf: occupied) == original)
-    }
+        let occupied = URL(fileURLWithPath: f1.path + ".vm"), orig = Data("owned by another attachment".utf8)
+        try orig.write(to: occupied)
+        #expect(throws: POSIXError.self) { try PacketSocket(path: f1.path) }
+        #expect(try Data(contentsOf: occupied) == orig)
 
-    @Test func sharedDirectoryIsRejected() throws {
-        let fixture = try SocketFixture()
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.directory.path)
-        #expect(throws: POSIXError(.EACCES)) { try PacketSocket(path: fixture.path) }
-        #expect(!FileManager.default.fileExists(atPath: fixture.path + ".vm"))
-    }
+        let f2 = try SocketFixture()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f2.directory.path)
+        #expect(throws: POSIXError(.EACCES)) { try PacketSocket(path: f2.path) }
+        #expect(!FileManager.default.fileExists(atPath: f2.path + ".vm"))
 
-    @Test func symlinkedDirectoryIsRejected() throws {
-        let fixture = try SocketFixture()
-        let link = fixture.directory.appendingPathComponent("alias")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.directory)
-        #expect(throws: POSIXError(.EACCES)) {
-            try PacketSocket(path: link.appendingPathComponent("relay.sock").path)
+        let f3 = try SocketFixture(), link = f3.directory.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: f3.directory)
+        #expect(throws: POSIXError(.EACCES)) { try PacketSocket(path: link.appendingPathComponent("relay.sock").path) }
+
+        for bad in ["relative.sock", "/tmp/bad\0name"] {
+            #expect(throws: POSIXError(.EINVAL)) { try PacketSocket(path: bad) }
         }
-    }
 
-    @Test(arguments: ["relative.sock", "/tmp/bad\0name"])
-    func invalidPathsAreRejected(path: String) throws {
-        #expect(throws: POSIXError(.EINVAL)) { try PacketSocket(path: path) }
-    }
-
-    @Test func oversizedPathIsRejectedBeforeBinding() throws {
-        let fixture = try SocketFixture()
-        let path = fixture.directory.appendingPathComponent(String(repeating: "x", count: 104)).path
-        #expect(throws: POSIXError(.ENAMETOOLONG)) { try PacketSocket(path: path) }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).isEmpty)
+        let f4 = try SocketFixture()
+        #expect(throws: POSIXError(.ENAMETOOLONG)) { try PacketSocket(path: f4.directory.appendingPathComponent(String(repeating: "x", count: 104)).path) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: f4.directory.path).isEmpty)
     }
 }
 
 private final class SocketFixture {
-    let directory: URL
-    let handle: FileHandle
+    let directory: URL, handle: FileHandle
     var path: String { directory.appendingPathComponent("relay.sock").path }
 
     init() throws {
         var parent = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
-        // Keep room for the random directory suffix and both socket endpoints.
         if parent.utf8.count + "/yn-XXXXXX/relay.sock.vm".utf8.count >= 104 { parent = "/tmp" }
-        var template = Array(URL(fileURLWithPath: parent).appendingPathComponent("yn-XXXXXX").path.utf8CString)
-        guard mkdtemp(&template) != nil else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        directory = URL(fileURLWithPath: String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self))
+        var tmpl = Array(URL(fileURLWithPath: parent).appendingPathComponent("yn-XXXXXX").path.utf8CString)
+        guard mkdtemp(&tmpl) != nil else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        directory = URL(fileURLWithPath: String(decoding: tmpl.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self))
         let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
-        guard fd >= 0 else {
-            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            try? FileManager.default.removeItem(at: directory)
-            throw error
-        }
+        guard fd >= 0 else { let e = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO); try? FileManager.default.removeItem(at: directory); throw e }
         handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     func bindRelay() throws {
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX); addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         let bytes = Array(path.utf8) + [0]
-        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw POSIXError(.ENAMETOOLONG) }
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(handle.fileDescriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        guard setsockopt(handle.fileDescriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw POSIXError(.ENAMETOOLONG) }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(handle.fileDescriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        guard setsockopt(handle.fileDescriptor, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    deinit {
-        try? handle.close()
-        try? FileManager.default.removeItem(at: directory)
-    }
+    deinit { try? handle.close(); try? FileManager.default.removeItem(at: directory) }
 }

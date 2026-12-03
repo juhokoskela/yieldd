@@ -1,6 +1,6 @@
 # Prepare a macOS runner template
 
-Template creation is manual. Use an Apple Virtualization.framework macOS VM bundle containing `Disk.img`, `AuxiliaryStorage`, `HardwareModel`, and `MachineIdentifier`. Keep it on the configured [quota-limited guest volume](runner-storage.md), outside yieldd's `macos-runners` and `macos-probes` directories. yieldd uses copy-on-write clones and does not fall back to copying the full disk across volumes.
+Template creation is manual. Use an Apple Virtualization.framework macOS VM bundle containing `Disk.img`, `AuxiliaryStorage`, `HardwareModel`, and `MachineIdentifier`. Keep it on the configured [quota-limited guest volume](runner-storage.md), outside yieldd's `macos-runners` directory. yieldd uses copy-on-write clones and does not fall back to copying the full disk across volumes.
 
 ## Configure the guest
 
@@ -35,4 +35,4 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer Scripts/build-local-app
 
 The command boots a disposable clone and checks SSH, console login, the GUI domain, Xcode, an available compatible iOS runtime and iPhone device type, simulator boot, and screenshot capture. It does not require the newest runtime or device, or test simulator teardown. Fix a reported prerequisite in the template, shut it down, and repeat validation. Cleanup is attempted even after a timeout; if destruction fails, the command reports it and leaves the clone for recovery. Validation does not download or update Xcode or simulator runtimes.
 
-After validation passes, [verify a macOS workflow through the coordinator](../README.md#verify-an-enrolled-mac). Each job gets a fresh template clone.
+After validation passes, [verify a macOS workflow through the coordinator](../README.md#running-at-login--recovery). Each job gets a fresh template clone.

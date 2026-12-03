@@ -13,12 +13,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
+	"github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
@@ -130,13 +132,15 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 	if err := os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	dial := outboundDial(ctx, counts)
-	network, err := newRelayNetwork(ctx, dial, counts)
+	dialCtx := outboundDialContext(counts)
+	dial := func(network, address string) (net.Conn, error) { return dialCtx(ctx, network, address) }
+	resolver := newRelayDNS(ctx, dialCtx, counts)
+	network, err := newRelayNetwork(dial, resolver)
 	if err != nil {
 		return err
 	}
 	if cacheSocket != "" {
-		results := githubResultsTransport(counts)
+		results := githubResultsTransport(dialCtx, resolver)
 		defer results.CloseIdleConnections()
 		cache := newRelayCache(cacheSocket, results)
 		listener, err := network.Listen("tcp", cacheAddress)
@@ -174,10 +178,49 @@ func serve(ctx context.Context, path string, ready io.Writer, counts *denialCoun
 	return network.AcceptVfkit(ctx, filteredConn{peer, counts})
 }
 
-func newRelayNetwork(ctx context.Context, dial func(string, string) (net.Conn, error), counts *denialCounters) (*virtualnetwork.VirtualNetwork, error) {
+func newRelayNetwork(dial func(string, string) (net.Conn, error), dnsHandler dns.Handler) (*virtualnetwork.VirtualNetwork, error) {
 	return virtualnetwork.New(&types.Configuration{
 		MTU: 1500, Subnet: "192.168.127.0/24", GatewayIP: gatewayIP,
 		GatewayMacAddress: gatewayMAC, DHCPStaticLeases: map[string]string{guestIP: guestMAC},
-		Dial: dial, DNSHandler: publicDNS(ctx, dial, counts),
+		Dial: dial, DNSHandler: dnsHandler,
 	})
+}
+
+// Only this fixed host-to-guest route is exposed, on a private Unix socket.
+func forwardSSH(ctx context.Context, network *virtualnetwork.VirtualNetwork, listener net.Listener) {
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	slots := make(chan struct{}, 4)
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			client.Close()
+			continue
+		}
+		workers.Add(1)
+		go func() {
+			defer func() { client.Close(); <-slots; workers.Done() }()
+			stop := context.AfterFunc(ctx, func() { client.Close() })
+			defer stop()
+			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			guest, err := network.DialContextTCP(dialCtx, guestIP+":22")
+			cancel()
+			if err != nil {
+				return
+			}
+			defer guest.Close()
+			stopGuest := context.AfterFunc(ctx, func() { guest.Close() })
+			defer stopGuest()
+			done := make(chan struct{})
+			go func() { defer close(done); io.Copy(client, guest); client.Close() }()
+			io.Copy(guest, client)
+			guest.Close()
+			<-done
+		}()
+	}
 }

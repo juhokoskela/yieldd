@@ -3,11 +3,11 @@ set -euo pipefail
 
 prototype_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$prototype_dir/../.." && pwd)"
-source "$prototype_dir/source-paths.sh"
+source "$repo_root/Scripts/prepare-runner-container.sh"
+bash "$repo_root/Scripts/build-network-relay.sh"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 bash "$repo_root/Scripts/test-prepare-patched-source.sh"
-bash "$prototype_dir/prepare.sh"
 bash "$prototype_dir/test-machine-init.sh" "$container_source/Sources/Plugins/MachineAPIServer/Resources/init"
 cd "$prototype_dir"
 go test -modfile "$relay_module" -race -timeout 90s ./...
@@ -25,7 +25,5 @@ swift build --package-path "$container_source" --product container -j 6
 "$container_source/.build/debug/container" machine create --help | grep -q -- --network-socket
 "$container_source/.build/debug/container" machine boot --help | grep -q 'without terminal input'
 swift test --package-path "$container_source" \
-    --filter 'MacProbeLifecycleTests|MachineConfigTests|ContainerConfigurationResourcesTests|ClientProcessSignalTests' -j 6
-codesign --verify --strict "$repo_root/.build/mac-network-probe"
-codesign --verify --strict "$container_source/.build/debug/yieldd-linux-network-probe"
-echo "Prototype checks passed. No VMs or installed services were started."
+    --filter 'MachineConfigTests|ContainerConfigurationResourcesTests|ClientProcessSignalTests' -j 6
+echo "Relay and Container fork checks passed. No VMs or installed services were started."

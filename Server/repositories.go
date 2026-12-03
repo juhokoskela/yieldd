@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 func repositoryConfigs(base config, repositories, localOnly, macOSFallback, routesJSON string) ([]config, error) {
@@ -19,8 +21,7 @@ func repositoryConfigs(base config, repositories, localOnly, macOSFallback, rout
 	}
 	var local []string
 	if localOnly != "" {
-		local, err = repositoryList(localOnly)
-		if err != nil {
+		if local, err = repositoryList(localOnly); err != nil {
 			return nil, err
 		}
 	}
@@ -70,22 +71,20 @@ func parseRepositoryRoutes(value string, repositories, localOnly []string) (map[
 		return nil, nil
 	}
 	var entries []repositoryRoute
-	decoder := json.NewDecoder(strings.NewReader(value))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&entries); err != nil {
+	if trailing, err := decodeStrictJSON(strings.NewReader(value), &entries); err != nil {
+		if trailing {
+			return nil, errors.New("unexpected trailing repository-routes data")
+		}
 		return nil, fmt.Errorf("parse repository-routes: %w", err)
 	}
 	if entries == nil {
 		return nil, errors.New("repository-routes must be a JSON array")
 	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("unexpected trailing repository-routes data")
-	}
 	routes := make(map[string]repositoryRoute, len(entries))
 	for _, entry := range entries {
 		entry.Repository = strings.TrimSpace(entry.Repository)
 		entry.Infrastructure = strings.TrimSpace(entry.Infrastructure)
-		if !validRepository(entry.Repository) || !validRepository(entry.Infrastructure) {
+		if !validRepositoryName(entry.Repository) || !validRepositoryName(entry.Infrastructure) {
 			return nil, errors.New("route repository and infrastructure must be OWNER/REPOSITORY")
 		}
 		entry.Repository = strings.ToLower(entry.Repository)
@@ -112,7 +111,7 @@ func repositoryList(value string) ([]string, error) {
 	seen := map[string]bool{}
 	for i, name := range names {
 		name = strings.TrimSpace(name)
-		if !validRepository(name) {
+		if !validRepositoryName(name) {
 			return nil, errors.New("repositories must be a comma-separated list of OWNER/REPOSITORY names")
 		}
 		name = strings.ToLower(name)
@@ -124,12 +123,8 @@ func repositoryList(value string) ([]string, error) {
 	return names, nil
 }
 
-func queueDirectory(c config) string {
-	return filepath.Join("queues", c.Repository, c.platform())
-}
+func queueDirectory(c config) string { return filepath.Join("queues", c.Repository, c.platform()) }
 
-// Lock the whole deployment, including queues without an existing state file.
-// Never silently omit an old queue or reinterpret the single-repository layout.
 func openRepositoryStore(directory string, configs []config) (_ *stateStore, err error) {
 	store, err := openStore(directory)
 	if err != nil {
@@ -176,4 +171,99 @@ func openRepositoryStore(directory string, configs []config) (_ *stateStore, err
 		return nil, err
 	}
 	return store, nil
+}
+
+type config struct {
+	Repository     string `json:"repository"`
+	Infrastructure string `json:"infrastructure"`
+	Fallback       string `json:"fallback"`
+	DeviceID       string `json:"device_id,omitempty"`
+	Platform       string `json:"platform,omitempty"`
+	LocalOnly      bool   `json:"local_only,omitempty"`
+}
+
+func (c config) platform() string {
+	if c.Platform == "macos" {
+		return "macos"
+	}
+	return "linux"
+}
+
+func (c config) scaleSetName() string {
+	if c.platform() == "macos" {
+		return "yieldd-macos"
+	}
+	return "yieldd"
+}
+
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}$`)
+
+func validRepositoryName(value string) bool {
+	_, name, _ := strings.Cut(value, "/")
+	return repositoryPattern.MatchString(value) && name != "." && name != ".."
+}
+
+func (c config) validate() error {
+	if c.Platform != "" && c.Platform != "macos" {
+		return errors.New("invalid coordinator platform")
+	}
+	if c.DeviceID != "" {
+		if id, err := uuid.Parse(c.DeviceID); err != nil || id.String() != c.DeviceID {
+			return errors.New("device-id must be a lowercase UUID")
+		}
+	}
+	if !validRepositoryName(c.Repository) || !validRepositoryName(c.Infrastructure) {
+		return errors.New("repository and infrastructure must be OWNER/REPOSITORY")
+	}
+	if strings.EqualFold(c.Repository, c.Infrastructure) && !c.LocalOnly {
+		return errors.New("application and infrastructure repositories must differ")
+	}
+	if c.LocalOnly {
+		if c.DeviceID == "" || c.Fallback != "" {
+			return errors.New("local-only queues require a device and cannot configure a fallback")
+		}
+		return nil
+	}
+	labels, err := fallbackLabels(c.Fallback)
+	if err != nil {
+		return err
+	}
+	if len(labels) == 0 {
+		return errors.New("fallback must contain at least one label")
+	}
+	for _, label := range labels {
+		if strings.TrimSpace(label) != label || label == "" || len(label) > 255 || strings.EqualFold(label, "yieldd") || strings.EqualFold(label, "yieldd-linux") || strings.EqualFold(label, "yieldd-macos") || strings.ContainsAny(label, "\x00\r\n") {
+			return errors.New("fallback labels must be nonempty and cannot target a yieldd scale set")
+		}
+	}
+	return nil
+}
+
+func fallbackLabels(value string) ([]string, error) {
+	var label string
+	var labels []string
+	if json.Unmarshal([]byte(value), &label) == nil {
+		return []string{label}, nil
+	}
+	if json.Unmarshal([]byte(value), &labels) == nil {
+		return labels, nil
+	}
+	return nil, errors.New("fallback must be a JSON label string or array")
+}
+
+func (c config) sameRoute(other config) bool {
+	if c == other {
+		return true
+	}
+	raw := c.Fallback
+	c.Fallback = other.Fallback
+	if c != other || c.LocalOnly {
+		return false
+	}
+	left, err := fallbackLabels(raw)
+	if err != nil {
+		return false
+	}
+	right, err := fallbackLabels(other.Fallback)
+	return err == nil && slices.Equal(left, right)
 }

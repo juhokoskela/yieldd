@@ -19,364 +19,134 @@ func virtualMachineAudioExposesOnlyASilentOutput() throws {
 @Test
 func virtualizationProbeCloneIsPrivateAndUsesFreshIdentity() throws {
     let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    try FileManager.default.createDirectory(
-        at: fixture.cloneRootURL,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o755]
-    )
-    for fileURL in fixture.requiredFileURLs {
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o666],
-            ofItemAtPath: fileURL.path
-        )
-    }
-    let clone = try MacOSVirtualizationProbeClone.create(
-        templateURL: fixture.templateURL,
-        cloneRootURL: fixture.cloneRootURL
-    )
-
-    #expect(clone.url != fixture.templateURL)
-    #expect(
-        try Data(contentsOf: clone.url.appendingPathComponent("HardwareModel"))
-            == fixture.hardwareModel
-    )
-    #expect(
-        try Data(contentsOf: clone.url.appendingPathComponent("MachineIdentifier"))
-            != fixture.machineIdentifier
-    )
-    #expect(try permissions(of: fixture.cloneRootURL) == 0o700)
-    #expect(try permissions(of: clone.url) == 0o700)
-    for filename in [
-        "HardwareModel",
-        "MachineIdentifier",
-        "AuxiliaryStorage",
-        "Disk.img",
-    ] {
-        #expect(try permissions(of: clone.url.appendingPathComponent(filename)) == 0o600)
+    try FileManager.default.createDirectory(at: fixture.cloneRootURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+    for url in fixture.requiredFileURLs { try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: url.path) }
+    let clone = try MacOSVirtualizationProbeClone.create(templateURL: fixture.templateURL, cloneRootURL: fixture.cloneRootURL)
+    try #expect(clone.url != fixture.templateURL
+        && Data(contentsOf: clone.url.appendingPathComponent("HardwareModel")) == fixture.hardwareModel
+        && Data(contentsOf: clone.url.appendingPathComponent("MachineIdentifier")) != fixture.machineIdentifier
+        && permissions(of: fixture.cloneRootURL) == 0o700 && permissions(of: clone.url) == 0o700)
+    for name in ["HardwareModel", "MachineIdentifier", "AuxiliaryStorage", "Disk.img"] {
+        #expect(try permissions(of: clone.url.appendingPathComponent(name)) == 0o600)
     }
     try Data("changed-disk".utf8).write(to: clone.url.appendingPathComponent("Disk.img"))
-    try Data("changed-auxiliary".utf8).write(
-        to: clone.url.appendingPathComponent("AuxiliaryStorage")
-    )
-    #expect(
-        try Data(contentsOf: fixture.templateURL.appendingPathComponent("Disk.img"))
-            == fixture.disk
-    )
-    #expect(
-        try Data(
-            contentsOf: fixture.templateURL.appendingPathComponent("AuxiliaryStorage")
-        ) == fixture.auxiliaryStorage
-    )
-    #expect(
-        try Data(
-            contentsOf: fixture.templateURL.appendingPathComponent("MachineIdentifier")
-        ) == fixture.machineIdentifier
-    )
+    try Data("changed-auxiliary".utf8).write(to: clone.url.appendingPathComponent("AuxiliaryStorage"))
+    try #expect(Data(contentsOf: fixture.templateURL.appendingPathComponent("Disk.img")) == fixture.disk
+        && Data(contentsOf: fixture.templateURL.appendingPathComponent("AuxiliaryStorage")) == fixture.auxiliaryStorage
+        && Data(contentsOf: fixture.templateURL.appendingPathComponent("MachineIdentifier")) == fixture.machineIdentifier)
 }
 
 @Test
-func virtualizationProbeRejectsTemplateFIFOWithoutBlocking() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let diskURL = fixture.templateURL.appendingPathComponent("Disk.img")
-    try FileManager.default.removeItem(at: diskURL)
-    #expect(Darwin.mkfifo(diskURL.path, 0o600) == 0)
+func virtualizationProbeRejectsTemplateFIFOAndMissingFiles() throws {
+    let f1 = try ProbeBundleFixture()
+    let disk1 = f1.templateURL.appendingPathComponent("Disk.img")
+    try FileManager.default.removeItem(at: disk1)
+    #expect(Darwin.mkfifo(disk1.path, 0o600) == 0)
+    let fifoErr = try #require(#expect(throws: MacOSVirtualizationProbeError.self) {
+        _ = try MacOSVirtualizationProbeClone.create(templateURL: f1.templateURL, cloneRootURL: f1.cloneRootURL)
+    })
+    guard case .templateFileIsNotRegular(disk1.path) = fifoErr else { Issue.record("Unexpected: \(fifoErr)"); return }
+    #expect(!FileManager.default.fileExists(atPath: f1.cloneRootURL.path))
 
-    do {
-        _ = try MacOSVirtualizationProbeClone.create(
-            templateURL: fixture.templateURL,
-            cloneRootURL: fixture.cloneRootURL
-        )
-        Issue.record("Expected the FIFO to be rejected")
-    } catch let MacOSVirtualizationProbeError.templateFileIsNotRegular(path) {
-        #expect(path == diskURL.path)
-    } catch {
-        Issue.record("Unexpected error: \(error)")
-    }
-    #expect(!FileManager.default.fileExists(atPath: fixture.cloneRootURL.path))
+    let f2 = try ProbeBundleFixture()
+    let disk2 = f2.templateURL.appendingPathComponent("Disk.img")
+    try FileManager.default.removeItem(at: disk2)
+    let missingErr = try #require(#expect(throws: MacOSVirtualizationProbeError.self) {
+        try MacOSVirtualizationProbeClone.validateTemplate(at: f2.templateURL)
+    })
+    guard case .fileOperationFailed(_, disk2.path, .ENOENT) = missingErr else { Issue.record("Unexpected: \(missingErr)"); return }
 }
 
 @Test
-func virtualizationProbeReportsTheMissingTemplateFilePath() throws {
-    let fixture = try ProbeBundleFixture()
-    defer { fixture.remove() }
-    let diskURL = fixture.templateURL.appendingPathComponent("Disk.img")
-    try FileManager.default.removeItem(at: diskURL)
+func virtualizationProbeExplainsCloneErrorsAndCompletionSemantics() throws {
+    let tmpl = URL(fileURLWithPath: "/template.bundle"), root = URL(fileURLWithPath: "/clones"), dst = root.appendingPathComponent("Disk.img")
+    if case .cloneRequiresSameVolume(tmpl.path, root.path) = MacOSVirtualizationProbeClone.cloneError(errorNumber: EXDEV, templateURL: tmpl, cloneRootURL: root, destinationURL: dst) {}
+    else { Issue.record("Expected cloneRequiresSameVolume") }
+    if case .cloneUnsupported(tmpl.path, root.path) = MacOSVirtualizationProbeClone.cloneError(errorNumber: ENOTSUP, templateURL: tmpl, cloneRootURL: root, destinationURL: dst) {}
+    else { Issue.record("Expected cloneUnsupported") }
 
-    do {
-        try MacOSVirtualizationProbeClone.validateTemplate(at: fixture.templateURL)
-        Issue.record("Expected template validation to fail")
-    } catch let MacOSVirtualizationProbeError.fileOperationFailed(_, path, code) {
-        #expect(path == diskURL.path)
-        #expect(code == .ENOENT)
-    } catch {
-        Issue.record("Unexpected error: \(error)")
-    }
-}
-
-@Test
-func virtualizationProbeExplainsCrossVolumeCloneFailure() {
-    let templateURL = URL(fileURLWithPath: "/template.bundle")
-    let cloneRootURL = URL(fileURLWithPath: "/clones")
-    let error = MacOSVirtualizationProbeClone.cloneError(
-        errorNumber: EXDEV,
-        templateURL: templateURL,
-        cloneRootURL: cloneRootURL,
-        destinationURL: cloneRootURL.appendingPathComponent("Disk.img")
-    )
-
-    guard case .cloneRequiresSameVolume(let templatePath, let cloneRootPath) = error else {
-        Issue.record("Unexpected error: \(error)")
-        return
-    }
-    #expect(templatePath == templateURL.path)
-    #expect(cloneRootPath == cloneRootURL.path)
-}
-
-@Test
-func virtualizationProbeExplainsUnsupportedCloneFilesystem() {
-    let templateURL = URL(fileURLWithPath: "/template.bundle")
-    let cloneRootURL = URL(fileURLWithPath: "/clones")
-    let error = MacOSVirtualizationProbeClone.cloneError(
-        errorNumber: ENOTSUP,
-        templateURL: templateURL,
-        cloneRootURL: cloneRootURL,
-        destinationURL: cloneRootURL.appendingPathComponent("Disk.img")
-    )
-
-    guard case .cloneUnsupported(let templatePath, let cloneRootPath) = error else {
-        Issue.record("Unexpected error: \(error)")
-        return
-    }
-    #expect(templatePath == templateURL.path)
-    #expect(cloneRootPath == cloneRootURL.path)
-}
-
-@Test
-func virtualMachineCompletionReceivesCrossThreadResult() throws {
     let completion = VirtualMachineCompletion<Int>()
-    DispatchQueue.global().async {
-        completion.complete(.success(42))
-    }
+    DispatchQueue.global().async { completion.complete(.success(42)) }
+    #expect(try completion.wait(operation: "testing asynchronous completion", deadline: continuousMonotonicSeconds() + 1, checkCancellation: {}) == 42)
 
-    #expect(
-        try completion.wait(
-            operation: "testing asynchronous completion",
-            deadline: continuousMonotonicSeconds() + 1,
-            checkCancellation: {}
-        ) == 42)
+    let timeoutErr = try #require(#expect(throws: MacOSVirtualizationProbeError.self) {
+        try VirtualMachineCompletion<Void>().wait(operation: "testing timeout", deadline: continuousMonotonicSeconds() + 0.001, checkCancellation: {})
+    })
+    guard case .timedOut("testing timeout") = timeoutErr else { Issue.record("Unexpected: \(timeoutErr)"); return }
 }
 
-@Test
-func virtualMachineCompletionTimesOut() throws {
-    let completion = VirtualMachineCompletion<Void>()
-
-    do {
-        try completion.wait(
-            operation: "testing timeout",
-            deadline: continuousMonotonicSeconds() + 0.001,
-            checkCancellation: {}
-        )
-        Issue.record("Expected completion to time out")
-    } catch let MacOSVirtualizationProbeError.timedOut(operation) {
-        #expect(operation == "testing timeout")
-    } catch {
-        Issue.record("Unexpected error: \(error)")
-    }
-}
-
-struct ProbeBundleFixture {
-    let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "yieldd-macos-probe-tests-\(UUID().uuidString)",
-        isDirectory: true
-    )
-    let hardwareModel = Data("hardware".utf8)
-    let machineIdentifier = Data("template-identifier".utf8)
-    let auxiliaryStorage = Data("auxiliary".utf8)
-    let disk = Data("disk".utf8)
-    let privateKey = Data("private-key".utf8)
-    let knownHosts = Data("known-host".utf8)
-
-    var templateURL: URL {
-        rootURL.appendingPathComponent("Template.bundle", isDirectory: true)
-    }
-
-    var cloneRootURL: URL {
-        rootURL.appendingPathComponent("Clones", isDirectory: true)
-    }
-
+final class ProbeBundleFixture: @unchecked Sendable {
+    let temp: TempDirectory
+    var rootURL: URL { temp.url }
+    let hardwareModel = Data("hardware".utf8), machineIdentifier = Data("template-identifier".utf8)
+    let auxiliaryStorage = Data("auxiliary".utf8), disk = Data("disk".utf8)
+    let privateKey = Data("private-key".utf8), knownHosts = Data("known-host".utf8)
+    var templateURL: URL { rootURL.appendingPathComponent("Template.bundle", isDirectory: true) }
+    var cloneRootURL: URL { rootURL.appendingPathComponent("Clones", isDirectory: true) }
     var requiredFileURLs: [URL] {
-        [
-            "HardwareModel",
-            "MachineIdentifier",
-            "AuxiliaryStorage",
-            "Disk.img",
-            "SSHPrivateKey",
-            "SSHKnownHosts",
-        ]
-            .map(templateURL.appendingPathComponent)
+        ["HardwareModel", "MachineIdentifier", "AuxiliaryStorage", "Disk.img", "SSHPrivateKey", "SSHKnownHosts"].map(templateURL.appendingPathComponent)
     }
 
     init() throws {
-        try FileManager.default.createDirectory(
-            at: templateURL,
-            withIntermediateDirectories: true
-        )
-        try hardwareModel.write(to: templateURL.appendingPathComponent("HardwareModel"))
-        try machineIdentifier.write(
-            to: templateURL.appendingPathComponent("MachineIdentifier")
-        )
-        try auxiliaryStorage.write(
-            to: templateURL.appendingPathComponent("AuxiliaryStorage")
-        )
-        try disk.write(to: templateURL.appendingPathComponent("Disk.img"))
-        let privateKeyURL = templateURL.appendingPathComponent("SSHPrivateKey")
-        try privateKey.write(to: privateKeyURL)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: privateKeyURL.path
-        )
-        try knownHosts.write(to: templateURL.appendingPathComponent("SSHKnownHosts"))
+        temp = try TempDirectory(prefix: "yieldd-macos-probe")
+        try FileManager.default.createDirectory(at: templateURL, withIntermediateDirectories: true)
+        for (name, data) in [("HardwareModel", hardwareModel), ("MachineIdentifier", machineIdentifier),
+                             ("AuxiliaryStorage", auxiliaryStorage), ("Disk.img", disk),
+                             ("SSHPrivateKey", privateKey), ("SSHKnownHosts", knownHosts)] {
+            try data.write(to: templateURL.appendingPathComponent(name))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: templateURL.appendingPathComponent("SSHPrivateKey").path)
     }
 
     func cloneRootContents() throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(
-            at: cloneRootURL,
-            includingPropertiesForKeys: nil
-        )
+        try FileManager.default.contentsOfDirectory(at: cloneRootURL, includingPropertiesForKeys: nil)
     }
 
-    func remove() {
-        try? FileManager.default.removeItem(at: rootURL)
-    }
+    func remove() { try? FileManager.default.removeItem(at: rootURL) }
 }
 
-private func permissions(of url: URL) throws -> Int {
-    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-    return try #require(attributes[.posixPermissions] as? NSNumber).intValue
-}
-
-final class ProbeVirtualMachine: @unchecked Sendable,
-    MacOSVirtualMachineControlling
-{
+final class ProbeVirtualMachine: @unchecked Sendable, MacOSVirtualMachineControlling {
     private let lock = NSLock()
-    private let stateAfterStart: MacOSVirtualMachineState
-    private let onForceStop: () -> Void
-    private let startError: (any Error)?
-    private let stopError: (any Error)?
-    private let completesStart: Bool
-    private let completesStopAsynchronously: Bool
-    private let leavesTransitioningState: Bool
-    private var storedState: MacOSVirtualMachineState = .stopped
-    private var starts = 0
-    private var stops = 0
+    private let stateAfterStart: MacOSVirtualMachineState, onForceStop: () -> Void
+    private let startError: (any Error)?, stopError: (any Error)?
+    private let completesStart: Bool, completesStopAsynchronously: Bool, leavesTransitioningState: Bool
+    private var storedState: MacOSVirtualMachineState = .stopped, starts = 0, stops = 0
 
-    init(
-        stateAfterStart: MacOSVirtualMachineState = .running,
-        onForceStop: @escaping () -> Void = {},
-        startError: (any Error)? = nil,
-        stopError: (any Error)? = nil,
-        completesStart: Bool = true,
-        completesStopAsynchronously: Bool = false,
-        leavesTransitioningState: Bool = true
-    ) {
-        self.stateAfterStart = stateAfterStart
-        self.onForceStop = onForceStop
-        self.startError = startError
-        self.stopError = stopError
-        self.completesStart = completesStart
-        self.completesStopAsynchronously = completesStopAsynchronously
+    init(stateAfterStart: MacOSVirtualMachineState = .running, onForceStop: @escaping () -> Void = {},
+         startError: (any Error)? = nil, stopError: (any Error)? = nil, completesStart: Bool = true,
+         completesStopAsynchronously: Bool = false, leavesTransitioningState: Bool = true) {
+        self.stateAfterStart = stateAfterStart; self.onForceStop = onForceStop
+        self.startError = startError; self.stopError = stopError
+        self.completesStart = completesStart; self.completesStopAsynchronously = completesStopAsynchronously
         self.leavesTransitioningState = leavesTransitioningState
     }
 
-    var state: MacOSVirtualMachineState {
-        lock.withLock { storedState }
+    var state: MacOSVirtualMachineState { lock.withLock { storedState } }
+    var startCount: Int { lock.withLock { starts } }
+    var stopCount: Int { lock.withLock { stops } }
+    var isStopped: Bool { lock.withLock { if case .stopped = storedState { return true }; return false } }
+    func setState(_ state: MacOSVirtualMachineState) { lock.withLock { storedState = state } }
+
+    func start(completion: @escaping @Sendable (Result<Void, any Error>) -> Void) {
+        lock.withLock { starts += 1; if startError == nil { storedState = stateAfterStart } }
+        guard completesStart else { return }
+        completion(startError.map(Result.failure) ?? .success(()))
     }
 
-    var startCount: Int {
-        lock.withLock { starts }
+    func forceStop(completion: @escaping @Sendable (Result<MacOSVirtualMachineStopOutcome, any Error>) -> Void) {
+        onForceStop(); lock.withLock { stops += 1 }
+        if completesStopAsynchronously { DispatchQueue.global().async { self.completeStop(completion) } }
+        else { completeStop(completion) }
     }
 
-    var stopCount: Int {
-        lock.withLock { stops }
-    }
-
-    var isStopped: Bool {
-        lock.withLock {
-            if case .stopped = storedState {
-                return true
-            }
-            return false
-        }
-    }
-
-    func setState(_ state: MacOSVirtualMachineState) {
-        lock.withLock { storedState = state }
-    }
-
-    func start(
-        completion: @escaping @Sendable (Result<Void, any Error>) -> Void
-    ) {
-        lock.withLock {
-            starts += 1
-            if startError == nil {
-                storedState = stateAfterStart
-            }
-        }
-        guard completesStart else {
-            return
-        }
-        if let startError {
-            completion(.failure(startError))
-        } else {
-            completion(.success(()))
-        }
-    }
-
-    func forceStop(
-        completion:
-            @escaping @Sendable (
-                Result<MacOSVirtualMachineStopOutcome, any Error>
-            ) -> Void
-    ) {
-        onForceStop()
-        lock.withLock {
-            stops += 1
-        }
-        guard completesStopAsynchronously else {
-            completeStop(completion)
-            return
-        }
-        DispatchQueue.global().async {
-            self.completeStop(completion)
-        }
-    }
-
-    private func completeStop(
-        _ completion:
-            @escaping @Sendable (
-                Result<MacOSVirtualMachineStopOutcome, any Error>
-            ) -> Void
-    ) {
-        if let stopError {
-            completion(.failure(stopError))
-            return
-        }
+    private func completeStop(_ completion: @escaping @Sendable (Result<MacOSVirtualMachineStopOutcome, any Error>) -> Void) {
+        if let stopError { completion(.failure(stopError)); return }
         let outcome: Result<MacOSVirtualMachineStopOutcome, any Error> = lock.withLock {
             switch storedState {
-            case .stopped:
-                return .success(.stopped)
-            case .running, .stoppable:
-                storedState = .stopped
-                return .success(.stopped)
-            case .transitioning:
-                if leavesTransitioningState {
-                    storedState = .running
-                }
-                return .success(.retry)
-            case .failed(let error):
-                return .failure(error)
+            case .stopped: return .success(.stopped)
+            case .running, .stoppable: storedState = .stopped; return .success(.stopped)
+            case .transitioning: if leavesTransitioningState { storedState = .running }; return .success(.retry)
+            case .failed(let error): return .failure(error)
             }
         }
         completion(outcome)

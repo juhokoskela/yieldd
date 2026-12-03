@@ -9,338 +9,196 @@ import (
 	"time"
 )
 
-func TestRepositoryConfigurationKeepsFallbackSeparateFromInfrastructureCI(t *testing.T) {
-	base := testConfig
-	base.DeviceID = testDevice
-	base.Infrastructure = "juhokoskela/yieldd-infra"
-	configs, err := repositoryConfigs(base, "juhokoskela/GlassEQ,juhokoskela/yieldd,juhokoskela/yieldd-infra,juhokoskela/GlassEQServer", "juhokoskela/yieldd-infra", `"macos-26"`, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(configs) != 8 {
-		t.Fatal(configs)
-	}
-	for _, cfg := range configs {
-		if cfg.LocalOnly != (cfg.Repository == base.Infrastructure) {
-			t.Fatal(cfg)
-		}
-		if cfg.LocalOnly {
-			if cfg.Fallback != "" {
-				t.Fatal("infrastructure CI can dispatch itself", cfg)
-			}
-		} else if cfg.platform() == "linux" && cfg.Fallback != base.Fallback || cfg.platform() == "macos" && !cfg.LocalOnly && cfg.Fallback != `"macos-26"` {
-			t.Fatal("fallback changed", cfg)
-		}
-	}
-	if got := queueDirectory(configs[0]); got != "queues/juhokoskela/glasseq/linux" {
-		t.Fatal(got)
-	}
-	if got := queueDirectory(configs[1]); got != "queues/juhokoskela/glasseq/macos" {
-		t.Fatal(got)
-	}
-}
-
-func TestRepositoryConfigurationRejectsAmbiguousOrUnsafeQueues(t *testing.T) {
-	base := testConfig
-	base.DeviceID = testDevice
-	for _, test := range []struct{ names, local string }{
-		{"", ""}, {"example/a,", ""}, {"example/a,EXAMPLE/A", ""},
-		{"../a", ""}, {"example/..", ""}, {"example/a/../../b", ""},
-		{strings.Repeat("example/a,", 16) + "example/b", ""},
-		{"example/a", "example/b"}, {"example/infrastructure", ""},
-	} {
-		if _, err := repositoryConfigs(base, test.names, test.local, "", ""); err == nil {
-			t.Fatal("accepted", test)
-		}
-	}
-	base.DeviceID = ""
-	if _, err := repositoryConfigs(base, "example/infrastructure", "example/infrastructure", "", ""); err == nil {
-		t.Fatal("local-only without a Mac")
-	}
-}
-
-func TestRepositoryStateIsIndependentOfConfigurationOrder(t *testing.T) {
-	configs, err := repositoryConfigs(testConfig, "example/a,example/b", "", `"macos-26"`, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	directory := filepath.Join(t.TempDir(), "state")
-	root, err := openRepositoryStore(directory, configs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if other, err := openRepositoryStore(directory, configs); err == nil {
-		other.Close()
-		t.Fatal("deployment lock not exclusive")
-	}
-	owners := loadQueueOwners(t, directory, configs)
-	root.Close()
-	reordered, err := repositoryConfigs(testConfig, "EXAMPLE/B, example/A", "", `"macos-26"`, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err = openRepositoryStore(directory, reordered)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	if reloaded := loadQueueOwners(t, directory, reordered); !reflect.DeepEqual(owners, reloaded) {
-		t.Fatal(owners, reloaded)
-	}
-}
-
-func loadQueueOwners(t *testing.T, directory string, configs []config) map[string]string {
+func loadQueueOwners(t *testing.T, dir string, configs []config) map[string]string {
 	t.Helper()
-	owners := map[string]string{}
-	seen := map[string]bool{}
+	owners, seen := map[string]string{}, map[string]bool{}
 	for _, cfg := range configs {
-		store, err := openStore(filepath.Join(directory, queueDirectory(cfg)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		saved, err := store.load(cfg)
-		store.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if seen[saved.Owner] {
-			t.Fatal("queue owner reused", saved.Owner)
-		}
-		seen[saved.Owner] = true
-		owners[queueDirectory(cfg)] = saved.Owner
+		store, err := openStore(filepath.Join(dir, queueDirectory(cfg)))
+		noErr(t, err)
+		saved := mustLoad(t, store, cfg)
+		_ = store.Close()
+		must(t, !seen[saved.Owner], "queue owner reused", saved.Owner)
+		seen[saved.Owner], owners[queueDirectory(cfg)] = true, saved.Owner
 	}
 	return owners
 }
 
-func TestRepositoryNamedStateJSONRestarts(t *testing.T) {
-	configs, err := repositoryConfigs(testConfig, "example/state.json", "", `"macos-26"`, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	directory := filepath.Join(t.TempDir(), "state")
-	var previous map[string]string
-	for range 2 {
-		root, err := openRepositoryStore(directory, configs)
-		if err != nil {
-			t.Fatal(err)
+func TestRepositoryConfigurationAndValidation(t *testing.T) {
+	t.Run("fallback_separation_unsafe_queues_and_order_independence", func(t *testing.T) {
+		base := testConfig
+		base.DeviceID, base.Infrastructure = testDevice, "juhokoskela/yieldd-infra"
+		configs, err := repositoryConfigs(base, "juhokoskela/GlassEQ,juhokoskela/yieldd,juhokoskela/yieldd-infra,juhokoskela/GlassEQServer", "juhokoskela/yieldd-infra", `"macos-26"`, "")
+		must(t, err == nil && len(configs) == 8, configs, err)
+		for _, cfg := range configs {
+			must(t, cfg.LocalOnly == (cfg.Repository == base.Infrastructure) && (!cfg.LocalOnly || cfg.Fallback == "") &&
+				(cfg.LocalOnly || (cfg.platform() == "linux" && cfg.Fallback == base.Fallback) || (cfg.platform() == "macos" && cfg.Fallback == `"macos-26"`)), cfg)
 		}
-		owners := loadQueueOwners(t, directory, configs)
-		root.Close()
-		if previous != nil && !reflect.DeepEqual(previous, owners) {
-			t.Fatal("restart changed identities", previous, owners)
-		}
-		previous = owners
-	}
-}
+		must(t, queueDirectory(configs[0]) == "queues/juhokoskela/glasseq/linux" && queueDirectory(configs[1]) == "queues/juhokoskela/glasseq/macos", configs[:2])
 
-func TestRepositoryStateRejectsLegacyRemovedAndSymlinkedQueues(t *testing.T) {
-	for _, test := range []struct {
+		b2 := testConfig
+		b2.DeviceID = testDevice
+		for _, tc := range []struct{ names, local string }{
+			{"", ""}, {"example/a,", ""}, {"example/a,EXAMPLE/A", ""}, {"../a", ""}, {"example/..", ""},
+			{"example/a/../../b", ""}, {strings.Repeat("example/a,", 16) + "example/b", ""},
+			{"example/a", "example/b"}, {"example/infrastructure", ""},
+		} {
+			_, err := repositoryConfigs(b2, tc.names, tc.local, "", "")
+			must(t, err != nil, "accepted", tc)
+		}
+		b2.DeviceID = ""
+		_, err = repositoryConfigs(b2, "example/infrastructure", "example/infrastructure", "", "")
+		must(t, err != nil, "local-only without Mac")
+
+		cfgs, err := repositoryConfigs(testConfig, "example/a,example/b", "", `"macos-26"`, "")
+		noErr(t, err)
+		dir := filepath.Join(t.TempDir(), "state")
+		root, err := openRepositoryStore(dir, cfgs)
+		noErr(t, err)
+		if other, err := openRepositoryStore(dir, cfgs); err == nil {
+			other.Close()
+			t.Fatal("deployment lock not exclusive")
+		}
+		owners := loadQueueOwners(t, dir, cfgs)
+		_ = root.Close()
+		reordered, err := repositoryConfigs(testConfig, "EXAMPLE/B, example/A", "", `"macos-26"`, "")
+		noErr(t, err)
+		root, err = openRepositoryStore(dir, reordered)
+		noErr(t, err)
+		defer root.Close()
+		must(t, reflect.DeepEqual(owners, loadQueueOwners(t, dir, reordered)), "owners changed on reorder")
+
+		named, err := repositoryConfigs(testConfig, "example/state.json", "", `"macos-26"`, "")
+		noErr(t, err)
+		dir2 := filepath.Join(t.TempDir(), "state2")
+		var prev map[string]string
+		for range 2 {
+			r, err := openRepositoryStore(dir2, named)
+			noErr(t, err)
+			cur := loadQueueOwners(t, dir2, named)
+			_ = r.Close()
+			must(t, prev == nil || reflect.DeepEqual(prev, cur), "restart changed identities")
+			prev = cur
+		}
+	})
+
+	for _, tc := range []struct {
 		name, path string
 		symlink    bool
 	}{
-		{"legacy", "state.json", false},
-		{"legacy macos", "macos/state.json", false},
-		{"removed repository", "queues/example/removed/linux/state.json", false},
-		{"removed platform", "queues/example/application/macos/state.json", false},
-		{"symlinked root", "queues", true},
-		{"symlinked repository", "queues/example/application", true},
-		{"symlinked journal", "queues/example/application/linux/state.json", true},
+		{"legacy", "state.json", false}, {"legacy_macos", "macos/state.json", false},
+		{"removed_repo", "queues/example/removed/linux/state.json", false},
+		{"removed_platform", "queues/example/application/macos/state.json", false},
+		{"symlink_root", "queues", true}, {"symlink_repo", "queues/example/application", true},
+		{"symlink_journal", "queues/example/application/linux/state.json", true},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			directory := filepath.Join(t.TempDir(), "state")
-			if err := os.Mkdir(directory, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			configs := []config{testConfig}
-			file := filepath.Join(directory, test.path)
-			if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if test.symlink {
-				if err := os.Symlink(t.TempDir(), file); err != nil {
-					t.Fatal(err)
-				}
+		t.Run("reject_layout/"+tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			_ = os.Mkdir(dir, 0o700)
+			file := filepath.Join(dir, tc.path)
+			_ = os.MkdirAll(filepath.Dir(file), 0o700)
+			if tc.symlink {
+				noErr(t, os.Symlink(t.TempDir(), file))
 			} else {
-				if err := os.WriteFile(file, []byte("retained cleanup state"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				noErr(t, os.WriteFile(file, []byte("retained cleanup state"), 0o600))
 			}
-			if store, err := openRepositoryStore(directory, configs); err == nil {
+			if store, err := openRepositoryStore(dir, []config{testConfig}); err == nil {
 				store.Close()
 				t.Fatal("unsafe layout accepted")
 			}
-			if !test.symlink {
+			if !tc.symlink {
 				data, err := os.ReadFile(file)
-				if err != nil || string(data) != "retained cleanup state" {
-					t.Fatal("state modified", err)
-				}
+				must(t, err == nil && string(data) == "retained cleanup state", "state modified")
 			}
 		})
 	}
 }
 
-func TestRepositoryRoutesKeepProvidersAndInfrastructureSeparate(t *testing.T) {
-	base := testConfig
-	base.DeviceID = testDevice
-	base.Infrastructure = "juhokoskela/yieldd-infra"
-	base.Fallback = `"avrea-ubuntu-latest-arm-2-vcpu"`
-	routes := `[{"repository":" SPLCompanyOy/LibreChat ","infrastructure":"SPLCompanyOy/yieldd-infra","fallback":"blacksmith-4vcpu-ubuntu-2404-arm"}]`
-	configs, err := repositoryConfigs(base,
-		"juhokoskela/GlassEQ,juhokoskela/yieldd,juhokoskela/yieldd-infra,juhokoskela/GlassEQServer,SPLCompanyOy/LibreChat",
-		"juhokoskela/yieldd-infra", `"avrea-macos-26-8-vcpu"`, routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(configs) != 10 {
-		t.Fatal(configs)
-	}
-	directory := t.TempDir()
-	for _, cfg := range configs {
-		infrastructure, fallback := base.Infrastructure, base.Fallback
-		if cfg.Repository == "splcompanyoy/librechat" {
-			infrastructure, fallback = "splcompanyoy/yieldd-infra", `"blacksmith-4vcpu-ubuntu-2404-arm"`
+func TestRepositoryRoutes(t *testing.T) {
+	t.Run("providers_label_arrays_and_route_changes", func(t *testing.T) {
+		base := testConfig
+		base.DeviceID, base.Infrastructure, base.Fallback = testDevice, "juhokoskela/yieldd-infra", `"avrea-ubuntu-latest-arm-2-vcpu"`
+		routes := `[{"repository":" SPLCompanyOy/LibreChat ","infrastructure":"SPLCompanyOy/yieldd-infra","fallback":"blacksmith-4vcpu-ubuntu-2404-arm"}]`
+		configs, err := repositoryConfigs(base,
+			"juhokoskela/GlassEQ,juhokoskela/yieldd,juhokoskela/yieldd-infra,juhokoskela/GlassEQServer,SPLCompanyOy/LibreChat",
+			"juhokoskela/yieldd-infra", `"avrea-macos-26-8-vcpu"`, routes)
+		must(t, err == nil && len(configs) == 10, configs, err)
+		dir := t.TempDir()
+		for _, cfg := range configs {
+			infra, fb := base.Infrastructure, base.Fallback
+			if cfg.Repository == "splcompanyoy/librechat" {
+				infra, fb = "splcompanyoy/yieldd-infra", `"blacksmith-4vcpu-ubuntu-2404-arm"`
+			}
+			if cfg.platform() == "macos" {
+				fb = `"avrea-macos-26-8-vcpu"`
+			}
+			if cfg.LocalOnly {
+				fb = ""
+			}
+			must(t, cfg.Infrastructure == infra && cfg.Fallback == fb && cfg.DeviceID == testDevice, "wrong route", cfg)
+			wkr, err := openPlatformCoordinator(t.Context(), cfg, filepath.Join(dir, queueDirectory(cfg)), "offline-token", true, defaultMaxFallbackRunners)
+			noErr(t, err)
+			api, ok := wkr.loop.worker.bootstrap.(*githubAPI)
+			must(t, ok && api.infrastructure == infra && wkr.loop.worker.state.Config == cfg, "client/journal mismatch")
+			wkr.close(t.Context())
 		}
-		if cfg.platform() == "macos" {
-			fallback = `"avrea-macos-26-8-vcpu"`
-		}
-		if cfg.LocalOnly {
-			fallback = ""
-		}
-		if cfg.Infrastructure != infrastructure || cfg.Fallback != fallback || cfg.DeviceID != testDevice {
-			t.Fatal("queue used another repository's route", cfg)
-		}
-		worker, err := openPlatformCoordinator(t.Context(), cfg, filepath.Join(directory, queueDirectory(cfg)), "offline-token", true, defaultMaxFallbackRunners)
-		if err != nil {
-			t.Fatal(err)
-		}
-		api, ok := worker.loop.worker.bootstrap.(*githubAPI)
-		if !ok || api.infrastructure != infrastructure || worker.loop.worker.state.Config != cfg {
-			t.Error("bootstrap client and journal disagree with the configured route", cfg)
-		}
-		worker.close(t.Context())
-	}
-}
+		arr, err := repositoryConfigs(testConfig, "example/application", "", "", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":["self-hosted","disposable","ARM64"]}]`)
+		must(t, err == nil && len(arr) == 1 && arr[0].Infrastructure == "company/bootstrap" && arr[0].Fallback == `["self-hosted","disposable","ARM64"]`, arr, err)
 
-func TestRepositoryRouteSupportsLabelArraysWithoutEnablingMacOS(t *testing.T) {
-	routes := `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":["self-hosted","disposable","ARM64"]}]`
-	configs, err := repositoryConfigs(testConfig, "example/application", "", "", routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(configs) != 1 || configs[0].Infrastructure != "company/bootstrap" || configs[0].Fallback != `["self-hosted","disposable","ARM64"]` {
-		t.Fatal(configs)
-	}
-}
+		old, _ := repositoryConfigs(testConfig, "example/application", "", "", "")
+		next, _ := repositoryConfigs(testConfig, "example/application", "", "", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"}]`)
+		store, err := openStore(filepath.Join(t.TempDir(), queueDirectory(old[0])))
+		noErr(t, err)
+		defer store.Close()
+		saved := mustLoad(t, store, old[0])
+		saved.ScaleSetID = 1
+		saved.Leases = map[string]*lease{fixtureRunner: {Name: fixtureRunner, Created: time.Now().UTC(), RunnerID: 99, RunID: 101, DispatchIntent: true}}
+		noErr(t, store.save(saved))
+		_, err = store.load(next[0])
+		must(t, err != nil && strings.Contains(err.Error(), "state belongs to a different configuration"), err)
+		must(t, reflect.DeepEqual(saved, mustLoad(t, store, old[0])), "original identity changed")
 
-func TestRepositoryRoutesRejectInvalidOrAmbiguousOverrides(t *testing.T) {
-	for _, test := range []struct {
-		name, routes, local string
-	}{
-		{"malformed JSON", `[{`, ""},
-		{"not an array", `{}`, ""},
-		{"null", `null`, ""},
-		{"trailing JSON", `[] []`, ""},
-		{"unknown field", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner","typo":true}]`, ""},
-		{"unknown repository", `[{"repository":"example/other","infrastructure":"company/bootstrap","fallback":"runner"}]`, ""},
-		{"missing repository", `[{"infrastructure":"company/bootstrap","fallback":"runner"}]`, ""},
-		{"missing infrastructure", `[{"repository":"example/application","fallback":"runner"}]`, ""},
-		{"invalid infrastructure", `[{"repository":"example/application","infrastructure":"company/../bootstrap","fallback":"runner"}]`, ""},
-		{"self bootstrap", `[{"repository":"example/application","infrastructure":"EXAMPLE/APPLICATION","fallback":"runner"}]`, ""},
-		{"missing fallback", `[{"repository":"example/application","infrastructure":"company/bootstrap"}]`, ""},
-		{"null fallback", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":null}]`, ""},
-		{"empty labels", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":[]}]`, ""},
-		{"recursive provider", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"yieldd"}]`, ""},
-		{"duplicate repository", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"},{"repository":"EXAMPLE/APPLICATION","infrastructure":"company/other","fallback":"other"}]`, ""},
-		{"local-only override", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"}]`, "example/application"},
+		c, _, store2 := multipleFallbackFixture(t, 1)
+		c.state.Config.Fallback = `["arm64", "runner"]`
+		mustDemand(t, c, 1)
+		reqCfg := c.state.Config
+		reqCfg.Fallback = "[ \"arm64\",\n \"r\\u0075nner\" ]"
+		must(t, reflect.DeepEqual(mustLoad(t, store2, reqCfg), c.state), "reformatted labels changed active queue")
+		reqCfg.Fallback = `["arm64","other"]`
+		_, err = store2.load(reqCfg)
+		must(t, err != nil, "active lease accepted different target")
+
+		c3, _, store3, req := localFixture(t)
+		mustComplete(t, c3, req)
+		old3 := mustLoad(t, store3, c3.state.Config)
+		nextCfg := c3.state.Config
+		nextCfg.Fallback = `"other-provider"`
+		s := mustLoad(t, store3, nextCfg)
+		must(t, s.Owner == old3.Owner && s.ScaleSetID == old3.ScaleSetID && s.Config == nextCfg && mustLoad(t, store3, nextCfg).Owner == old3.Owner, s)
+		c3.state = s
+		mustComplete(t, c3, req)
+	})
+
+	for _, tc := range []struct{ name, routes, local string }{
+		{"malformed", `[{`, ""}, {"not_array", `{}`, ""}, {"null", `null`, ""}, {"trailing", `[] []`, ""},
+		{"unknown_field", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner","typo":true}]`, ""},
+		{"unknown_repo", `[{"repository":"example/other","infrastructure":"company/bootstrap","fallback":"runner"}]`, ""},
+		{"missing_repo", `[{"infrastructure":"company/bootstrap","fallback":"runner"}]`, ""},
+		{"missing_infra", `[{"repository":"example/application","fallback":"runner"}]`, ""},
+		{"invalid_infra", `[{"repository":"example/application","infrastructure":"company/../bootstrap","fallback":"runner"}]`, ""},
+		{"self_bootstrap", `[{"repository":"example/application","infrastructure":"EXAMPLE/APPLICATION","fallback":"runner"}]`, ""},
+		{"missing_fallback", `[{"repository":"example/application","infrastructure":"company/bootstrap"}]`, ""},
+		{"null_fallback", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":null}]`, ""},
+		{"empty_labels", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":[]}]`, ""},
+		{"recursive", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"yieldd"}]`, ""},
+		{"duplicate", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"},{"repository":"EXAMPLE/APPLICATION","infrastructure":"company/other","fallback":"other"}]`, ""},
+		{"local_only", `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"}]`, "example/application"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
 			base := testConfig
 			base.DeviceID = testDevice
-			if _, err := repositoryConfigs(base, "example/application", test.local, "", test.routes); err == nil {
-				t.Fatal("invalid repository route accepted")
-			}
+			_, err := repositoryConfigs(base, "example/application", tc.local, "", tc.routes)
+			must(t, err != nil, "invalid route accepted")
 		})
-	}
-}
-
-func TestRepositoryRouteChangeCannotRedirectPersistedCleanup(t *testing.T) {
-	old, err := repositoryConfigs(testConfig, "example/application", "", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	routes := `[{"repository":"example/application","infrastructure":"company/bootstrap","fallback":"runner"}]`
-	next, err := repositoryConfigs(testConfig, "example/application", "", "", routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := openStore(filepath.Join(t.TempDir(), queueDirectory(old[0])))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	saved, err := store.load(old[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved.ScaleSetID = 1
-	saved.Leases = map[string]*lease{fixtureRunner: {
-		Name: fixtureRunner, Created: time.Now().UTC(), RunnerID: 99, RunID: 101, DispatchIntent: true,
-	}}
-	if err := store.save(saved); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.load(next[0]); err == nil || !strings.Contains(err.Error(), "state belongs to a different configuration") {
-		t.Fatal("pending cleanup was reinterpreted under a new bootstrap repository", err)
-	}
-	reloaded, err := store.load(old[0])
-	if err != nil || !reflect.DeepEqual(saved, reloaded) {
-		t.Fatal("original cleanup identity changed", reloaded, err)
-	}
-}
-
-func TestActiveQueueComparesDecodedFallbackLabels(t *testing.T) {
-	c, _, store := multipleFallbackFixture(t, 1)
-	c.state.Config.Fallback = "[\"arm64\", \"runner\"]"
-	if _, err := c.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	requested := c.state.Config
-	requested.Fallback = "[ \"arm64\",\n \"r\\u0075nner\" ]"
-	loaded, err := store.load(requested)
-	if err != nil || !reflect.DeepEqual(loaded, c.state) {
-		t.Fatal("reformatted labels changed an active queue", loaded, err)
-	}
-	requested.Fallback = "[\"arm64\",\"other\"]"
-	if _, err := store.load(requested); err == nil {
-		t.Fatal("active lease accepted a different runner target")
-	}
-}
-
-func TestEmptyQueueAdoptsRoutingAndKeepsIdentity(t *testing.T) {
-	c, _, store, request := localFixture(t)
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	old, err := store.load(c.state.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next := c.state.Config
-	next.Fallback = `"other-provider"`
-	s, err := store.load(next)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Owner != old.Owner || s.ScaleSetID != old.ScaleSetID || s.Config != next {
-		t.Fatal(s)
-	}
-	s, err = store.load(next)
-	if err != nil || s.Owner != old.Owner {
-		t.Fatal(s, err)
-	}
-	c.state = s
-	if err := c.completeDevice(t.Context(), request); err != nil {
-		t.Fatalf("old acknowledgement after route change: %v", err)
 	}
 }
 

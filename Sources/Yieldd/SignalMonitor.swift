@@ -1,160 +1,75 @@
 import Darwin
 import Foundation
+import os
+import Synchronization
 
-private let signalMonitorInstallation = SignalMonitorInstallation()
+private let signalMonitorInstalled = Mutex(false)
 
-// Dispatch sources are immutable after initialization, and SignalMonitorState synchronizes delivery.
 final class SignalMonitor: @unchecked Sendable {
-    private let state: SignalMonitorState
+    private let interruption = OSAllocatedUnfairLock<SignalInterruption?>(initialState: nil)
+    private let received = DispatchSemaphore(value: 0)
     private let sources: [any DispatchSourceSignal]
     private let previousHandlers: [(signal: Int32, handler: sig_t?)]
 
-    init(
-        signals: [Int32] = [SIGINT, SIGTERM, SIGHUP],
-        signalReceived: @escaping @Sendable (Int32) -> Void = { _ in }
-    ) throws {
-        guard signalMonitorInstallation.acquire() else {
+    init(signals: [Int32] = [SIGINT, SIGTERM, SIGHUP], signalReceived: @escaping @Sendable (Int32) -> Void = { _ in }) throws {
+        guard signalMonitorInstalled.withLock({ guard !$0 else { return false }; $0 = true; return true }) else {
             throw SignalMonitorError.alreadyInstalled
         }
-
-        let state = SignalMonitorState()
+        let interruption = self.interruption
+        let received = self.received
         let queue = DispatchQueue(label: "dev.yieldd.signal-monitor")
         var sources: [any DispatchSourceSignal] = []
-        var installedHandlers: [(signal: Int32, handler: sig_t?)] = []
-
+        var handlers: [(signal: Int32, handler: sig_t?)] = []
         do {
-            for signalNumber in signals {
-                let previousHandler: sig_t? = signal(signalNumber, SIG_IGN)
-                guard !Self.isSignalError(previousHandler) else {
-                    throw Self.posixError()
+            for sig in signals {
+                let previous: sig_t? = signal(sig, SIG_IGN)
+                guard previous.map({ unsafeBitCast($0, to: UInt.self) != unsafeBitCast(SIG_ERR, to: UInt.self) }) ?? true else {
+                    throw lastPOSIXError()
                 }
-                installedHandlers.append((signalNumber, previousHandler))
-
-                let source = DispatchSource.makeSignalSource(
-                    signal: signalNumber,
-                    queue: queue
-                )
-                source.setEventHandler {
-                    state.record(signal: signalNumber)
-                    signalReceived(signalNumber)
+                handlers.append((sig, previous))
+                let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+                source.setEventHandler { [interruption, received] in
+                    interruption.withLock { if $0 == nil { $0 = SignalInterruption(signal: sig) } }
+                    received.signal()
+                    signalReceived(sig)
                 }
                 source.resume()
                 sources.append(source)
             }
         } catch {
-            for source in sources {
-                source.cancel()
-            }
-            for previous in installedHandlers.reversed() {
-                _ = signal(previous.signal, previous.handler)
-            }
-            signalMonitorInstallation.release()
+            Self.teardown(sources: sources, handlers: handlers)
             throw error
         }
-
-        self.state = state
         self.sources = sources
-        previousHandlers = installedHandlers
+        self.previousHandlers = handlers
     }
 
-    deinit {
-        for source in sources {
-            source.cancel()
-        }
-        for previous in previousHandlers.reversed() {
-            _ = signal(previous.signal, previous.handler)
-        }
-        signalMonitorInstallation.release()
-    }
+    deinit { Self.teardown(sources: sources, handlers: previousHandlers) }
 
     func check() throws {
-        try state.check()
+        if let err = interruption.withLock({ $0 }) { throw err }
     }
 
     func wait(for interval: TimeInterval) throws {
         precondition(interval.isFinite && interval >= 0)
-        try state.check()
-
-        let deadline = DispatchTime.now() + .milliseconds(
-            Int((interval * 1_000).rounded(.up))
-        )
-        _ = state.wait(timeout: deadline)
-        try state.check()
+        try check()
+        _ = received.wait(timeout: .now() + .milliseconds(Int((interval * 1_000).rounded(.up))))
+        try check()
     }
 
-    private static func isSignalError(_ handler: sig_t?) -> Bool {
-        guard let handler else {
-            return false
-        }
-        return unsafeBitCast(handler, to: UInt.self) == unsafeBitCast(SIG_ERR, to: UInt.self)
-    }
-
-    private static func posixError() -> POSIXError {
-        let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-        return POSIXError(code)
-    }
-}
-
-private final class SignalMonitorState: @unchecked Sendable {
-    private let lock = NSLock()
-    private let received = DispatchSemaphore(value: 0)
-    private var interruption: SignalInterruption?
-
-    func record(signal: Int32) {
-        lock.withLock {
-            if interruption == nil {
-                interruption = SignalInterruption(signal: signal)
-            }
-        }
-        received.signal()
-    }
-
-    func check() throws {
-        let recordedInterruption = lock.withLock { self.interruption }
-
-        if let recordedInterruption {
-            throw recordedInterruption
-        }
-    }
-
-    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        received.wait(timeout: timeout)
-    }
-}
-
-private final class SignalMonitorInstallation: @unchecked Sendable {
-    private let lock = NSLock()
-    private var installed = false
-
-    func acquire() -> Bool {
-        lock.withLock {
-            guard !installed else {
-                return false
-            }
-            installed = true
-            return true
-        }
-    }
-
-    func release() {
-        lock.withLock {
-            installed = false
-        }
+    private static func teardown(sources: [any DispatchSourceSignal], handlers: [(signal: Int32, handler: sig_t?)]) {
+        for source in sources { source.cancel() }
+        for prev in handlers.reversed() { _ = signal(prev.signal, prev.handler) }
+        signalMonitorInstalled.withLock { $0 = false }
     }
 }
 
 struct SignalInterruption: Error, Equatable, LocalizedError {
     let signal: Int32
-
-    var errorDescription: String? {
-        "Interrupted by signal \(signal)."
-    }
+    var errorDescription: String? { "Interrupted by signal \(signal)." }
 }
 
 enum SignalMonitorError: Error, Equatable, LocalizedError {
     case alreadyInstalled
-
-    var errorDescription: String? {
-        "A signal monitor is already active."
-    }
+    var errorDescription: String? { "A signal monitor is already active." }
 }

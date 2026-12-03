@@ -2,54 +2,38 @@ import Darwin
 import Foundation
 
 struct ConnectedOffer: Codable, Equatable, Sendable {
-    let slot: Int
-    let owner: String
-    let runner: String
-    let repository: String
-    let platform: String
-    let architecture: String
+    let slot: Int, owner: String, runner: String, repository: String, platform: String, architecture: String
 
     init(owner: String, runner: String, repository: String, platform: String, architecture: String, slot: Int = 0) throws {
         let suffix = String(runner.dropFirst("yieldd-bootstrap-".count))
-        guard (0..<RunnerPool.maximumSlots).contains(slot), UUID(uuidString: owner)?.uuidString.lowercased() == owner,
-              runner.hasPrefix("yieldd-bootstrap-"),
-              UUID(uuidString: suffix)?.uuidString.lowercased() == suffix,
+        guard (0..<RunnerPool.maximumSlots).contains(slot), isLowercaseUUID(owner),
+              runner.hasPrefix("yieldd-bootstrap-"), isLowercaseUUID(suffix),
               ["linux", "macos"].contains(platform), architecture == "arm64" else {
             throw ConnectedRunnerError.invalidOffer
         }
         do { try validateGitHubRepository(repository) } catch { throw ConnectedRunnerError.invalidOffer }
-        self.slot = slot
-        self.owner = owner
-        self.runner = runner
-        self.repository = repository
-        self.platform = platform
-        self.architecture = architecture
+        self.slot = slot; self.owner = owner; self.runner = runner; self.repository = repository
+        self.platform = platform; self.architecture = architecture
     }
 
     var runnerPlatform: RunnerPlatform { platform == "macos" ? .macOS : .linux }
 
     init(from decoder: any Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(owner: values.decode(String.self, forKey: .owner), runner: values.decode(String.self, forKey: .runner),
-                      repository: values.decode(String.self, forKey: .repository), platform: values.decode(String.self, forKey: .platform),
-                      architecture: values.decode(String.self, forKey: .architecture), slot: values.decode(Int.self, forKey: .slot))
+        let v = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(owner: v.decode(String.self, forKey: .owner), runner: v.decode(String.self, forKey: .runner),
+                      repository: v.decode(String.self, forKey: .repository), platform: v.decode(String.self, forKey: .platform),
+                      architecture: v.decode(String.self, forKey: .architecture), slot: v.decode(Int.self, forKey: .slot))
     }
 }
 
-struct ConnectedLease: Codable, Equatable {
-    let server: String
-    let deviceID: String
-    let offer: ConnectedOffer
-}
+struct ConnectedLease: Codable, Equatable { let server: String; let deviceID: String; let offer: ConnectedOffer }
 
 struct ConnectedRunnerStore {
     let directory: URL
     var platform: RunnerPlatform = .linux
     var slot: Int = 0
-    var publish: (URL, URL) throws -> Void = { source, destination in
-        guard Darwin.rename(source.path, destination.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+    var publish: (URL, URL) throws -> Void = { src, dst in
+        guard Darwin.rename(src.path, dst.path) == 0 else { throw lastPOSIXError() }
     }
     var file: URL {
         let name = platform == .linux ? "connected-runner" : "connected-macos-runner"
@@ -57,9 +41,7 @@ struct ConnectedRunnerStore {
     }
 
     static func all(in directory: URL) -> [ConnectedRunnerStore] {
-        [RunnerPlatform.macOS, .linux].flatMap { platform in
-            (0..<RunnerPool.maximumSlots).map { ConnectedRunnerStore(directory: directory, platform: platform, slot: $0) }
-        }
+        [RunnerPlatform.macOS, .linux].flatMap { p in (0..<RunnerPool.maximumSlots).map { ConnectedRunnerStore(directory: directory, platform: p, slot: $0) } }
     }
 
     static func hasRecovery(in directory: URL) -> Bool {
@@ -67,49 +49,24 @@ struct ConnectedRunnerStore {
     }
 
     func load() throws -> ConnectedLease? {
-        let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-        guard fd >= 0 else {
-            if errno == ENOENT { return nil }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_mode & 0o077 == 0 else {
-            throw ConnectedRunnerError.invalidState
-        }
-        let data = try handle.read(upToCount: 8193) ?? Data()
-        guard data.count <= 8192 else { throw ConnectedRunnerError.invalidState }
+        let data: Data?
+        do { data = try readPrivateRunnerFile(file, maximumBytes: 8_192) }
+        catch RunnerStateFileError.invalidFile { throw ConnectedRunnerError.invalidState }
+        guard let data else { return nil }
         let lease: ConnectedLease
-        do {
-            lease = try JSONDecoder().decode(ConnectedLease.self, from: data)
-        } catch let DecodingError.keyNotFound(key, context)
-            where key.stringValue == "slot" && context.codingPath.map(\.stringValue) == ["offer"] {
+        do { lease = try JSONDecoder().decode(ConnectedLease.self, from: data) }
+        catch let DecodingError.keyNotFound(key, ctx) where key.stringValue == "slot" && ctx.codingPath.map(\.stringValue) == ["offer"] {
             throw ConnectedRunnerError.previousVersionState
-        } catch {
-            throw ConnectedRunnerError.invalidState
-        }
-        guard lease.offer.runnerPlatform == platform, lease.offer.slot == slot else {
-            throw ConnectedRunnerError.invalidState
-        }
+        } catch { throw ConnectedRunnerError.invalidState }
+        guard lease.offer.runnerPlatform == platform, lease.offer.slot == slot else { throw ConnectedRunnerError.invalidState }
         return lease
     }
 
     func save(_ lease: ConnectedLease) throws {
         guard lease.offer.runnerPlatform == platform, lease.offer.slot == slot else { throw ConnectedRunnerError.invalidState }
         let data = try JSONEncoder().encode(lease)
-        guard data.count <= 8192 else { throw ConnectedRunnerError.invalidState }
-        let temporary = directory.appendingPathComponent(".connected-runner-\(UUID().uuidString).tmp")
-        let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        defer { try? handle.close() }
-        try handle.write(contentsOf: data)
-        try handle.synchronize()
-        try handle.close()
-        try publish(temporary, file)
-        try synchronizeRunnerState(directory)
+        guard data.count <= 8_192 else { throw ConnectedRunnerError.invalidState }
+        try writePrivateRunnerFile(data, to: file, publish: publish)
     }
 
     func clear() throws {
@@ -119,16 +76,12 @@ struct ConnectedRunnerStore {
 }
 
 enum ConnectedRunnerError: Error, Equatable, LocalizedError {
-    case previousVersionState
-    case invalidOffer, invalidState, invalidJIT, invalidServer, invalidToken, recoveryRequired, identityChanged
-    case invalidResponse, responseTooLarge, transport
+    case previousVersionState, invalidOffer, invalidState, invalidJIT, invalidServer, invalidToken
+    case recoveryRequired, identityChanged, invalidResponse, responseTooLarge, transport, confirmationMismatch
     case http(Int, request: String, reason: String? = nil)
-    case registrationReconciliationRequired(String), confirmationMismatch
+    case registrationReconciliationRequired(String)
 
-    var httpStatus: Int? {
-        guard case let .http(status, _, _) = self else { return nil }
-        return status
-    }
+    var httpStatus: Int? { if case let .http(status, _, _) = self { status } else { nil } }
 
     var errorDescription: String? {
         switch self {
@@ -164,16 +117,13 @@ func validateConnectedJIT(_ encoded: String, runner: String) throws {
         throw ConnectedRunnerError.invalidJIT
     }
     var normalized: [String: Any] = [:]
-    for (key, value) in decoded {
-        guard normalized.updateValue(value, forKey: key.lowercased()) == nil else {
-            throw ConnectedRunnerError.invalidJIT
-        }
+    for (k, v) in decoded {
+        guard normalized.updateValue(v, forKey: k.lowercased()) == nil else { throw ConnectedRunnerError.invalidJIT }
     }
-    let ephemeral = normalized["ephemeral"]
-    guard normalized["agentname"] as? String == runner,
-          normalized["workfolder"] as? String == "_work",
-          (ephemeral as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
-            || (ephemeral as? NSNumber).map({ CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue }) == true else {
+    let eph = normalized["ephemeral"]
+    guard normalized["agentname"] as? String == runner, normalized["workfolder"] as? String == "_work",
+          (eph as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            || (eph as? NSNumber).map({ CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue }) == true else {
         throw ConnectedRunnerError.invalidJIT
     }
 }

@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -24,7 +23,6 @@ type coordinatorCall struct {
 	result    chan error
 }
 
-// One event loop owns all coordinator state, including writes that span remote API calls.
 type coordinatorLoop struct {
 	worker          *coordinator
 	ctx             context.Context
@@ -40,7 +38,6 @@ func newCoordinatorLoop(ctx context.Context, worker *coordinator) *coordinatorLo
 	return &coordinatorLoop{worker: worker, ctx: ctx, calls: make(chan coordinatorCall), jobEvents: make(chan coordinatorCall), renewals: make(chan coordinatorCall), capacityChanged: make(chan struct{}, 1)}
 }
 
-// earliestDeadline ignores unset (zero) deadlines.
 func earliestDeadline(a, b time.Time) time.Time {
 	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
 		return b
@@ -56,7 +53,6 @@ func (s *coordinatorLoop) run() error {
 	observedStartupExpiry := make(map[string]time.Time)
 	for {
 		var expired <-chan time.Time
-
 		deadline := s.worker.demandRetryAt
 		var startupDeadline, fenceDeadline time.Time
 		for _, when := range s.worker.fenceRetryAt {
@@ -122,14 +118,13 @@ func (s *coordinatorLoop) run() error {
 			expired = timer.C
 		}
 
+		var err error
 		select {
 		case <-s.ctx.Done():
 			return nil
 		case <-s.capacityChanged:
 			if s.demandObserved {
-				if err := s.redrive(); err != nil {
-					return err
-				}
+				err = s.redrive()
 			}
 		case <-expired:
 			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
@@ -149,28 +144,22 @@ func (s *coordinatorLoop) run() error {
 				s.worker.refreshDemand = true
 			}
 			retryAt = time.Time{}
-			if err := s.redrive(); err != nil {
-				return err
-			}
+			err = s.redrive()
 		case call := <-s.jobEvents:
-			if err := s.runCall(call); err != nil {
-				return err
-			}
+			err = s.runCall(call)
 		case call := <-s.renewals:
-			if err := s.runRenewal(call); err != nil {
-				return err
-			}
+			err = s.runRenewal(call)
 		case call := <-s.calls:
-			if err := s.runOrdinaryCall(call); err != nil {
-				return err
-			}
+			err = s.runOrdinaryCall(call)
 		}
 		timer.Stop()
+		if err != nil {
+			return err
+		}
 	}
 }
 
 func (s *coordinatorLoop) runOrdinaryCall(call coordinatorCall) error {
-	// Lease events run on their own budgets before the listener callback starts its turn.
 	if call.placement && call.ctx.Err() == nil && s.ctx.Err() == nil {
 		if err := s.yieldToLeaseEvents(); err != nil {
 			call.result <- err
@@ -205,8 +194,7 @@ func (s *coordinatorLoop) protectColdDevices() bool {
 }
 
 func (s *coordinatorLoop) yieldToLeaseEvents() error {
-	// Renewals and job events have separate budgets so a full batch of renewals
-	// cannot hide a start that the next fence needs to see.
+	// Renewals and job events have separate budgets so a renewal burst cannot hide a start that the next fence must see.
 	for range maximumAssignments {
 		select {
 		case call := <-s.renewals:
@@ -302,23 +290,23 @@ func (s *coordinatorLoop) enqueue(calls chan<- coordinatorCall, call coordinator
 		return s.ctx.Err()
 	case calls <- call:
 	}
-	// Once accepted, wait for the owner to finish before the caller can read its result values.
 	return <-call.result
+}
+
+func (s *coordinatorLoop) enqueueCallback(calls chan<- coordinatorCall, call coordinatorCall) error {
+	if err := s.enqueue(calls, call); err != nil {
+		return &callbackError{err}
+	}
+	return nil
 }
 
 func (s *coordinatorLoop) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
 	var actual int
-	run := func(ctx context.Context) (err error) {
-		s.demandObserved = true
-		s.desiredCount = count
-		s.worker.demandUnavailable = false
+	err := s.enqueueCallback(s.calls, coordinatorCall{ctx: ctx, placement: true, run: func(ctx context.Context) (err error) {
+		s.demandObserved, s.desiredCount, s.worker.demandUnavailable = true, count, false
 		actual, err = s.worker.HandleDesiredRunnerCount(ctx, count)
 		return err
-	}
-	err := s.enqueue(s.calls, coordinatorCall{ctx: ctx, run: run, placement: true})
-	if err != nil {
-		return actual, &callbackError{err}
-	}
+	}})
 	return actual, err
 }
 
@@ -331,18 +319,11 @@ func (s *coordinatorLoop) suspendProvisioning() error {
 }
 
 func (s *coordinatorLoop) HandleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
-	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) }})
-	if err != nil {
-		return &callbackError{err}
-	}
-	return nil
+	return s.enqueueCallback(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobStarted(ctx, job) }})
 }
+
 func (s *coordinatorLoop) HandleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
-	err := s.enqueue(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) }})
-	if err != nil {
-		return &callbackError{err}
-	}
-	return nil
+	return s.enqueueCallback(s.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error { return s.worker.HandleJobCompleted(ctx, job) }})
 }
 
 func listenForDevice(address, token string, allowNonLoopback bool) (net.Listener, error) {
@@ -357,8 +338,8 @@ func listenForDevice(address, token string, allowNonLoopback bool) (net.Listener
 	if len(token) < 32 || len(token) > 256 {
 		return nil, errors.New("YIELDD_CLIENT_TOKEN must contain 32 to 256 non-whitespace characters")
 	}
-	for _, character := range []byte(token) {
-		if character < 33 || character > 126 {
+	for _, c := range []byte(token) {
+		if c < 33 || c > 126 {
 			return nil, errors.New("YIELDD_CLIENT_TOKEN must contain printable ASCII characters")
 		}
 	}
@@ -370,6 +351,20 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 	var pollSlots [maximumAssignments]chan struct{}
 	for i := range pollSlots {
 		pollSlots[i] = make(chan struct{}, 1)
+	}
+	type route struct {
+		renewal bool
+		handle  func(context.Context, *coordinator, deviceRequest) (any, error)
+	}
+	routes := map[string]route{
+		"/v1/accept": {handle: func(ctx context.Context, c *coordinator, r deviceRequest) (any, error) { return c.acceptDevice(ctx, r) }},
+		"/v1/complete": {handle: func(ctx context.Context, c *coordinator, r deviceRequest) (any, error) {
+			return struct{}{}, c.completeDevice(ctx, r)
+		}},
+		"/v1/decline": {handle: func(_ context.Context, c *coordinator, r deviceRequest) (any, error) {
+			return struct{}{}, c.declineDevice(r)
+		}},
+		"/v1/renew": {renewal: true, handle: func(ctx context.Context, c *coordinator, r deviceRequest) (any, error) { return c.renewDevice(ctx, r) }},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -383,74 +378,42 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
 		}
-		switch r.URL.Path {
-		case "/v1/poll", "/v1/accept", "/v1/decline", "/v1/complete", "/v1/renew", "/v1/job-result":
-		default:
+		rt, knownRoute := routes[r.URL.Path]
+		if r.URL.Path != "/v1/poll" && !knownRoute {
 			http.NotFound(w, r)
 			return
 		}
-		var request deviceRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
+		var req deviceRequest
+		if _, err := decodeStrictJSON(http.MaxBytesReader(w, r.Body, 4096), &req); err != nil {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		if decoder.Decode(new(any)) != io.EOF {
-			http.Error(w, "invalid request", http.StatusBadRequest)
-			return
-		}
-		if request.Slot < 0 || request.Slot >= maximumAssignments {
+		if req.Slot < 0 || req.Slot >= maximumAssignments {
 			http.Error(w, "invalid worker slot", http.StatusBadRequest)
 			return
 		}
 		var response any
 		var err error
-		switch r.URL.Path {
-		case "/v1/poll":
+		if r.URL.Path == "/v1/poll" {
 			select {
-			case pollSlots[request.Slot] <- struct{}{}:
-				defer func() { <-pollSlots[request.Slot] }()
+			case pollSlots[req.Slot] <- struct{}{}:
+				defer func() { <-pollSlots[req.Slot] }()
 			default:
 				http.Error(w, "one poll per worker slot", http.StatusConflict)
 				return
 			}
-			offer, pollErr := d.poll(r.Context(), request)
-			if pollErr != nil {
-				err = pollErr
-			} else if offer == nil {
+			var offer *deviceOffer
+			offer, err = d.poll(r.Context(), req)
+			if err == nil && offer == nil {
 				w.WriteHeader(http.StatusNoContent)
 				return
-			} else {
-				response = offer
 			}
-		case "/v1/accept":
-			err = d.invoke(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
-				credential, acceptErr := worker.acceptDevice(ctx, request)
-				response = credential
-				return acceptErr
+			response = offer
+		} else {
+			err = d.invokeCall(r.Context(), req, rt.renewal, func(ctx context.Context, worker *coordinator) (callErr error) {
+				response, callErr = rt.handle(ctx, worker, req)
+				return callErr
 			})
-		case "/v1/complete":
-			err = d.invoke(r.Context(), request, func(ctx context.Context, worker *coordinator) error { return worker.completeDevice(ctx, request) })
-			response = struct{}{}
-		case "/v1/decline":
-			err = d.invoke(r.Context(), request, func(_ context.Context, worker *coordinator) error { return worker.declineDevice(request) })
-			response = struct{}{}
-		case "/v1/job-result":
-			err = d.invoke(r.Context(), request, func(_ context.Context, worker *coordinator) error {
-				var resultErr error
-				response, resultErr = worker.deviceJobResult(request)
-				return resultErr
-			})
-		case "/v1/renew":
-			err = d.invokeRenewal(r.Context(), request, func(ctx context.Context, worker *coordinator) error {
-				var renewalErr error
-				response, renewalErr = worker.renewDevice(ctx, request)
-				return renewalErr
-			})
-		default:
-			http.Error(w, "not found", http.StatusNotFound)
-			return
 		}
 		if err != nil {
 			if onlyCancellation(err) {

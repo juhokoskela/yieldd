@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/nacl/box"
@@ -31,12 +32,18 @@ type workflowRun struct {
 
 type apiError struct{ status int }
 
+func (e *apiError) Error() string { return fmt.Sprintf("GitHub API returned HTTP %d", e.status) }
+
 type rateLimitError struct {
 	*apiError
 	retryAt time.Time
 }
 
 func (e *rateLimitError) Unwrap() error { return e.apiError }
+
+type missingWorkflowRun struct{ id int64 }
+
+func (e *missingWorkflowRun) Error() string { return fmt.Sprintf("workflow run %d is missing", e.id) }
 
 const maxRateLimitWait = time.Hour
 
@@ -47,8 +54,7 @@ func githubResponseError(response *http.Response) error {
 	}
 	now := time.Now()
 	var until time.Time
-	retry, parseErr := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 64)
-	if parseErr == nil && retry > 0 {
+	if retry, err := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 64); err == nil && retry > 0 {
 		until = now.Add(time.Duration(min(retry, uint64(maxRateLimitWait/time.Second))) * time.Second)
 	}
 	exhausted := response.Header.Get("X-RateLimit-Remaining") == "0"
@@ -65,8 +71,8 @@ func githubResponseError(response *http.Response) error {
 		if json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&body) != nil {
 			return failure
 		}
-		message := strings.ToLower(body.Message)
-		if !strings.Contains(message, "secondary rate limit") && !strings.Contains(message, "api rate limit exceeded") {
+		msg := strings.ToLower(body.Message)
+		if !strings.Contains(msg, "secondary rate limit") && !strings.Contains(msg, "api rate limit exceeded") {
 			return failure
 		}
 	}
@@ -76,24 +82,17 @@ func githubResponseError(response *http.Response) error {
 	return &rateLimitError{failure, until}
 }
 
-type missingWorkflowRun struct{ id int64 }
-
-func (e *missingWorkflowRun) Error() string { return fmt.Sprintf("workflow run %d is missing", e.id) }
-
-func (e *apiError) Error() string { return fmt.Sprintf("GitHub API returned HTTP %d", e.status) }
-
 func hasHTTPStatus(err error, status int) bool {
 	var e *apiError
 	return errors.As(err, &e) && e.status == status
 }
 
+// Only explicit client rejections prove no workflow was queued; timeouts, redirects, 5xx, and invalid 2xx responses stay ambiguous.
 func dispatchRejected(err error) bool {
 	var e *apiError
 	if !errors.As(err, &e) {
 		return false
 	}
-	// Only explicit client rejections establish that no workflow was queued.
-	// Timeouts, redirects, server failures, and invalid success responses remain ambiguous.
 	switch e.status {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
 		return true
@@ -101,6 +100,41 @@ func dispatchRejected(err error) bool {
 		return false
 	}
 }
+
+// RoundTripper may close or read a body asynchronously. Seal it before deciding
+// that no payload was supplied; once any bytes were read, delivery is uncertain.
+type requestPayload struct {
+	mu               sync.Mutex
+	reader           *bytes.Reader
+	closed, consumed bool
+}
+
+func (p *requestPayload) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := p.reader.Read(b)
+	if n > 0 {
+		p.consumed = true
+	}
+	return n, err
+}
+
+func (p *requestPayload) Close() error { p.closeUnread(); return nil }
+
+func (p *requestPayload) closeUnread() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	return !p.consumed
+}
+
+type requestNotSent struct{ cause error }
+
+func (e *requestNotSent) Error() string { return e.cause.Error() }
+func (e *requestNotSent) Unwrap() error { return e.cause }
 
 type githubAPI struct {
 	client                      *http.Client
@@ -113,26 +147,24 @@ func (g *githubAPI) request(ctx context.Context, method, path string, body, outp
 	var data []byte
 	if body != nil {
 		var err error
-		data, err = json.Marshal(body)
-		if err != nil {
+		if data, err = json.Marshal(body); err != nil {
 			return err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, g.base+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, method, g.base+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+g.token)
-	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	request.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
 	var payload *requestPayload
 	if len(data) > 0 {
 		payload = &requestPayload{reader: bytes.NewReader(data)}
-		request.Body = payload
-		request.GetBody = nil
+		req.Body, req.GetBody = payload, nil
 	}
-	response, err := g.client.Do(request)
+	resp, err := g.client.Do(req)
 	unread := payload != nil && payload.closeUnread()
 	if err != nil {
 		if unread {
@@ -140,21 +172,21 @@ func (g *githubAPI) request(ctx context.Context, method, path string, body, outp
 		}
 		return fmt.Errorf("GitHub request failed: %w", err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return githubResponseError(response)
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return githubResponseError(resp)
 	}
 	if output == nil {
 		return nil
 	}
-	data, err = io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	if err != nil {
 		return err
 	}
 	if len(data) > 2<<20 {
 		return errors.New("GitHub response exceeded size limit")
 	}
-	if err := json.Unmarshal(data, output); err != nil {
+	if json.Unmarshal(data, output) != nil {
 		return errors.New("invalid GitHub response")
 	}
 	return nil
@@ -162,6 +194,25 @@ func (g *githubAPI) request(ctx context.Context, method, path string, body, outp
 
 func (g *githubAPI) path(suffix string) string {
 	return "/repos/" + g.infrastructure + "/actions/" + suffix
+}
+
+// Private repositories can mask lost access with 404. Require a valid listing before treating an item as absent.
+func confirmAbsent[L, T any](g *githubAPI, ctx context.Context, listPath, accessKind, itemKind, action string,
+	items func(*L) *[]T, matches func(T) bool) error {
+	var listing L
+	if err := g.request(ctx, "GET", listPath, nil, &listing); err != nil {
+		return fmt.Errorf("verify %s access: %w", accessKind, err)
+	}
+	list := items(&listing)
+	if list == nil {
+		return fmt.Errorf("invalid %s listing while verifying access", itemKind)
+	}
+	for _, item := range *list {
+		if matches(item) {
+			return fmt.Errorf("%s lookup and listing disagree; retry %s", itemKind, action)
+		}
+	}
+	return nil
 }
 
 func (g *githubAPI) putSecret(ctx context.Context, name, value string) error {
@@ -198,23 +249,14 @@ func (g *githubAPI) deleteSecret(ctx context.Context, name string) error {
 	} else if !hasHTTPStatus(err, http.StatusNotFound) {
 		return fmt.Errorf("verify secret absence: %w", err)
 	}
-	var listing struct {
-		Secrets *[]struct {
-			Name string `json:"name"`
-		} `json:"secrets"`
+	type item struct {
+		Name string `json:"name"`
 	}
-	if err := g.request(ctx, "GET", g.path("secrets?per_page=1"), nil, &listing); err != nil {
-		return fmt.Errorf("verify Secrets access: %w", err)
+	type listing struct {
+		Secrets *[]item `json:"secrets"`
 	}
-	if listing.Secrets == nil {
-		return errors.New("invalid secret listing while verifying access")
-	}
-	for _, secret := range *listing.Secrets {
-		if secret.Name == name {
-			return errors.New("secret lookup and listing disagree; retry cleanup")
-		}
-	}
-	return nil
+	return confirmAbsent(g, ctx, g.path("secrets?per_page=1"), "Secrets", "secret", "cleanup",
+		func(l *listing) *[]item { return l.Secrets }, func(s item) bool { return s.Name == name })
 }
 
 func (g *githubAPI) dispatch(ctx context.Context, l *lease, fallback string) (int64, error) {
@@ -242,8 +284,7 @@ func (g *githubAPI) findRun(ctx context.Context, l *lease) (*workflowRun, error)
 			Runs []workflowRun `json:"workflow_runs"`
 		}
 		query := url.Values{"event": {"workflow_dispatch"}, "branch": {"main"}, "per_page": {"100"}, "page": {fmt.Sprint(page)}}
-		err := g.request(ctx, "GET", g.path("workflows/runner-bootstrap.yml/runs?")+query.Encode(), nil, &result)
-		if err != nil {
+		if err := g.request(ctx, "GET", g.path("workflows/runner-bootstrap.yml/runs?")+query.Encode(), nil, &result); err != nil {
 			return nil, err
 		}
 		for _, run := range result.Runs {
@@ -272,21 +313,12 @@ func (g *githubAPI) getRun(ctx context.Context, id int64) (*workflowRun, error) 
 	var run workflowRun
 	err := g.request(ctx, "GET", g.path(fmt.Sprintf("runs/%d", id)), nil, &run)
 	if hasHTTPStatus(err, http.StatusNotFound) {
-		// A private repository can mask lost access with 404. Require a successful
-		// Actions listing before classifying the individual run as missing.
-		var listing struct {
+		type listing struct {
 			Runs *[]workflowRun `json:"workflow_runs"`
 		}
-		if err := g.request(ctx, "GET", g.path("runs?per_page=1"), nil, &listing); err != nil {
-			return nil, fmt.Errorf("verify workflow access: %w", err)
-		}
-		if listing.Runs == nil {
-			return nil, errors.New("invalid workflow listing while verifying access")
-		}
-		for _, listed := range *listing.Runs {
-			if listed.ID == id {
-				return nil, errors.New("workflow lookup and listing disagree; retry reconciliation")
-			}
+		if err := confirmAbsent(g, ctx, g.path("runs?per_page=1"), "workflow", "workflow", "reconciliation",
+			func(l *listing) *[]workflowRun { return l.Runs }, func(r workflowRun) bool { return r.ID == id }); err != nil {
+			return nil, err
 		}
 		return nil, &missingWorkflowRun{id}
 	}
@@ -310,23 +342,14 @@ func (g *githubAPI) runnerBusy(ctx context.Context, repository string, id int) (
 	}
 	err := g.request(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runners/%d", repository, id), nil, &runner)
 	if hasHTTPStatus(err, http.StatusNotFound) {
-		var listing struct {
-			Runners *[]struct {
-				ID int `json:"id"`
-			} `json:"runners"`
+		type item struct {
+			ID int `json:"id"`
 		}
-		if err := g.request(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runners?per_page=1", repository), nil, &listing); err != nil {
-			return false, fmt.Errorf("verify runner access: %w", err)
+		type listing struct {
+			Runners *[]item `json:"runners"`
 		}
-		if listing.Runners == nil {
-			return false, errors.New("invalid runner listing while verifying access")
-		}
-		for _, listed := range *listing.Runners {
-			if listed.ID == id {
-				return false, errors.New("runner lookup and listing disagree; retry cleanup")
-			}
-		}
-		return false, nil
+		return false, confirmAbsent(g, ctx, fmt.Sprintf("/repos/%s/actions/runners?per_page=1", repository), "runner", "runner", "cleanup",
+			func(l *listing) *[]item { return l.Runners }, func(r item) bool { return r.ID == id })
 	}
 	if err != nil {
 		return false, err

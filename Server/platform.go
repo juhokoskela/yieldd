@@ -17,7 +17,77 @@ import (
 	"github.com/actions/scaleset/listener"
 )
 
-// Each repository/platform queue owns a journal, message session, and serialized lifecycle.
+// The upstream listener deliberately strips cancellation while acknowledging
+// messages and acquiring jobs. Bind those calls back to their worker's lifetime.
+type shutdownAwareListenerClient struct {
+	listener.Client
+	lifetime context.Context
+	loop     *coordinatorLoop
+	pending  *scaleset.RunnerScaleSetMessage
+}
+
+func (c *shutdownAwareListenerClient) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.lifetime, cancel)
+	if c.lifetime.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+// The SDK reads and acknowledges one message at a time on the listener goroutine.
+func (c *shutdownAwareListenerClient) GetMessage(ctx context.Context, lastID, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
+	msg, err := c.Client.GetMessage(ctx, lastID, capacity)
+	c.pending = nil
+	if err == nil && msg != nil && (len(msg.JobStartedMessages) != 0 || len(msg.JobCompletedMessages) != 0) {
+		c.pending = msg
+	}
+	return msg, err
+}
+
+func (c *shutdownAwareListenerClient) DeleteMessage(ctx context.Context, id int) error {
+	ctx, cancel := c.requestContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if msg := c.pending; msg != nil && msg.MessageID == id {
+		err := c.loop.enqueue(c.loop.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error {
+			worker := c.loop.worker
+			for _, job := range msg.JobStartedMessages {
+				if err := worker.recordStart(job); err != nil {
+					return err
+				}
+			}
+			for _, job := range msg.JobCompletedMessages {
+				if err := worker.recordCompletion(job); err != nil {
+					return err
+				}
+			}
+			return nil
+		}})
+		if err != nil {
+			return err
+		}
+	}
+	if err := c.lifetime.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.DeleteMessage(ctx, id)
+}
+
+func (c *shutdownAwareListenerClient) AcquireJobs(ctx context.Context, ids []int64) ([]int64, error) {
+	ctx, cancel := c.requestContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.Client.AcquireJobs(ctx, ids)
+}
+
 type platformCoordinator struct {
 	initialize         func(context.Context, *state) error
 	cancel             context.CancelFunc
@@ -36,8 +106,10 @@ type listenerSession interface {
 	Close(context.Context) error
 }
 
-const listenerRetryDelay = 5 * time.Second
-const listenerMaximumRetryDelay = time.Minute
+const (
+	listenerRetryDelay        = 5 * time.Second
+	listenerMaximumRetryDelay = time.Minute
+)
 
 func openPlatformCoordinator(ctx context.Context, cfg config, directory, token string, recoverOnly bool, maxFallbackRunners int) (_ *platformCoordinator, err error) {
 	defer func() {
@@ -110,8 +182,7 @@ func (p *platformCoordinator) initializeLoop(ctx context.Context, saved *state, 
 		worker.demandUnavailable = true
 	}
 	loopContext, cancel := context.WithCancel(ctx)
-	p.cancel = cancel
-	p.loop = newCoordinatorLoop(loopContext, worker)
+	p.cancel, p.loop = cancel, newCoordinatorLoop(loopContext, worker)
 	if recoverOnly {
 		return nil
 	}
@@ -162,8 +233,7 @@ func newQueueWorker(saved *state, store *stateStore, token string, maxFallbackRu
 }
 
 func newScaleSetClient(configURL, token string) (*scaleset.Client, error) {
-	// A lost registration POST must never be retried automatically. Let the SDK
-	// create separate HTTP clients, rather than sharing its mutable auth policy.
+	// A lost registration POST must never be retried automatically; keep separate SDK HTTP clients rather than sharing mutable auth state.
 	return scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
 		GitHubConfigURL: configURL, PersonalAccessToken: token,
 		SystemInfo: scaleset.SystemInfo{System: "yieldd", Version: "prototype", Subsystem: "coordinator"},
@@ -216,21 +286,27 @@ func (p *platformCoordinator) closeSession(ctx context.Context) error {
 	return err
 }
 
+func (p *platformCoordinator) closeSessionWithTimeout(parent context.Context) error {
+	if p.session == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, listenerRetryDelay)
+	defer cancel()
+	return p.closeSession(ctx)
+}
+
 func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	if recoverOnly {
 		return recoverUntilDone(ctx, func() (bool, error) { return p.loop.worker.reconcile(ctx, true) })
 	}
 	defer p.cancel()
 	worker := p.loop.worker
-	// Remove a failed waiter's FIFO entry, never its issued capacity reservation.
 	defer worker.device.forget(worker.state.Owner)
 	logger := worker.logger.With("local_only", worker.state.Config.LocalOnly, "fallback", worker.state.Config.Fallback)
 	done := make(chan error, 1)
 	go func() {
 		err := p.loop.run()
-		if worker.device != nil {
-			worker.device.suspend(worker.state.Owner)
-		}
+		worker.device.suspend(worker.state.Owner)
 		p.cancel()
 		done <- err
 	}()
@@ -238,10 +314,7 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	p.cancel()
 	loopErr := <-done
 	if ctx.Err() == nil {
-		// Release this queue’s session even if healthy siblings keep the process running.
-		closeCtx, cancel := context.WithTimeout(context.Background(), listenerRetryDelay)
-		p.closeSession(closeCtx)
-		cancel()
+		p.closeSessionWithTimeout(context.Background())
 	}
 	if loopErr != nil && !onlyCancellation(loopErr) {
 		return loopErr
@@ -276,20 +349,19 @@ func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRoute
 			if err := waitForRetry(ctx, delay); err != nil {
 				return err
 			}
-			delay = min(2*delay, listenerMaximumRetryDelay)
+			delay = nextBackoff(delay, listenerRetryDelay, listenerMaximumRetryDelay)
 			err = p.reload(ctx, router, previous)
 			if err == nil {
 				break
 			}
 		}
-		if paused := p.loop.worker.paused; paused != nil && !p.loop.worker.verificationPaused() && !p.loop.worker.hasActiveLocal() && len(p.loop.worker.state.Leases) == 0 {
-			router.suspend(p.loop.worker.state.Owner)
+		worker := p.loop.worker
+		if worker.paused != nil && !worker.verificationPaused() && len(worker.state.Leases) == 0 {
+			router.suspend(worker.state.Owner)
 			if ctx.Err() == nil {
-				closeCtx, cancel := context.WithTimeout(context.Background(), listenerRetryDelay)
-				p.closeSession(closeCtx)
-				cancel()
+				p.closeSessionWithTimeout(context.Background())
 			}
-			return paused
+			return worker.paused
 		}
 	}
 }
@@ -303,8 +375,7 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 		}
 		saved = &state{Config: prevState.Config, Owner: prevState.Owner}
 	} else if p.pendingInitialSave && !saved.Config.sameRoute(prevState.Config) {
-		old := saved.Config
-		if saved.Owner != prevState.Owner || old.Repository != prevState.Config.Repository || old.Platform != prevState.Config.Platform || old.DeviceID != prevState.Config.DeviceID || len(saved.Leases) > 0 || old.validate() != nil || prevState.Config.validate() != nil {
+		if saved.Owner != prevState.Owner || saved.validateRouteChange(prevState.Config) != nil {
 			return errors.New("saved journal belongs to a different queue")
 		}
 		saved.Config = prevState.Config
@@ -313,19 +384,13 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 	}
 	for name, observed := range previous.observedExpired {
 		if l := saved.Leases[name]; l != nil && l.Local.awaitingStart() && l.Local.Expires.Equal(observed) {
-			nextLocal := *l.Local
-			nextLocal.Expires = expiredSentinel
-			nextLease := *l
-			nextLease.Local = &nextLocal
-			saved.Leases[name] = &nextLease
+			l.Local.Expires = expiredSentinel
 		}
 	}
 	for name, conclusion := range previous.pendingCleanupIntent {
 		if l := saved.Leases[name]; l != nil && l.Local == nil && !l.CleanupIntent {
-			nextLease := *l
-			nextLease.CleanupIntent = true
-			nextLease.Conclusion = conclusion
-			saved.Leases[name] = &nextLease
+			l.CleanupIntent = true
+			l.Conclusion = conclusion
 		}
 	}
 	if err := p.store.dropOffers(saved); err != nil {
@@ -351,13 +416,8 @@ func (p *platformCoordinator) openMessages(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.session != nil {
-		closeCtx, cancel := context.WithTimeout(ctx, listenerRetryDelay)
-		err := p.closeSession(closeCtx)
-		cancel()
-		if err != nil {
-			return &sdkError{"close message session", err}
-		}
+	if err := p.closeSessionWithTimeout(ctx); err != nil {
+		return &sdkError{"close message session", err}
 	}
 	session, err := p.newSession(ctx)
 	if err != nil {
@@ -369,13 +429,11 @@ func (p *platformCoordinator) openMessages(ctx context.Context) error {
 }
 
 func (p *platformCoordinator) listen(logger *slog.Logger) error {
-	ctx := p.loop.ctx
-	delay := listenerRetryDelay
+	ctx, delay := p.loop.ctx, listenerRetryDelay
 	for {
 		var err error
 		if p.messages == nil {
-			err = p.openMessages(ctx)
-			if err == nil {
+			if err = p.openMessages(ctx); err == nil {
 				logger.Info("Serving scale set", "scale_set", p.scaleSetID, "capacity", maximumAssignments, "fallback_capacity", p.loop.worker.maxFallbackRunners)
 			}
 		}
@@ -406,7 +464,7 @@ func (p *platformCoordinator) listen(logger *slog.Logger) error {
 		if err := waitForRetry(ctx, delay); err != nil {
 			return err
 		}
-		delay = min(delay*2, listenerMaximumRetryDelay)
+		delay = nextBackoff(delay, listenerRetryDelay, listenerMaximumRetryDelay)
 	}
 }
 
@@ -417,6 +475,10 @@ type scaleSetAPI interface {
 	UpdateRunnerScaleSet(context.Context, int, *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
 }
 
+func validScaleSetIdentity(set *scaleset.RunnerScaleSet, name string, savedID int) bool {
+	return set != nil && set.ID > 0 && set.Name == name && set.RunnerGroupID == 1 && (savedID == 0 || set.ID == savedID)
+}
+
 func ensurePlatformScaleSet(ctx context.Context, client scaleSetAPI, cfg config, savedID int) (int, error) {
 	name := cfg.scaleSetName()
 	desired := &scaleset.RunnerScaleSet{Name: name, RunnerGroupID: 1, Labels: []scaleset.Label{{Name: name, Type: "System"}}, RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true}}
@@ -425,15 +487,15 @@ func ensurePlatformScaleSet(ctx context.Context, client scaleSetAPI, cfg config,
 	}
 	var set *scaleset.RunnerScaleSet
 	var err error
-	operation := fmt.Sprintf("find scale set %q", name)
+	op := fmt.Sprintf("find scale set %q", name)
 	if savedID != 0 {
-		operation = fmt.Sprintf("get saved scale set %d", savedID)
+		op = fmt.Sprintf("get saved scale set %d", savedID)
 		set, err = client.GetRunnerScaleSetByID(ctx, savedID)
 	} else {
 		set, err = client.GetRunnerScaleSet(ctx, 1, name)
 	}
 	if err != nil {
-		return 0, &sdkError{operation, err}
+		return 0, &sdkError{op, err}
 	}
 	baseLabels := []scaleset.Label{{Name: name}}
 	if set == nil {
@@ -442,7 +504,7 @@ func ensurePlatformScaleSet(ctx context.Context, client scaleSetAPI, cfg config,
 		}
 		set, err = client.CreateRunnerScaleSet(ctx, desired)
 	} else {
-		if set.ID <= 0 || set.Name != name || set.RunnerGroupID != 1 || (savedID != 0 && set.ID != savedID) {
+		if !validScaleSetIdentity(set, name, savedID) {
 			return 0, errors.New("scale set identity does not match its platform")
 		}
 		savedID = set.ID
@@ -456,23 +518,22 @@ func ensurePlatformScaleSet(ctx context.Context, client scaleSetAPI, cfg config,
 	if err != nil {
 		return 0, &sdkError{"configure scale set", err}
 	}
-	if set == nil || set.ID <= 0 || (savedID != 0 && set.ID != savedID) || set.Name != name || set.RunnerGroupID != 1 {
+	if !validScaleSetIdentity(set, name, savedID) {
 		return 0, fmt.Errorf("invalid identity in GitHub response for scale set %q", name)
 	}
 	if !sameLabels(set.Labels, desired.Labels) {
 		if cfg.platform() != "linux" || !sameLabels(set.Labels, baseLabels) {
 			return 0, fmt.Errorf("scale set %q (%d) has labels %q; expected %q", name, set.ID, scaleSetLabelNames(set.Labels), scaleSetLabelNames(desired.Labels))
 		}
-		slog.Warn("GitHub did not retain the Linux alias; use runs-on: yieldd",
-			"repository", cfg.Repository, "scale_set", set.ID, "alias", "yieldd-linux")
+		slog.Warn("GitHub did not retain the Linux alias; use runs-on: yieldd", "repository", cfg.Repository, "scale_set", set.ID, "alias", "yieldd-linux")
 	}
 	return set.ID, nil
 }
 
 func scaleSetLabelNames(labels []scaleset.Label) []string {
 	names := make([]string, len(labels))
-	for i, label := range labels {
-		names[i] = label.Name
+	for i, l := range labels {
+		names[i] = l.Name
 	}
 	return names
 }
