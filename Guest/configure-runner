@@ -36,8 +36,8 @@ if [[ -e .runner || -e .credentials || -e .yieldd-runner/jit-config ]]; then
     echo "runner credentials already exist; use a fresh guest" >&2
     exit 2
 fi
-for marker in exit-status process-group launched job-started local-cache; do
-    if [[ -e ".yieldd-runner/$marker" ]]; then
+for marker in exit-status process-group launched job-started workflow-run-id local-cache; do
+    if [[ -e ".yieldd-runner/$marker" || -L ".yieldd-runner/$marker" ]]; then
         echo "runner lifecycle state already exists; use a fresh guest" >&2
         exit 2
     fi
@@ -51,6 +51,12 @@ cat > "$HOME/.yieldd-job-started.sh" <<'HOOK'
 #!/bin/bash
 set -euo pipefail
 state_directory=/opt/actions-runner/.yieldd-runner
+# The status helper can inspect this link without opening a guest-selected file.
+if [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]{0,18}$ ]]; then
+    ln -sfn "$GITHUB_RUN_ID" "$state_directory/workflow-run-id" || true
+else
+    rm -f "$state_directory/workflow-run-id" || true
+fi
 printf 'started\n' > "$state_directory/job-started.$$"
 mv -f "$state_directory/job-started.$$" "$state_directory/job-started"
 HOOK

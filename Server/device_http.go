@@ -347,7 +347,11 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 	routes := map[string]route{
 		"/v1/accept": {handle: func(ctx context.Context, c *coordinator, r deviceRequest) (any, error) { return c.acceptDevice(ctx, r) }},
 		"/v1/complete": {handle: func(ctx context.Context, c *coordinator, r deviceRequest) (any, error) {
-			return struct{}{}, c.completeDevice(ctx, r)
+			l := c.state.Leases[r.Runner]
+			if err := c.completeDevice(ctx, r); err != nil {
+				return nil, err
+			}
+			return deviceRunMetadata{WorkflowRunID: l.workflowRunIDForSlot(r.Slot)}, nil
 		}},
 		"/v1/decline": {handle: func(_ context.Context, c *coordinator, r deviceRequest) (any, error) {
 			return struct{}{}, c.declineDevice(r)

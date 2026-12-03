@@ -42,7 +42,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
         self.maximumExecutionDeadline = maximumExecutionDeadline
         self.bootTimeout = bootTimeout; self.stopTimeout = stopTimeout
         self.requireEntitlement = requireEntitlement
-        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory, executor: executor) }
+        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory) }
         self.makeMachine = makeMachine
     }
 
@@ -81,7 +81,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
                 machine.start(completion: completion.complete)
                 try completion.wait(operation: "starting the macOS virtual machine", deadline: continuousMonotonicSeconds() + bootTimeout, checkCancellation: checkGuest)
                 let checkRunning = { try checkGuest(); try MacOSVirtualMachineLifecycle.requireRunning(machine) }
-                try MacOSGuestConnection(ssh: ssh).waitUntilReady(checkCancellation: checkRunning, wait: wait)
+                try ssh.waitUntilReady(checkCancellation: checkRunning, wait: wait)
                 try checkRunning()
                 stateLock.withLock { guest.phase = .ready(machine) }
             } catch {
@@ -125,6 +125,11 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
     }
 
     private func destroyLocked(_ id: RunnerID, guestRemoved: () -> Void = {}) throws {
+        func checkDeadline() throws {
+            if let deadline = maximumExecutionDeadline(), DispatchTime.now() >= deadline {
+                throw MacOSVirtualizationProbeError.timedOut(operation: "cleaning up the macOS runner")
+            }
+        }
         var failures: [RunnerSessionCleanupFailure] = []
         if let guest = stateLock.withLock({ guests[id] }) {
             // Revoke networking even when the VM cannot stop; retain the journal until all cleanup succeeds.
@@ -133,11 +138,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
             catch { failures.append(.init(step: .network, error: error)) }
             if let machine = guest.machine {
                 do {
-                    try MacOSVirtualMachineLifecycle.forceStop(machine, timeout: stopTimeout) {
-                        if let deadline = self.maximumExecutionDeadline(), DispatchTime.now() >= deadline {
-                            throw MacOSVirtualizationProbeError.timedOut(operation: "cleaning up the macOS runner")
-                        }
-                    }
+                    try MacOSVirtualMachineLifecycle.forceStop(machine, timeout: stopTimeout, checkDeadline: checkDeadline)
                 } catch {
                     stopped = false
                     failures.append(.init(step: .machine, error: error))
@@ -157,6 +158,7 @@ final class MacOSVirtualizationBackend: RunnerBackend, @unchecked Sendable {
         }
         do {
             try loadStorage()?.validatePath(clones.rootURL)
+            try checkDeadline()
             try clones.remove(id)
         } catch { failures.append(.init(step: .machine, error: error)) }
         try throwBackendCleanupFailures(failures)

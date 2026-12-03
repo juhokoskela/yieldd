@@ -42,7 +42,7 @@ private func startStubbornRelay(prefix: String) throws -> (relay: RunnerNetworkR
 @Test
 func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
     var now: TimeInterval = 100
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
     auth.start(offerLinux)
     now = 159; try auth.check()
     now = 160; #expect(throws: ConnectedExecutionError.expired) { try auth.check() }
@@ -54,12 +54,8 @@ func preStartOfflineGraceIsShorterAndWidensAfterJobStart() throws {
 
 @Test
 func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
-    let observedRun = Mutex<Int64?>(nil)
-    let auth = ConnectedExecutionAuthorization(
-        renewWithMetadata: { _, _ in .init(shouldContinue: true, workflowRunID: 424242) },
-        checkCancellation: {}, currentTime: { 10 }, onWorkflowRunID: { id in observedRun.withLock { $0 = id } })
+    let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {}, currentTime: { 10 })
     auth.start(offerLinux); try auth.check()
-    #expect(observedRun.withLock { $0 } == 424242)
     #expect(!auth.abort(reason: .reclaimed, expectedRunner: offerLinuxSecond.runner))
     try auth.check()
     #expect(auth.abort(reason: .reclaimed, expectedRunner: offerLinux.runner))
@@ -67,7 +63,7 @@ func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
 
     // Abort after prepare() latches and survives start().
     var now: TimeInterval = 100
-    let prep = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now })
+    let prep = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now })
     prep.prepare(runner: offerLinux.runner)
     #expect(prep.abort(reason: .reclaimed, expectedRunner: offerLinux.runner))
     prep.start(offerLinux)
@@ -76,29 +72,28 @@ func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
 
     // markJobStarted anchors to lastAuthorizedAt + 300, never now + 300.
     now = 100
-    let anchor = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
+    let anchor = ConnectedExecutionAuthorization(renew: { _, _ in throw ConnectedRunnerError.transport }, checkCancellation: {}, currentTime: { now })
     anchor.start(offerLinux)
     now = 155; try anchor.markJobStarted()
     now = 399; try anchor.check()
     now = 400; #expect(throws: ConnectedExecutionError.expired) { try anchor.check() }
     anchor.stop()
 
-    // Late renewal from job A cannot revoke or leak workflowRunID onto job B.
+    // A late renewal for job A cannot revoke job B.
     let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
-    let leakedRuns = Mutex<[Int64]>([])
     let gen = ConnectedExecutionAuthorization(
-        renewWithMetadata: { offer, _ in
-            guard offer.runner == offerLinux.runner else { return .init(shouldContinue: true) }
+        renew: { offer, _ in
+            guard offer.runner == offerLinux.runner else { return true }
             started.signal(); _ = release.wait(timeout: .now() + 5)
-            return .init(shouldContinue: false, workflowRunID: 99999)
-        }, checkCancellation: {}, currentTime: { 100 }, onWorkflowRunID: { id in leakedRuns.withLock { $0.append(id) } })
+            return false
+        }, checkCancellation: {}, currentTime: { 100 })
     gen.start(offerLinux)
     Thread.detachNewThread { _ = try? gen.check(); done.signal() }
     #expect(started.wait(timeout: .now() + 2) == .success)
     gen.stop(); gen.start(offerLinuxSecond); release.signal()
     #expect(done.wait(timeout: .now() + 2) == .success)
     try gen.check()
-    #expect(leakedRuns.withLock { $0 }.isEmpty)
+    #expect(gen.failure == nil)
 }
 
 @Test
@@ -221,22 +216,23 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
     let suite = "dev.yieldd.tests.history." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    func offlineModel(_ report: AgentStatusReport) -> CompanionModel {
-        CompanionModel(request: { _ in throw AgentControlError.unavailable }, loadDiagnostics: { report }, defaults: defaults)
+    func offlineModel(_ report: AgentStatusReport) async -> CompanionModel {
+        let model = CompanionModel(request: { _ in throw AgentControlError.unavailable }, loadDiagnostics: { report }, defaults: defaults)
+        await model.update()
+        await model.diagnosticsTask?.value
+        return model
     }
-    let offline = offlineModel(report)
-    await offline.update()
+    let offline = await offlineModel(report)
     #expect(offline.admission == "Approval required in Login Items" && offline.visibleFailure?.message == "Keychain locked")
     offline.dismissFailure()
-    let relaunched = offlineModel(report); await relaunched.update()
+    let relaunched = await offlineModel(report)
     #expect(relaunched.visibleFailure == nil)
-    let newer = offlineModel(.init(registration: .enabled, configuration: nil, live: nil, unavailableReason: "unavailable",
-                                   lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
-    await newer.update()
+    let newer = await offlineModel(.init(registration: .enabled, configuration: nil, live: nil, unavailableReason: "unavailable",
+                                         lastFailure: AgentReportedError(message: "New failure", occurredAt: Date().addingTimeInterval(60))))
     #expect(newer.visibleFailure?.message == "New failure")
 
     #expect(f.control.beginAssignment(worker: "linux-0", offer: offerLinux))
-    f.control.recordWorkflowRun(worker: "linux-0", runID: 777)
+    f.control.recordWorkflowRun(worker: "linux-0", runner: offerLinux.runner, runID: 777)
     f.control.session(worker: "linux-0", state: .jobStarted(RunnerID(value: offerLinux.runner)))
 
     let releaseHistory = DispatchSemaphore(value: 0)
@@ -246,14 +242,14 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
     await onlineModel.update()
     #expect(onlineModel.snapshot?.instanceID == f.control.snapshot.instanceID && onlineModel.visibleFailure == nil)
     releaseHistory.signal()
-    let deadline = ContinuousClock.now + .seconds(2)
-    while onlineModel.visibleFailure == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    await onlineModel.diagnosticsTask?.value
     #expect(onlineModel.visibleFailure == report.lastFailure)
     let delegate = CompanionDelegate(model: onlineModel)
     let menu = NSMenu(); delegate.menuNeedsUpdate(menu)
     #expect(menu.item(withTitle: "Reclaim Compute Now") != nil && menu.item(withTitle: "Meeting Mode") != nil)
     let submenu = try #require(menu.item(withTitle: "Linux")?.submenu)
-    #expect(submenu.item(withTitle: "Open GitHub Run…") != nil && submenu.item(withTitle: "Abort Job") != nil)
+    let shortcut = try #require(menu.item(withTitle: "Open Run for \(offerLinux.repository)…")?.representedObject as? URL)
+    #expect(submenu.item(withTitle: "Open GitHub Run…")?.representedObject as? URL == shortcut && submenu.item(withTitle: "Abort Job") != nil)
     f.control.session(worker: "linux-0", state: .interrupted(RunnerID(value: offerLinux.runner), reason: .operatorAborted))
     f.control.finishAssignment(worker: "linux-0")
     await onlineModel.update(); delegate.menuNeedsUpdate(menu)
@@ -281,14 +277,15 @@ func companionSurfacesUnavailableDiagnosticsReclaimMenuAndGuardsStaleErrors() as
             diagEntered.withLock { $0 = true }; _ = releaseDiag.wait(timeout: .now() + 5)
             return AgentStatusReport(registration: .enabled, configuration: nil, live: nil, unavailableReason: "stale", lastFailure: nil)
         })
-    let refreshTask = Task { await raceModel.update() }
+    await raceModel.update()
+    let offlineDiagnostics = try #require(raceModel.diagnosticsTask)
     let dl = ContinuousClock.now + .seconds(2)
     while !diagEntered.withLock({ $0 }) && ContinuousClock.now < dl { try await Task.sleep(for: .milliseconds(5)) }
     #expect(diagEntered.withLock { $0 })
     _ = await raceModel.update("status")
     #expect(raceModel.snapshot != nil)
     releaseDiag.signal()
-    _ = await refreshTask.value
+    await offlineDiagnostics.value
     #expect(raceModel.snapshot != nil && raceModel.error == nil && raceModel.unavailableReport == nil)
 }
 
@@ -500,9 +497,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     #expect(events.withLock { $0 }.prefix(4).allSatisfy { $0.hasPrefix("abort-") })
 
     // 2. Foreground sleep coordinator aborts, severs, holds across sleep, 30s after wake
-    let now = Mutex(Date(timeIntervalSince1970: 5_000_000))
-    let coord = ConnectedSleepCoordinator(currentDate: { now.withLock { $0 } })
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let foreground = try AgentControlFixture()
+    let coord = foreground.control.sleepCoordinator
+    coord.setStateCallbacks(onWillSleep: nil, onDidWake: nil)
+    let auth = ConnectedExecutionAuthorization { _, _ in throw TestFailure.unexpectedBackendCall } checkCancellation: {}
     let severed = Mutex(false)
     coord.register(worker: "linux-0", handler: .init(
         abort: { auth.abort(reason: $0, expectedRunner: $1) }, severNetwork: { _ in severed.withLock { $0 = true } }, applyCPUQuota: { _, _ in }))
@@ -511,10 +509,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     coord.handleSystemWillSleep()
     #expect(severed.withLock { $0 } && coord.isPausedForWake() && !coord.beginAssignment())
     #expect(throws: ConnectedExecutionError.sleepInterrupted) { try auth.check() }
-    now.withLock { $0 = $0.addingTimeInterval(3600) }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(3600); #expect(coord.isPausedForWake() && !coord.beginAssignment())
     coord.handleSystemDidWake()
-    now.withLock { $0 = $0.addingTimeInterval(15) }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
-    now.withLock { $0 = $0.addingTimeInterval(16) }; #expect(!coord.isPausedForWake() && coord.beginAssignment())
+    foreground.advance(15); #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(16); #expect(!coord.isPausedForWake() && coord.beginAssignment())
 
     // 3. Sleep handler never blocks on slow powerStatus()
     let temp = try TempDirectory(prefix: "sleep-nonblock")
@@ -544,7 +542,7 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     // 4. Reclaim captures runner UUID and never aborts replacement after resume
     let f4 = try AgentControlFixture(linuxSlots: 1)
     #expect(f4.control.beginAssignment(worker: "linux-0", offer: offerLinux))
-    let auth4 = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let auth4 = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
     auth4.start(offerLinux)
     let abortEntered = DispatchSemaphore(value: 0), allowAbort = DispatchSemaphore(value: 0), reclaimDone = DispatchSemaphore(value: 0)
     let captured = Mutex<[String?]>([])
@@ -643,7 +641,7 @@ func connectedRunnerCPUQuotaOrderingAndFailureTolerance(exitCode: Int32) throws 
     var warnings: [String] = []
     let runner = ConnectedRunner(backend: backend, store: ConnectedRunnerStore(directory: dir.url, platform: .linux, slot: 0),
         server: "http://127.0.0.1:18080", deviceID: testOwnerUUID, accept: { _ in try testJIT() }, complete: { _ in },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}),
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}),
         wait: { _ in }, initialLinuxCPUs: { 2 }, onWarning: { warnings.append($0) })
     try runner.run(offerLinux, memory: .full)
     let pIdx = try #require(backend.steps.lastIndex(where: { $0.hasPrefix("protocol-") }))
@@ -722,7 +720,7 @@ func reclaimAndAbortJobLatchAbortBeforeWakingWorkers() throws {
         let dir = try TempDirectory(prefix: "abort-order-\(action)")
         _ = try RunnerLeaseStore(directory: dir.url)
         let stop = RunnerPoolStop()
-        let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+        let auth = ConnectedExecutionAuthorization(renew: { _, _ in true }, checkCancellation: {})
         auth.start(offerLinux)
         let control = ConnectedAgentControl(directory: dir.url, powerStatus: { hostPower() },
             thermalState: { .nominal }, isDarkWake: { false }, notificationName: nil)

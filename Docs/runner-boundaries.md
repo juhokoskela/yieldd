@@ -2,6 +2,8 @@
 
 The VM boundary separates a local workflow from the Mac's processes and files. yieldd does not share host directories with either guest. This assumes the hypervisor, its devices, Apple Container's host service, and SSH work as designed. It does not assume that anything inside the guest remains trustworthy after a job starts.
 
+The menu can show a run link as soon as the guest's job-start hook reports a numeric GitHub run ID. The Mac builds the URL under the repository in the coordinator's offer. A guest can suggest a different run in that repository. The coordinator's ID takes precedence when available. Run IDs are used only for display and navigation.
+
 When local caching is enabled, a job can leave bytes that later jobs will read. GitHub's signed grants determine which repository and branch caches it can read or update. Grouping branches from different repositories extends that trust to all group members. Workflow artifacts still go to GitHub. See the [cache trust policy](job-caches.md#share-trusted-branches).
 
 Linux jobs run as `runner` with passwordless `sudo` inside their disposable guest. Host permissions are unchanged. Rebuild the Linux guest image to enable this for new guests.

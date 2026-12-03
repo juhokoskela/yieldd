@@ -7,6 +7,27 @@ private func listening(_ started: Bool) -> String { "{\"phase\":\"listening\",\"
 private func exited(_ started: Bool, status: Int32 = 0) -> String { "{\"phase\":\"exited\",\"jobStarted\":\(started),\"exitStatus\":\(status)}" }
 
 @Test
+func pickupReportsOnlyTheFirstJobRunID() throws {
+    let statuses = [#"{"phase":"listening","jobStarted":false,"workflowRunID":1}"#,
+                    #"{"phase":"listening","jobStarted":true,"workflowRunID":98765432101}"#,
+                    #"{"phase":"exited","jobStarted":true,"workflowRunID":2,"exitStatus":0}"#]
+    var events: [RunnerSessionState] = []
+    try ReservedRunnerJob(backend: AssignmentBackend(statuses: statuses), checkCancellation: {}, wait: { _ in },
+                          stateChanged: { events.append($0) }).run(id: assignmentID, pickupTimeout: 10)
+    #expect(events == [.listenerStarted(assignmentID), .jobStarted(assignmentID, workflowRunID: 98765432101),
+                       .listenerExited(assignmentID, status: 0)])
+}
+
+@Test(arguments: ["null", "0", "-1", "9223372036854775808", "1.5", #""https://example.org""#])
+func malformedNavigationMetadataDoesNotFailAJob(_ value: String) throws {
+    let status = #"{"phase":"exited","jobStarted":true,"exitStatus":0,"workflowRunID":\#(value)}"#
+    var events: [RunnerSessionState] = []
+    try ReservedRunnerJob(backend: AssignmentBackend(statuses: [status]), checkCancellation: {}, wait: { _ in },
+                          stateChanged: { events.append($0) }).run(id: assignmentID, pickupTimeout: 10)
+    #expect(events == [.listenerStarted(assignmentID), .jobStarted(assignmentID), .listenerExited(assignmentID, status: 0)])
+}
+
+@Test
 func reservedRunnerPickupFinishBetweenPollsTimeoutAndExitWithoutJob() throws {
     var now: TimeInterval = 0, states: [RunnerSessionState] = []
     try ReservedRunnerJob(backend: AssignmentBackend(statuses: [listening(false), listening(true), listening(true), exited(true)]),

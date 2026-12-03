@@ -1,29 +1,22 @@
 import Foundation
 
-struct ConnectedAuthorizationRenewal: Equatable, Sendable {
-    let shouldContinue: Bool
-    let workflowRunID: Int64?
-    init(shouldContinue: Bool, workflowRunID: Int64? = nil) { self.shouldContinue = shouldContinue; self.workflowRunID = workflowRunID }
-}
-
 final class ConnectedExecutionAuthorization: @unchecked Sendable {
     static let preStartOfflineGrace: TimeInterval = 60
     static let offlineGrace: TimeInterval = 5 * 60
     private let lock = NSLock(), renewalLock = NSLock()
-    private let renew: (ConnectedOffer, () throws -> Void) throws -> ConnectedAuthorizationRenewal
-    private let checkCancellation: () throws -> Void, currentTime: () -> TimeInterval, onWorkflowRunID: (Int64) -> Void
+    private let renew: (ConnectedOffer, () throws -> Void) throws -> Bool
+    private let checkCancellation: () throws -> Void, currentTime: () -> TimeInterval
     private var generation: UInt64 = 0, admittedRunner: String?, offer: ConnectedOffer?, jobStarted = false
     private var lastAuthorizedAt: TimeInterval = 0, deadline: TimeInterval = 0, nextRenewal: TimeInterval = 0
     private var storedFailure: ConnectedExecutionError?
 
     var failure: ConnectedExecutionError? { lock.withLock { storedFailure } }
 
-    init(renewWithMetadata renew: @escaping (ConnectedOffer, () throws -> Void) throws -> ConnectedAuthorizationRenewal,
+    init(renew: @escaping (ConnectedOffer, () throws -> Void) throws -> Bool,
          checkCancellation: @escaping () throws -> Void,
-         currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds,
-         onWorkflowRunID: @escaping (Int64) -> Void = { _ in }) {
+         currentTime: @escaping () -> TimeInterval = continuousMonotonicSeconds) {
         self.renew = renew; self.checkCancellation = checkCancellation
-        self.currentTime = currentTime; self.onWorkflowRunID = onWorkflowRunID
+        self.currentTime = currentTime
     }
 
     private func resetUnlocked(admittedRunner: String? = nil) {
@@ -79,10 +72,10 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
             guard lock.withLock({ self.generation == pending.generation && self.offer == pending.offer && currentTime() >= nextRenewal }) else { return }
             let requestedAt = currentTime()
             do {
-                let renewal = try renew(pending.offer) { [self] in try checkDeadline(for: pending.generation) }
-                let runID: Int64? = try lock.withLock {
-                    guard self.generation == pending.generation, self.offer == pending.offer else { return nil }
-                    guard renewal.shouldContinue else {
+                let authorized = try renew(pending.offer) { [self] in try checkDeadline(for: pending.generation) }
+                try lock.withLock {
+                    guard self.generation == pending.generation, self.offer == pending.offer else { return }
+                    guard authorized else {
                         if storedFailure == nil { storedFailure = .revoked }
                         throw storedFailure ?? ConnectedExecutionError.revoked
                     }
@@ -91,9 +84,7 @@ final class ConnectedExecutionAuthorization: @unchecked Sendable {
                     lastAuthorizedAt = requestedAt
                     deadline = requestedAt + (jobStarted ? Self.offlineGrace : Self.preStartOfflineGrace)
                     nextRenewal = requestedAt + 30
-                    return (renewal.workflowRunID ?? 0) > 0 ? renewal.workflowRunID : nil
                 }
-                if let runID { onWorkflowRunID(runID) }
             } catch where isTransientConnectedFailure(error) {
                 lock.withLock {
                     if self.generation == pending.generation, self.offer == pending.offer { nextRenewal = currentTime() + 5 }

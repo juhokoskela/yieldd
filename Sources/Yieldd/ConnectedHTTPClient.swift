@@ -5,14 +5,17 @@ final class ConnectedHTTPClient {
     let checkCancellation: () throws -> Void
     let maximumExecutionDeadline: () -> DispatchTime?
     let connectionChanged: (AgentConnectionState, String?) -> Void
+    private let onWorkflowRun: (String, Int64) -> Void
     private let session: URLSession
 
     init(server: URL, deviceID: String, token: String, platform: RunnerPlatform = .linux, slot: Int = 0,
          checkCancellation: @escaping () throws -> Void, maximumExecutionDeadline: @escaping () -> DispatchTime? = { nil },
+         onWorkflowRun: @escaping (String, Int64) -> Void = { _, _ in },
          connectionChanged: @escaping (AgentConnectionState, String?) -> Void = { _, _ in }) {
         self.server = server; self.deviceID = deviceID; self.token = token; self.platform = platform; self.slot = slot
         self.checkCancellation = checkCancellation; self.maximumExecutionDeadline = maximumExecutionDeadline
         self.connectionChanged = connectionChanged
+        self.onWorkflowRun = onWorkflowRun
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 65; cfg.timeoutIntervalForResource = 70
         cfg.httpCookieStorage = nil; cfg.urlCredentialStorage = nil; cfg.urlCache = nil
@@ -56,17 +59,29 @@ final class ConnectedHTTPClient {
         }
     }
 
-    func complete(_ offer: ConnectedOffer) throws { try request("complete", offer: offer, checkCancellation: {}) { _, _ in } }
+    func complete(_ offer: ConnectedOffer) throws {
+        try request("complete", offer: offer, checkCancellation: {}) { _, data in
+            reportWorkflowRun(in: data, for: offer)
+        }
+    }
     func decline(_ offer: ConnectedOffer) throws { try request("decline", offer: offer, checkCancellation: checkCancellation) { _, _ in } }
 
-    func renewWithMetadata(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> ConnectedAuthorizationRenewal {
-        struct Auth: Decodable {
-            let `continue`: Bool, workflowRunID: Int64?
-            enum CodingKeys: String, CodingKey { case `continue`; case workflowRunID = "workflow_run_id" }
-        }
+    func renew(_ offer: ConnectedOffer, checkDeadline: () throws -> Void) throws -> Bool {
+        struct Grant: Decodable { let `continue`: Bool }
         return try request("renew", offer: offer, checkCancellation: { try self.checkCancellation(); try checkDeadline() }) { _, data in
-            let d = try JSONDecoder().decode(Auth.self, from: data)
-            return ConnectedAuthorizationRenewal(shouldContinue: d.continue, workflowRunID: d.workflowRunID)
+            let grant = try JSONDecoder().decode(Grant.self, from: data)
+            reportWorkflowRun(in: data, for: offer)
+            return grant.continue
+        }
+    }
+
+    private func reportWorkflowRun(in data: Data, for offer: ConnectedOffer) {
+        struct Metadata: Decodable {
+            let workflowRunID: Int64
+            enum CodingKeys: String, CodingKey { case workflowRunID = "workflow_run_id" }
+        }
+        if let metadata = try? JSONDecoder().decode(Metadata.self, from: data), metadata.workflowRunID > 0 {
+            onWorkflowRun(offer.runner, metadata.workflowRunID)
         }
     }
 

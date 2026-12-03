@@ -18,7 +18,11 @@ struct RunnerPool: Sendable {
                 defer { group.leave() }
                 do { try runSlot(slot, stop) }
                 catch {
-                    failure.withLock { if $0 == nil { $0 = error } }
+                    failure.withLock { first in
+                        if first == nil || (first.map(isCancellation) == true && !isCancellation(error)) {
+                            first = error
+                        }
+                    }
                     stop.request()
                 }
             }

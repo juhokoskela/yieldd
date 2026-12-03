@@ -27,7 +27,7 @@ final class ArchiveCacheService: @unchecked Sendable {
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/yieldd-cache-server")
         let service = try ArchiveCacheService(stateDirectory: stateDirectory, policy: policy, stop: stop, executable: executable) {
             let executor = ProcessExecutor(checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline)
-            let storageVolume = try storage.validate(stateDirectory: stateDirectory, executor: executor)
+            let storageVolume = try storage.validate(stateDirectory: stateDirectory)
             let root = storage.volumeURL.appendingPathComponent("job-caches")
             let archives = root.appendingPathComponent("archives")
             try storage.validatePath(archives)

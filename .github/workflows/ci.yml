@@ -7,6 +7,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Only first attempts on the same pull request share a group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -43,13 +48,31 @@ jobs:
           path: |
             .build/out
             .build/arm64-apple-macosx
+            .build/build.db
             .build/checkouts
             .build/repositories
             .build/artifacts
             .build/workspace-state.json
-          key: yieldd-swift-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          key: yieldd-swift-${{ runner.arch }}-${{ github.workspace }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+
+      - name: Identify Rust cache build tools
+        id: rust-tools
+        run: |
+          rust=$(Scripts/build-cache-server.sh --toolchain-version)
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          os=$(sw_vers -buildVersion)
+          id=$(printf '%s\n' "$rust" "$sdk" "$os" | shasum -a 256)
+          echo "id=${id%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache archive service and test executable
+        id: rust-products
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/ci-cache-server
+          key: yieldd-rust-products-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ steps.rust-tools.outputs.id }}-${{ hashFiles('Cache/host.rs', 'Cache/cache-server.patch', 'Scripts/build-cache-server.sh', 'Scripts/prepare-patched-source.sh', '.cargo/config', '.cargo/config.toml') }}
 
       - name: Cache Rust build products and crate downloads
+        if: steps.rust-products.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -59,15 +82,20 @@ jobs:
           key: yieldd-cargo-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Scripts/build-cache-server.sh', 'Cache/cache-server.patch') }}
           restore-keys: yieldd-cargo-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-
 
+      - name: Build archive service and test executable
+        if: steps.rust-products.outputs.cache-hit != 'true'
+        run: Scripts/build-cache-server.sh --ci-products
+
       - name: Build and verify signed app
-        run: Scripts/build-local-app.sh
+        run: Scripts/build-local-app.sh --ci-products
 
       - name: Test archive storage and cache policy
-        run: Scripts/build-cache-server.sh --test
+        run: .build/ci-cache-server/yieldd-cache-tests
 
       - name: Verify cache authorization and archive transfers
         working-directory: Prototypes/RunnerNetwork
         env:
+          GOFLAGS: -count=1
           YIELDD_TEST_CACHE: ${{ github.workspace }}/.build/yieldd.app/Contents/Helpers/yieldd-cache-server
         run: go test -race -modfile ../../.build/network-relay.mod -run '^TestArchiveRouting$' .
 
@@ -91,12 +119,9 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Set up Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
       - name: Test without GitHub credentials or runner registration
-        run: node --test .github/actions/bootstrap-runner/index.test.cjs
+        # JIT runners use <runner root>/_work/_temp. The action runs on the bundled Node 24.
+        run: '"${RUNNER_TEMP%/_work/_temp}/externals/node24/bin/node" --test .github/actions/bootstrap-runner/index.test.cjs'
 
   coordinator:
     name: Coordinator contract

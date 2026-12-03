@@ -83,7 +83,11 @@ func connectedRecoveryReleasesSleepAssertionAfterDestruction(_ fail: Bool) throw
     backend.onOperation = { try expectRunnerPreventsIdleSleep(id) }
     let runner = f.runner(backend: backend, accept: { _ in throw TestFailure.unexpectedBackendCall },
                           complete: { _ in try expectRunnerPreventsIdleSleep(id) })
+    var reported = false
+    runner.stateChanged = { if $0 == .capacityReleased(id) { reported = true } }
+    backend.afterGuestRemoval = { #expect(reported) }
     if fail { #expect(throws: TestFailure.machineCleanup) { try runner.recover() } } else { try runner.recover() }
+    #expect(reported == !fail)
     #expect(try runnerSleepAssertions(id).isEmpty)
 }
 
@@ -182,6 +186,7 @@ func connectedRunnerLifecyclePersistenceAndCapacityReporting() throws {
     let runner = f.runner(backend: backend, accept: { offer in #expect(try f.store.load()?.offer == offer); return try testJIT() },
         complete: { _ throws in try #expect(backend.destroyed && (f.store.load() != nil)); acknowledged = true })
     runner.stateChanged = { if $0 == .capacityReleased(RunnerID(value: connectedOffer.runner)) { #expect(released); reported = true } }
+    backend.afterGuestRemoval = { #expect(reported) }
     try runner.run(connectedOffer, memory: .constrained, releaseCapacity: { released = true })
     try #expect(acknowledged && reported && (f.store.load() == nil) && backend.configuration == ["yieldd-configure-runner", "--jit"])
     let delivered = try #require(backend.payload.flatMap { String(data: $0, encoding: .utf8) })
@@ -192,7 +197,7 @@ func connectedRunnerLifecyclePersistenceAndCapacityReporting() throws {
     var s2 = f2.store; s2.publish = { _, _ in throw TestFailure.runnerJob }
     let r2 = ConnectedRunner(backend: b2, store: s2, server: "https://example.com/", deviceID: testOwnerUUID,
         accept: { _ in throw TestFailure.unexpectedBackendCall }, complete: { _ in Issue.record("Unexpected complete") },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
     var rel2 = 0
     #expect(throws: TestFailure.runnerJob) { try r2.run(connectedOffer, memory: .full, releaseCapacity: { rel2 += 1 }) }
     #expect(rel2 == 1 && b2.creates == 0)
@@ -283,7 +288,7 @@ func connectedGuestFailureWaitsForAcknowledgementAndDoesNotCancelSibling() throw
         let store = ConnectedRunnerStore(directory: f2.directory, slot: offer.slot)
         let r = ConnectedRunner(backend: b, store: store, server: "https://example.com/", deviceID: offer.owner,
             accept: { try testJIT(runner: $0.runner) }, complete: { _ in #expect(b.destroyed) },
-            authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: stop.check),
+            authorization: .init(renew: { _, _ in true }, checkCancellation: stop.check),
             wait: { #expect($0 == 2); try stop.check() })
         var polled = false
         do {
@@ -365,7 +370,7 @@ func authorizationExpirationPermanentRenewalAndPrecedence() throws {
     var now: TimeInterval = 0, events: [RunnerSessionState] = []
     let r1 = ConnectedRunner(backend: b1, store: f.store, server: "https://example.com/", deviceID: testOwnerUUID,
         accept: { _ in try testJIT() }, complete: { _ in },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now }),
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}, currentTime: { now }),
         wait: { _ in }, stateChanged: { events.append($0) }, currentTime: { now })
     b1.onStatus = { now = ConnectedExecutionAuthorization.preStartOfflineGrace }
     try r1.run(connectedOffer, memory: .full)
@@ -379,7 +384,12 @@ func authorizationExpirationPermanentRenewalAndPrecedence() throws {
     let r2 = f2.runner(backend: b2, accept: { _ in try testJIT() }, complete: { _ in }, wait: { #expect($0 == 2) },
         renew: { _, _ in if now2 >= 30 { throw ConnectedRunnerError.http(401, request: "POST /v1/renew (linux ARM64 slot 0)") }; return true }, currentTime: { now2 })
     let auth2 = r2.authorization
-    b2.onStatus = { [unowned b2] in if b2.statusPolls == 2 { now2 = 31; try auth2.check() } }
+    b2.onStatus = { [unowned b2] in
+        guard b2.statusPolls == 2 else { return }
+        now2 = 31
+        let process = ProcessExecutor(checkCancellation: auth2.check)
+        _ = try process.execute(ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"]))
+    }
     #expect(throws: ConnectedRunnerError.http(401, request: "POST /v1/renew (linux ARM64 slot 0)")) { try r2.run(connectedOffer, memory: .full) }
     try #expect(b2.destroyed && (f2.store.load() == nil))
 
@@ -422,7 +432,7 @@ func connectedRecoveryIdentityGuardsAndExpiredOffers() throws {
     try f.store.save(ConnectedLease(server: "https://EXAMPLE.com:443/", deviceID: testOwnerUUID, offer: connectedOffer))
     #expect(throws: ConnectedRunnerError.recoveryRequired) { try withRunnerOwnership(in: f.directory) { _ in Issue.record("Bypassed") } }
     let wrong = ConnectedRunner(backend: ConnectedBackend(), store: f.store, server: "https://another.example/", deviceID: testOwnerUUID,
-        accept: { _ in "" }, complete: { _ in Issue.record("Wrong") }, authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
+        accept: { _ in "" }, complete: { _ in Issue.record("Wrong") }, authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
     #expect(throws: ConnectedRunnerError.identityChanged) { try wrong.recover() }
     let b409 = ConnectedBackend()
     let r409 = f.runner(backend: b409, accept: { _ in Issue.record("No accept"); return "" },
@@ -630,7 +640,7 @@ func connectedPlatformsExecuteJITAndRetainIndependentJournals(_ platform: Runner
     let runner = ConnectedRunner(backend: backend, store: store, server: "https://example.com/", deviceID: offer.owner,
         accept: { #expect(try store.load()?.offer == $0); return try testJIT() },
         complete: { #expect(backend.destroyed && $0.runnerPlatform == platform); ack = true },
-        authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in }, localCache: localCache)
+        authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in }, localCache: localCache)
     try runner.run(offer, memory: .full)
     try #expect(backend.creates == 1 && ack && backend.configuration == ["yieldd-configure-runner", "--jit"] + (localCache ? ["--local-cache"] : []) && (store.load() == nil))
 
@@ -694,7 +704,7 @@ func connectedWorkersOverlapAndJournalsRejectCrossSlotWrites(_ platform: RunnerP
         }
         let runner = ConnectedRunner(backend: backend, store: store, server: "https://example.com/", deviceID: offer.owner,
             accept: { try testJIT(runner: $0.runner) }, complete: { #expect(backend.destroyed && $0 == offer) },
-            authorization: .init(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}), wait: { _ in })
+            authorization: .init(renew: { _, _ in true }, checkCancellation: {}), wait: { _ in })
         var polled = false
         do {
             try runTestConnectedClient(recover: { try runner.recover() }, acquire: { try memory.tryAcquire(reserving: platform.memoryReservationBytes) },
@@ -732,7 +742,7 @@ private struct ConnectedFixture {
                 currentTime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> ConnectedRunner {
         ConnectedRunner(backend: backend, store: store, server: "https://example.com/", deviceID: testOwnerUUID,
                         accept: accept, complete: complete,
-                        authorization: .init(renewWithMetadata: { .init(shouldContinue: try renew($0, $1)) }, checkCancellation: check, currentTime: currentTime),
+                        authorization: .init(renew: renew, checkCancellation: check, currentTime: currentTime),
                         wait: wait, currentTime: currentTime)
     }
 }
@@ -746,6 +756,7 @@ private final class ConnectedBackend: RunnerBackend {
     var configuration: [String] = []
     var payload: Data?
     var onOperation: () throws -> Void = {}, onStatus: () throws -> Void = {}
+    var afterGuestRemoval: () -> Void = {}
     var statusFailure: (any Error)?, startFailure: (any Error)?, configurationFailure: (any Error)?
     var statuses = [#"{"phase":"exited","jobStarted":true,"exitStatus":0}"#]
     init(failure: Failure? = nil) { self.failure = failure }
@@ -771,4 +782,9 @@ private final class ConnectedBackend: RunnerBackend {
         return processResult()
     }
     func destroy(_ id: RunnerID) throws { try onOperation(); if failure == .destroy { throw TestFailure.machineCleanup }; destroys += 1 }
+    func destroy(_ id: RunnerID, guestRemoved: () -> Void) throws {
+        try destroy(id)
+        guestRemoved()
+        afterGuestRemoval()
+    }
 }

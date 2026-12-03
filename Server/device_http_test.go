@@ -31,12 +31,15 @@ func TestDeviceRouterSchedulingAndIsolation(t *testing.T) {
 			local := loops[0]
 			mustInvoke(t, local, func(context.Context) error {
 				local.worker.state.Config.LocalOnly, local.worker.state.Config.Fallback = true, ""
+				worlds[0].generateErr = io.ErrUnexpectedEOF
 				worlds[0].lookupErr = context.DeadlineExceeded
 				return nil
 			})
 			router.queue.pollNow(0)
 			mustLoopDemand(t, local, 1)
-			time.Sleep(offerLifetime)
+			req := requestFor(mustOffer(t, router.queue, 0))
+			must(t, requestDevice(router.deviceHandler(testToken), "accept", req).Code == http.StatusServiceUnavailable, "expected interrupted registration")
+			time.Sleep(registrationLifetime)
 			synctest.Wait()
 			must(t, singleLease(local.worker.state) != nil && singleLease(local.worker.state).CleanupIntent && router.queue.slots[0].owner == local.worker.state.Owner, "failed cleanup lost slot")
 			must(t, mustLoopDemand(t, loops[1], 1) == 1 && worlds[1].dispatched == 1, "app fallback blocked")
@@ -270,6 +273,41 @@ func TestDeviceRouterSchedulingAndIsolation(t *testing.T) {
 }
 
 func TestDeviceHTTPProtocolAndDrain(t *testing.T) {
+	t.Run("completion_returns_the_workers_recorded_workflow_run", func(t *testing.T) {
+		for _, busy := range []bool{false, true} {
+			c, w, store, req := localFixture(t)
+			mustAccept(t, c, req)
+			mustJobCompleted(t, c, req.Runner, c.state.Leases[req.Runner].RunnerID, 54321, "success")
+			c.state = mustLoad(t, store, c.state.Config)
+			w.busy = busy
+			_, router := startLoop(t, c)
+			handler := router.deviceHandler(testToken)
+
+			other := req
+			other.Slot++
+			denied := requestDevice(handler, "renew", other)
+			must(t, denied.Code == 200 && strings.TrimSpace(denied.Body.String()) == `{"continue":false}`, denied)
+			wrongDevice, wrongOwner, absent := req, req, req
+			wrongDevice.DeviceID, wrongOwner.Owner, absent.Runner = "different", "unknown", fixtureRunner
+			for _, wrong := range []deviceRequest{other, wrongDevice, wrongOwner} {
+				out := requestDevice(handler, "complete", wrong)
+				must(t, out.Code == 409 && !strings.Contains(out.Body.String(), "54321"), out)
+			}
+			missing := requestDevice(handler, "complete", absent)
+			must(t, missing.Code == 200 && strings.TrimSpace(missing.Body.String()) == "{}", missing)
+
+			const metadata = `{"workflow_run_id":54321}`
+			out := requestDevice(handler, "complete", req)
+			must(t, out.Code == 200 && strings.TrimSpace(out.Body.String()) == metadata, out)
+			want := "{}"
+			if busy {
+				want = metadata
+			}
+			replay := requestDevice(handler, "complete", req)
+			must(t, replay.Code == 200 && strings.TrimSpace(replay.Body.String()) == want, replay)
+		}
+	})
+
 	t.Run("validation_shutdown_and_job_result", func(t *testing.T) {
 		c, _, _, req := localFixture(t)
 		var logs bytes.Buffer

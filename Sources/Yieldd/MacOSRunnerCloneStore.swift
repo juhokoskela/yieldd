@@ -1,12 +1,12 @@
 import Darwin
 import Foundation
 
-func removeMacOSRunnerFiles(_ id: RunnerID, in directory: URL, executor: any ProcessExecuting,
+func removeMacOSRunnerFiles(_ id: RunnerID, in directory: URL,
                             makeCloneStore: (() throws -> MacOSRunnerCloneStore)? = nil) throws {
     var failures: [RunnerSessionCleanupFailure] = []
     do { try RunnerNetworkDirectories(stateDirectory: directory).remove(id) } catch { failures.append(.init(step: .network, error: error)) }
     do {
-        let store = try (makeCloneStore ?? { try MacOSRunnerCloneStore(stateDirectory: directory, executor: executor) })()
+        let store = try (makeCloneStore ?? { try MacOSRunnerCloneStore(stateDirectory: directory) })()
         try store.remove(id)
     } catch { failures.append(.init(step: .machine, error: error)) }
     if !failures.isEmpty { throw RunnerSessionError.cleanupFailed(failures) }
@@ -15,7 +15,7 @@ func removeMacOSRunnerFiles(_ id: RunnerID, in directory: URL, executor: any Pro
 func removeUnleasedRunnerFiles(in directory: URL, ownershipDescriptor: Int32? = nil, executor: ProcessExecutor = ProcessExecutor(),
                                checkCancellation: () throws -> Void = {},
                                makeCloneStore: (() throws -> MacOSRunnerCloneStore)? = nil) throws {
-    let makeStore = makeCloneStore ?? { try MacOSRunnerCloneStore(stateDirectory: directory, executor: executor) }
+    let makeStore = makeCloneStore ?? { try MacOSRunnerCloneStore(stateDirectory: directory) }
     var failures: [RunnerSessionCleanupFailure] = []
     try checkCancellation()
     do { try RunnerNetworkDirectories(stateDirectory: directory).removeUnleased() }
@@ -48,13 +48,13 @@ struct MacOSRunnerCloneStore {
         validateRoot = { _ in }
     }
 
-    init(stateDirectory: URL, executor: any ProcessExecuting = ProcessExecutor()) throws {
+    init(stateDirectory: URL) throws {
         let storage = try RunnerStorage.required(in: stateDirectory)
         rootURL = storage.clonesURL
         // Keep sweeping legacy macos-probes clones left by pre-retirement probe crashes on the shared quota volume.
         legacyProbeRootURL = storage.legacyProbesURL
         validateRoot = { url in
-            let current = try RunnerStorage.validated(in: stateDirectory, executor: executor)
+            let current = try RunnerStorage.validated(in: stateDirectory)
             guard current == storage else { throw RunnerStorageError.volumeUnavailable(path: storage.volumePath) }
             try current.validatePath(url)
         }

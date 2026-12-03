@@ -20,7 +20,8 @@ struct ReservedRunnerJob {
                                           outputCapture: .tail(maxBytes: 4096), as: .root, on: id)
             let status = try RunnerListenerStatus.decode(result.stdout)
             if status.jobStarted && !jobStarted {
-                jobStarted = true; deadline = .infinity; try stateChanged(.jobStarted(id))
+                jobStarted = true; deadline = .infinity
+                try stateChanged(.jobStarted(id, workflowRunID: status.workflowRunID))
             }
             if let exitStatus = status.exitStatus {
                 try stateChanged(.listenerExited(id, status: exitStatus))
@@ -43,6 +44,19 @@ struct ReservedRunnerJob {
 private struct RunnerListenerStatus: Decodable {
     enum Phase: String, Decodable { case listening, exited }
     let phase: Phase, jobStarted: Bool, exitStatus: Int32?
+    let workflowRunID: Int64?
+
+    private enum CodingKeys: CodingKey { case phase, jobStarted, exitStatus, workflowRunID }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try fields.decode(Phase.self, forKey: .phase)
+        jobStarted = try fields.decode(Bool.self, forKey: .jobStarted)
+        exitStatus = try fields.decodeIfPresent(Int32.self, forKey: .exitStatus)
+        // Navigation is optional. A guest report must never change the job outcome.
+        let id = try? fields.decode(Int64.self, forKey: .workflowRunID)
+        workflowRunID = id.flatMap { $0 > 0 ? $0 : nil }
+    }
 
     static func decode(_ data: Data) throws -> Self {
         guard let status = try? JSONDecoder().decode(Self.self, from: data) else { throw RunnerAssignmentError.invalidStatus }

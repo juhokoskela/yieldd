@@ -22,7 +22,8 @@ final class CompanionModel {
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var pendingRefresh = false
     private let request: @Sendable (String) throws -> AgentControlSnapshot
-    @ObservationIgnored private var historyTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var diagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDiagnostics = false
     private let loadDiagnostics: @Sendable () -> AgentStatusReport?
     private let loadRecordedFailure: @Sendable () -> AgentReportedError?
 
@@ -61,6 +62,34 @@ final class CompanionModel {
         return connectedAgentStatus(registration: AgentRegistrationState(service.status()), directory: dir, request: { throw AgentControlError.unavailable })
     }
 
+    private func refreshDiagnostics() {
+        pendingDiagnostics = true
+        guard diagnosticsTask == nil else { return }
+        diagnosticsTask = Task { [weak self, loadDiagnostics, loadRecordedFailure] in
+            // A synchronous read keeps its slot until it returns, even if the agent changes state.
+            while self?.pendingDiagnostics == true {
+                self?.pendingDiagnostics = false
+                let live = self?.snapshot != nil
+                let report: AgentStatusReport?, failure: AgentReportedError?
+                if live {
+                    report = nil
+                    failure = await runBlocking(qos: .utility, loadRecordedFailure)
+                } else {
+                    report = await runBlocking(qos: .utility, loadDiagnostics)
+                    failure = report?.lastFailure
+                }
+                guard let self else { return }
+                if pendingDiagnostics { continue }
+                if unavailableReport != report || recordedFailure != failure {
+                    unavailableReport = report
+                    recordedFailure = failure
+                    historyChanged?()
+                }
+            }
+            self?.diagnosticsTask = nil
+        }
+    }
+
     @discardableResult
     func update(_ command: String = "status") async -> String? {
         let refresh = command == "status"
@@ -71,7 +100,7 @@ final class CompanionModel {
         if refresh { refreshing = true } else { changing = true; pendingRefresh = false }
         revision += 1
         let current = revision
-        var resultMessage: String?, needsOffline = false
+        var resultMessage: String?
         do {
             let value = try await runBlocking(qos: .userInitiated) { [request] in try request(command) }
             if current == revision {
@@ -81,18 +110,15 @@ final class CompanionModel {
                 unavailableReport = nil
                 if snapshot.map({ value.hasVisibleChanges(from: $0) }) ?? true { snapshot = value }
                 checking = false
-                if changedInstance {
-                    historyTask?.cancel()
-                    historyTask = Task { [weak self, loadRecordedFailure] in
-                        let failure = await runBlocking(qos: .utility, loadRecordedFailure)
-                        guard !Task.isCancelled, let self, self.snapshot?.instanceID == value.instanceID, recordedFailure != failure else { return }
-                        recordedFailure = failure; historyChanged?()
-                    }
-                }
+                if changedInstance { refreshDiagnostics() }
             }
         } catch {
             if current == revision {
-                if refresh { snapshot = nil; historyTask?.cancel(); needsOffline = true }
+                if refresh {
+                    let needsDiagnostics = snapshot != nil || diagnosticsTask == nil
+                    snapshot = nil
+                    if needsDiagnostics { refreshDiagnostics() }
+                }
                 let message = describeError(error)
                 if !refresh, case AgentControlError.rejected = error { rejectedChange = message }
                 self.error = message; checking = false; resultMessage = message
@@ -100,10 +126,6 @@ final class CompanionModel {
         }
         if refresh { refreshing = false } else { changing = false }
         if pendingRefresh && !refreshing && !changing { pendingRefresh = false; await update("status") }
-        if needsOffline && current == revision {
-            let report = await runBlocking(qos: .utility, loadDiagnostics)
-            if current == revision { unavailableReport = report; recordedFailure = report?.lastFailure; historyChanged?() }
-        }
         return resultMessage
     }
 
@@ -133,7 +155,7 @@ func runCompanion() {
     withExtendedLifetime(delegate) { app.run() }
 }
 
-private struct AbortJobTarget { let worker: String; let runner: String }
+private struct WorkerTarget: Hashable { let worker: String; let runner: String }
 
 @MainActor
 final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
@@ -148,7 +170,11 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu(); menu.delegate = self; statusItem.menu = menu; item = statusItem
-        model.historyChanged = { [weak self] in if let self, let menu = openMenu { menuNeedsUpdate(menu) } }
+        model.historyChanged = { [weak self] in
+            guard let self else { return }
+            updateIcon()
+            if let menu = openMenu { menuNeedsUpdate(menu) }
+        }
         updateIcon()
         NSApp.mainMenu = buildMainMenu()
         var token: Int32 = 0
@@ -217,13 +243,13 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     private func command(_ title: String, _ action: Selector, key: String = "", subtitle: String? = nil,
-                         object: Any? = nil, enabled: Bool = true) -> NSMenuItem {
+                         object: AnyHashable? = nil, enabled: Bool = true) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self; item.subtitle = subtitle; item.representedObject = object; item.isEnabled = enabled
         return item
     }
 
-    private func control(_ title: String, _ payload: Any, subtitle: String? = nil) -> NSMenuItem {
+    private func control(_ title: String, _ payload: AnyHashable, subtitle: String? = nil) -> NSMenuItem {
         command(title, #selector(sendControl(_:)), subtitle: subtitle, object: payload, enabled: !model.changing)
     }
 
@@ -231,8 +257,9 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; return item
     }
 
-    private func submenuItem(_ title: String, subtitle: String? = nil, items: [NSMenuItem]) -> NSMenuItem {
+    private func submenuItem(_ title: String, id: String, subtitle: String? = nil, items: [NSMenuItem]) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.subtitle = subtitle
+        item.identifier = NSUserInterfaceItemIdentifier(id)
         let sub = NSMenu(); sub.autoenablesItems = false
         for child in items { sub.addItem(child) }
         item.submenu = sub
@@ -251,6 +278,39 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let highlighted = menu.highlightedItem else {
+            populateMenu(menu)
+            return
+        }
+        let updated = NSMenu()
+        populateMenu(updated, keeping: highlighted)
+        updateTrackedMenu(menu, from: updated)
+    }
+
+    private func updateTrackedMenu(_ menu: NSMenu, from updated: NSMenu) {
+        let selected = menu.highlightedItem
+        let replacement = updated.items.first { item in
+            guard let selected, item.action == selected.action, item.identifier == selected.identifier,
+                  item.representedObject as? AnyHashable == selected.representedObject as? AnyHashable else { return false }
+            return selected.identifier != nil || selected.representedObject is URL || item.title == selected.title
+        }
+        // AppKit closes an open submenu when its highlighted parent item is removed.
+        for item in menu.items where replacement == nil || item !== selected { menu.removeItem(item) }
+        for (index, item) in updated.items.enumerated() {
+            if item === replacement, let selected {
+                selected.title = item.title
+                selected.subtitle = item.subtitle
+                selected.isEnabled = item.isEnabled
+                selected.setAccessibilityLabel(item.accessibilityLabel())
+                if let submenu = selected.submenu, let fresh = item.submenu { updateTrackedMenu(submenu, from: fresh) }
+            } else {
+                updated.removeItem(item)
+                menu.insertItem(item, at: index)
+            }
+        }
+    }
+
+    private func populateMenu(_ menu: NSMenu, keeping highlighted: NSMenuItem? = nil) {
         menu.removeAllItems(); menu.autoenablesItems = false
         let running = model.runningCount
         let title = running == 0 ? model.admission : "\(model.admission) · \(running) running"
@@ -262,13 +322,34 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.addItem(headerItem)
 
         if let snapshot = model.snapshot {
+            addRunItems(to: menu, snapshot: snapshot)
             if let memory = snapshot.memory {
                 var parts = [String(format: "%.0f/%.0f GiB RAM", memory.reservedGiB, memory.budgetGiB)]
                 if memory.pressure != .normal { parts.append("\(memory.pressure.rawValue) pressure") }
                 if let thermal = snapshot.thermalState, thermal.isElevated { parts.append("thermal \(thermal.rawValue)") }
                 menu.addItem(infoItem(parts.joined(separator: " · ")))
             }
-            for worker in snapshot.workers { menu.addItem(workerMenuItem(worker, in: snapshot)) }
+            var idleItems: [NSMenuItem] = []
+            for worker in snapshot.workers {
+                let item = workerMenuItem(worker, in: snapshot)
+                let connectionIssue = worker.connection == .failed || worker.connection == .retrying
+                if worker.phase == .idle, worker.runner == nil, worker.slotFault == nil, !connectionIssue {
+                    idleItems.append(item)
+                } else {
+                    menu.addItem(item)
+                }
+            }
+            // Moving a highlighted idle runner between the root and a group closes its submenu.
+            if let highlighted, highlighted.representedObject == nil,
+               let index = idleItems.firstIndex(where: { $0.identifier == highlighted.identifier }) {
+                menu.addItem(idleItems.remove(at: index))
+            }
+            let groupID = "idle-runners"
+            if !idleItems.isEmpty, idleItems.count > 1 || highlighted?.identifier?.rawValue == groupID {
+                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", id: groupID, items: idleItems))
+            } else if let item = idleItems.first {
+                menu.addItem(item)
+            }
             menu.addItem(.separator())
             addControlItems(to: menu, snapshot: snapshot)
         } else if !model.checking {
@@ -293,6 +374,28 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.addItem(.separator())
         menu.addItem(command("Settings…", #selector(showSettings), key: ","))
         menu.addItem(command("Quit yieldd", #selector(quit), key: "q"))
+    }
+
+    private func addRunItems(to menu: NSMenu, snapshot: AgentControlSnapshot) {
+        let groups = Dictionary(grouping: snapshot.workers, by: \.githubRunURL)
+        var displayed = Set<URL>()
+        func add(_ title: String, subtitle: String, url: URL) {
+            let item = command(title, #selector(openURL(_:)), subtitle: subtitle, object: url)
+            item.setAccessibilityLabel("\(title), \(subtitle)")
+            menu.addItem(item)
+        }
+        for worker in snapshot.workers {
+            guard let url = worker.githubRunURL, let repo = worker.repository, let run = worker.displayedRunID,
+                  displayed.insert(url).inserted else { continue }
+            let count = groups[url, default: []].count
+            let slots = count > 1 ? "\(count) slots" : "\(worker.platform == .macOS ? "macOS" : "Linux") Slot \(worker.slot + 1)"
+            add("Open Run for \(repo)…", subtitle: "Run \(run) · \(slots)", url: url)
+        }
+        if let last = snapshot.lastRun, let url = last.url, displayed.insert(url).inserted {
+            let details = [last.repository, "Run \(last.workflowRunID)", last.finishedAt.formatted(.relative(presentation: .named)),
+                           last.interruption == nil ? nil : "Stopped on this Mac"].compactMap { $0 }.joined(separator: " · ")
+            add("Open Last Run…", subtitle: details, url: url)
+        }
     }
 
     private func workerMenuItem(_ worker: AgentWorkerStatus, in snapshot: AgentControlSnapshot) -> NSMenuItem {
@@ -331,14 +434,16 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if let runner = worker.runner, worker.canStop {
             details.append(command(worker.phase == .running ? "Abort Job" : "Stop Runner", #selector(abortWorkerJob(_:)),
                                    subtitle: "Stops this runner without pausing yieldd",
-                                   object: AbortJobTarget(worker: worker.id, runner: runner), enabled: !model.changing))
+                                   object: WorkerTarget(worker: worker.id, runner: runner), enabled: !model.changing))
         }
         let copyText = [worker.id, subtitle, worker.runner, worker.githubRunURL?.absoluteString, contact,
                         worker.slotFault, worker.quotaWarning, worker.lastInterruption?.summary, worker.lastInterruption?.runURL?.absoluteString]
             .compactMap { $0 }.joined(separator: "\n")
         details.append(command("Copy Runner Details", #selector(copyText(_:)), object: copyText))
 
-        let row = submenuItem(several ? "\(platformName) · Slot \(worker.slot + 1)" : platformName, subtitle: subtitle, items: details)
+        let row = submenuItem(several ? "\(platformName) · Slot \(worker.slot + 1)" : platformName, id: worker.id,
+                              subtitle: subtitle, items: details)
+        if let runner = worker.runner { row.representedObject = WorkerTarget(worker: worker.id, runner: runner) }
         row.setAccessibilityLabel([row.title, row.subtitle].compactMap { $0 }.joined(separator: ", "))
         return row
     }
@@ -355,7 +460,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                  subtitle: "Pause new jobs and stop \(stoppable.count) active runner(s)", enabled: !model.changing))
         }
         if !manual {
-            menu.addItem(submenuItem("Pause Temporarily", items: [
+            menu.addItem(submenuItem("Pause Temporarily", id: "timed-pause", items: [
                 control("For 30 Minutes", AgentControlRequest(action: "pause", durationSeconds: 30 * 60)),
                 control("For 1 Hour", AgentControlRequest(action: "pause", durationSeconds: 60 * 60)),
             ]))
@@ -376,7 +481,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             for worker in finishing where worker.canStop {
                 guard let runner = worker.runner else { continue }
                 meetingItems.append(command("Stop Runner on " + worker.id, #selector(abortWorkerJob(_:)),
-                                            object: AbortJobTarget(worker: worker.id, runner: runner), enabled: !model.changing))
+                                            object: WorkerTarget(worker: worker.id, runner: runner), enabled: !model.changing))
             }
             meetingItems.append(control("Turn Off Meeting Mode", AgentControlRequest(action: "meeting-mode", enabled: false)))
         } else {
@@ -386,7 +491,8 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 control("Enable for 1 Hour", AgentControlRequest(action: "meeting-mode", durationSeconds: 60 * 60, enabled: true)),
             ]
         }
-        menu.addItem(submenuItem(inMeeting ? "Meeting Mode (On)" : "Meeting Mode", subtitle: meetingSubtitle, items: meetingItems))
+        menu.addItem(submenuItem(inMeeting ? "Meeting Mode (On)" : "Meeting Mode", id: "meeting-mode",
+                                 subtitle: meetingSubtitle, items: meetingItems))
     }
 
     @discardableResult
@@ -429,7 +535,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc private func abortWorkerJob(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? AbortJobTarget,
+        guard let target = item.representedObject as? WorkerTarget,
               let worker = model.snapshot?.workers.first(where: { $0.id == target.worker && $0.runner == target.runner }),
               worker.canStop, confirmStop("Stop this runner?", workers: [worker]) else { return }
         sendRequest(AgentControlRequest(action: "abort-job", worker: target.worker, runner: target.runner))

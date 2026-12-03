@@ -37,11 +37,11 @@ struct StorageStatusCommand: ParsableCommand {
     }
 }
 
-func configureRunnerStorage(volume: URL, leaseStore: RunnerLeaseStore, executor: any ProcessExecuting = ProcessExecutor()) throws -> RunnerStorage {
+func configureRunnerStorage(volume: URL, leaseStore: RunnerLeaseStore) throws -> RunnerStorage {
     guard try leaseStore.pendingMachineTest() == nil, !ConnectedRunnerStore.hasRecovery(in: leaseStore.directory) else {
         throw RunnerStorageError.outstandingRecovery
     }
-    let url = volume.standardizedFileURL, info = try APFSQuotaVolume.read(at: url, using: executor)
+    let url = volume.standardizedFileURL, info = try APFSQuotaVolume.read(at: url)
     let storage = RunnerStorage(volumePath: url.path, volumeUUID: info.uuid)
     try storage.validate(info, stateDirectory: leaseStore.directory)
     if let existing = try RunnerStorage.load(in: leaseStore.directory), existing != storage { throw RunnerStorageError.alreadyConfigured }

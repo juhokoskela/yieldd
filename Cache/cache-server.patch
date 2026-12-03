@@ -1,3 +1,16 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0648cf2..aad85ee 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23,7 +23,7 @@ prometheus = { version = "0.14", default-features = false, features = ["process"
+ pbjson = "0.9"
+ prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+ reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+-rustix = { version = "1", default-features = false, features = ["fs", "std"] }
++rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
+ sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+ sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+ serde = { version = "1", features = ["derive"] }
 diff --git a/src/http.rs b/src/http.rs
 index e671dc0..50ff7ed 100644
 --- a/src/http.rs
@@ -40,7 +53,7 @@ index e671dc0..50ff7ed 100644
      async fn accept(&mut self) -> (Self::Io, Self::Addr) {
          let (stream, address) = Listener::accept(&mut self.listener).await;
 diff --git a/src/main.rs b/src/main.rs
-index 3b57986..f55d83b 100644
+index 3b57986..75ab760 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -12,6 +12,9 @@ mod storage;
@@ -61,7 +74,7 @@ index 3b57986..f55d83b 100644
          verifier: Arc::new(TokenVerifier::new(&config)?),
          metrics: Arc::new(Metrics::new()?),
          cleanup: Arc::new(Cleanup::new(Arc::clone(&storage), &config)),
-@@ -92,9 +96,14 @@ async fn shutdown_signal() {
+@@ -92,9 +96,26 @@ async fn shutdown_signal() {
  async fn serve(config: Config) -> Result<()> {
      tracing::info!("🚀 Starting GitHub Actions Cache Server ({})", version());
      let (host, port) = (config.host.clone(), config.port);
@@ -72,12 +85,24 @@ index 3b57986..f55d83b 100644
      let state = build_state(config, adapter).await?;
 +    if let Some(socket) = socket {
 +        let listener = tokio::net::UnixListener::bind(std::path::Path::new(&socket))?;
++        #[cfg(target_os = "macos")]
++        {
++            use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
++
++            // Darwin defaults to 8 KiB. Accepted streams inherit the listener's buffer.
++            const MIN_SEND_BUFFER: usize = 256 * 1024;
++            if socket_send_buffer_size(&listener).is_ok_and(|size| size < MIN_SEND_BUFFER)
++                && let Err(error) = set_socket_send_buffer_size(&listener, MIN_SEND_BUFFER)
++            {
++                tracing::debug!(%error, "could not enlarge the archive socket send buffer");
++            }
++        }
 +        return serve_requests(listener, state).await;
 +    }
      let listener = match host {
          Some(host) => TcpListener::bind((host.as_str(), port)).await?,
          None => match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
-@@ -106,9 +115,17 @@ async fn serve(config: Config) -> Result<()> {
+@@ -106,9 +127,17 @@ async fn serve(config: Config) -> Result<()> {
              }
          },
      };
@@ -274,10 +299,28 @@ index e2e2fcf..265e931 100644
          repo_id: "1".to_owned(),
      };
 diff --git a/src/tests/cache_protocol.rs b/src/tests/cache_protocol.rs
-index facb97e..ff4d834 100644
+index facb97e..f1ac762 100644
 --- a/src/tests/cache_protocol.rs
 +++ b/src/tests/cache_protocol.rs
-@@ -302,6 +302,7 @@ async fn counts_uploads_hits_misses_and_stored_bytes() {
+@@ -84,13 +84,16 @@ async fn dangling_entries_are_misses_after_storage_is_wiped() {
+ #[tokio::test]
+ async fn rejects_oversized_requests_before_reading_them() {
+     let server = TestServer::start().await;
++    let body = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();
+     let response = reqwest::Client::new()
+         .post(format!(
+             "{}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+             server.url
+         ))
+         .header("content-type", "application/json")
+-        .body(vec![b' '; 3 * 1024 * 1024])
++        .header("content-length", 3 * 1024 * 1024)
++        .body(reqwest::Body::wrap_stream(body))
++        .timeout(std::time::Duration::from_secs(5))
+         .send()
+         .await
+         .unwrap();
+@@ -302,6 +305,7 @@ async fn counts_uploads_hits_misses_and_stored_bytes() {
          "prometheus text format"
      );
      let metrics = response.text().await.unwrap();
@@ -286,7 +329,7 @@ index facb97e..ff4d834 100644
          metrics.contains("process_start_time_seconds"),
          "process metrics are wired up"
 diff --git a/src/storage.rs b/src/storage.rs
-index 13862d9..dc9567a 100644
+index 13862d9..019b074 100644
 --- a/src/storage.rs
 +++ b/src/storage.rs
 @@ -6,10 +6,10 @@ mod leases;
@@ -486,7 +529,7 @@ index 13862d9..dc9567a 100644
              created_at: Set(now_ms()),
              key: Set(identity.key.clone()),
              version: Set(identity.version.clone()),
-@@ -673,39 +737,71 @@ impl Storage {
+@@ -673,61 +737,113 @@ impl Storage {
              capability_hash: Set(Some(capability_hash(&capability))),
              ..Default::default()
          })
@@ -549,14 +592,14 @@ index 13862d9..dc9567a 100644
              .await?;
 -        let Some(upload) = upload else {
 +        let Some(id) = id else {
-+            return Ok(None);
-+        };
+             return Ok(None);
+         };
 +        // Finish after any streaming parts. A prior finalizer or cleanup may have
 +        // removed this reservation while we waited for exclusive ownership.
 +        let _finishing = self.upload_lock(id).write_owned().await;
 +        let Some(upload) = uploads::Entity::find_by_id(id).one(&self.db.reads).await? else {
-             return Ok(None);
-         };
++            return Ok(None);
++        };
 +        if upload.folder_name != identity.upload_folder(id) {
 +            return Ok(None);
 +        }
@@ -573,9 +616,20 @@ index 13862d9..dc9567a 100644
              let reason = format!(
                  "Not all parts have been uploaded (only {} of {} parts uploaded)",
                  upload.finished_part_upload_count, upload.started_part_upload_count
-@@ -717,17 +813,34 @@ impl Storage {
-             .list_folder(&parts_folder(&upload.folder_name))
-             .await?;
+             );
+             return Err(self.abandon_upload(&upload, reason).await);
+         }
+-        let parts = self
+-            .adapter
+-            .list_folder(&parts_folder(&upload.folder_name))
+-            .await?;
++        let folder = parts_folder(&upload.folder_name);
++        if let Adapter::Filesystem(filesystem) = self.adapter.as_ref() {
++            // The finalizer owns the upload lock. Retried blocks can leave unpublished
++            // bytes from the previous helper, which must not enter the published store.
++            filesystem.discard_unfinished_parts(&folder).await?;
++        }
++        let parts = self.adapter.list_folder(&folder).await?;
          let part_count = i32::try_from(parts.len()).unwrap_or(i32::MAX);
 -        if part_count != upload.finished_part_upload_count {
 -            let reason = format!(
@@ -615,7 +669,7 @@ index 13862d9..dc9567a 100644
          let location = StorageLocation {
              id: uuid::Uuid::new_v4().to_string(),
              folder_name: upload.folder_name.clone(),
-@@ -741,7 +854,7 @@ impl Storage {
+@@ -741,7 +857,7 @@ impl Storage {
 
          self.promote_upload(identity, &upload, &location).await?;
 
@@ -624,7 +678,7 @@ index 13862d9..dc9567a 100644
              tracing::warn!(%error, "Capacity-based Eviction failed after upload completion");
          }
          if self.config.eager_merge && whole_object(&location).is_none() {
-@@ -768,45 +881,33 @@ impl Storage {
+@@ -768,45 +884,33 @@ impl Storage {
          storage_locations::Entity::insert(location.clone().into_active_model())
              .exec_without_returning(&tx)
              .await?;
@@ -688,7 +742,7 @@ index 13862d9..dc9567a 100644
          let filesystem_usage = match self.config.cache_max_size_bytes {
              Some(_) => None,
              None => self.adapter.filesystem_usage().transpose()?,
-@@ -851,13 +952,19 @@ impl Storage {
+@@ -851,13 +955,19 @@ impl Storage {
              if usage <= target {
                  break;
              }
@@ -711,7 +765,7 @@ index 13862d9..dc9567a 100644
              usage = match filesystem_usage.and_then(|_| self.adapter.filesystem_usage()) {
                  Some(current) => current?.used_bytes,
                  None => usage.saturating_sub(
-@@ -929,8 +1036,12 @@ impl Storage {
+@@ -929,8 +1039,12 @@ impl Storage {
          location: &StorageLocation,
          range: Option<RangeRequest>,
      ) -> Result<DownloadStream, ReadError> {
@@ -726,7 +780,7 @@ index 13862d9..dc9567a 100644
              return self.download_location(location, range).await;
          }
          self.part_sizes(location).await?;
-@@ -1105,6 +1216,25 @@ impl Storage {
+@@ -1105,6 +1219,25 @@ impl Storage {
                  whole_object(&location),
                  self.adapter.as_ref(),
              ) else {
@@ -753,7 +807,7 @@ index 13862d9..dc9567a 100644
                      download_url: default_url,
                      entry,
 diff --git a/src/storage/filesystem.rs b/src/storage/filesystem.rs
-index f7fb624..92f3fdf 100644
+index f7fb624..9785a6d 100644
 --- a/src/storage/filesystem.rs
 +++ b/src/storage/filesystem.rs
 @@ -3,7 +3,8 @@
@@ -766,7 +820,12 @@ index f7fb624..92f3fdf 100644
 
  use futures_util::{StreamExt as _, TryStreamExt as _};
  use tokio::fs;
-@@ -22,6 +23,51 @@ const READ_CHUNK_BYTES: usize = 256 * 1024;
+@@ -18,10 +19,56 @@ use crate::error::{Failure, Result};
+
+ /// Each read is a hop to a blocking thread; larger reads make fewer of them.
+ const READ_CHUNK_BYTES: usize = 256 * 1024;
++const STAGING: &str = ".staging";
+
  #[derive(Debug)]
  pub(crate) struct FilesystemAdapter {
      root: PathBuf,
@@ -818,7 +877,7 @@ index f7fb624..92f3fdf 100644
  }
 
  fn is_not_found(error: &io::Error) -> bool {
-@@ -50,7 +96,14 @@ impl FilesystemAdapter {
+@@ -50,7 +97,14 @@ impl FilesystemAdapter {
      pub(crate) async fn new(root: &Path) -> Result<Self> {
          let root = std::path::absolute(root)?;
          fs::create_dir_all(&root).await?;
@@ -834,17 +893,33 @@ index f7fb624..92f3fdf 100644
      }
 
      /// Resolves an object name below the root, rejecting names that escape it.
-@@ -147,9 +200,22 @@ impl FilesystemAdapter {
-         // stay perpetually fresh and never age out.
-         let temp = self.safe_path(&format!("tmp-{}", uuid::Uuid::new_v4()))?;
+@@ -141,20 +195,34 @@ impl FilesystemAdapter {
+
+     pub(crate) async fn upload_stream(&self, name: &str, mut stream: ByteStream) -> Result<()> {
+         let path = self.safe_path(name)?;
+-        // Write to a top-level temp entry and rename for atomic visibility. Temp entries orphaned
+-        // by a crash are unauthorized top-level storage, so orphaned storage cleanup reclaims them
+-        // after the grace period. Each upload gets its own entry; a shared temp directory would
+-        // stay perpetually fresh and never age out.
+-        let temp = self.safe_path(&format!("tmp-{}", uuid::Uuid::new_v4()))?;
++        let parent = path
++            .parent()
++            .filter(|parent| parent.starts_with(&self.root))
++            .ok_or_else(|| Failure::msg("invalid object name"))?;
++        // Expiring an interrupted upload also reclaims its unpublished writes.
++        let staging = parent.join(STAGING);
++        let temp = staging.join(uuid::Uuid::new_v4().to_string());
          let written: Result<()> = async {
+-            let mut file = fs::File::create(&temp).await?;
+-            while let Some(chunk) = stream.try_next().await? {
 +            // Charge a window rather than a statvfs call for every network frame.
 +            // Flush before releasing the claim: Tokio can buffer a pending file write.
 +            const WINDOW: u64 = 1 << 20;
 +            let mut claim = Some(reserve(&self.root, &self.writing, WINDOW)?);
 +            let mut remaining = WINDOW;
-             let mut file = fs::File::create(&temp).await?;
--            while let Some(chunk) = stream.try_next().await? {
++            fs::create_dir_all(&staging).await?;
++            let file = fs::File::create(&temp).await?;
++            let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
 +            while let Some(chunk) = next_upload_chunk(&mut stream, Duration::from_secs(60)).await? {
 +                let length = chunk.len() as u64;
 +                if length > remaining {
@@ -857,7 +932,24 @@ index f7fb624..92f3fdf 100644
 +                remaining -= length;
              }
              file.flush().await?;
-             if let Some(parent) = path.parent() {
+-            if let Some(parent) = path.parent() {
+-                fs::create_dir_all(parent).await?;
+-            }
+             fs::rename(&temp, &path).await?;
+             Ok(())
+         }
+@@ -165,6 +233,11 @@ impl FilesystemAdapter {
+         written
+     }
+
++    pub(super) async fn discard_unfinished_parts(&self, parts: &str) -> Result<()> {
++        self.delete_folder(&format!("{parts}/{STAGING}")).await?;
++        Ok(())
++    }
++
+     /// Writes the concatenation of `parts` to `name`, atomically like an upload. The kernel
+     /// copies the bytes (`copy_file_range`), so they never pass through this process.
+     #[expect(
 diff --git a/src/storage/filesystem/tests.rs b/src/storage/filesystem/tests.rs
 index f2265a4..ddf434a 100644
 --- a/src/storage/filesystem/tests.rs
@@ -1496,10 +1588,10 @@ index 628098b..49754a9 100644
          .unwrap()
          .unwrap();
 diff --git a/src/tests/reservations.rs b/src/tests/reservations.rs
-index f78d74c..02245fa 100644
+index f78d74c..8e57302 100644
 --- a/src/tests/reservations.rs
 +++ b/src/tests/reservations.rs
-@@ -345,3 +345,137 @@ async fn matches_scopes_then_keys_then_exact_before_prefix() {
+@@ -345,3 +345,189 @@ async fn matches_scopes_then_keys_then_exact_before_prefix() {
          "no candidate matches"
      );
  }
@@ -1636,6 +1728,58 @@ index f78d74c..02245fa 100644
 +            assert!(matched(storage, &[key]).await.is_none());
 +        }
 +    }
++}
++
++#[tokio::test]
++async fn retry_after_interrupted_part_publishes_only_completed_bytes() {
++    use axum::body::Bytes;
++    use futures_util::{StreamExt as _, stream};
++    if super::harness::storage_driver() != "filesystem" {
++        return;
++    }
++    let server = TestServer::start().await;
++    let storage = server.storage();
++    let entry = identity("interrupted");
++    let CreatedUpload::Created { upload, .. } = storage.create_upload(&entry).await.unwrap() else {
++        panic!("new upload");
++    };
++    let (sent, waiting) = tokio::sync::oneshot::channel();
++    let body = stream::once(async { Ok(Bytes::from(vec![0; 1 << 20])) })
++        .chain(stream::once(async {
++            sent.send(()).unwrap();
++            std::future::pending().await
++        }))
++        .boxed();
++    tokio::select! {
++        result = storage.upload_part(&upload, 0, body, None) => panic!("unexpected completion: {result:?}"),
++        result = waiting => result.unwrap(),
++    }
++
++    assert!(
++        storage
++            .upload_part(&upload, 0, byte_stream("retry"), Some(5))
++            .await
++            .unwrap()
++    );
++    assert!(
++        storage
++            .complete_upload(&entry, Some(5))
++            .await
++            .unwrap()
++            .is_some()
++    );
++    let folders = server.adapter().list_storage_folders().await.unwrap();
++    assert_eq!(folders.len(), 1);
++    assert_eq!((folders[0].object_count, folders[0].bytes), (1, 5));
++    let location = matched(storage, &["interrupted"])
++        .await
++        .unwrap()
++        .location_id;
++    let result = storage.download(&location, None).await.unwrap().unwrap();
++    assert_eq!(
++        super::harness::read_all(result.stream).await.unwrap(),
++        b"retry"
++    );
 +}
 diff --git a/src/storage/leases.rs b/src/storage/leases.rs
 index f6355e3..acfd04f 100644

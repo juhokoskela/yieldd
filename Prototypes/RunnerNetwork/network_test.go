@@ -223,6 +223,38 @@ func TestGuestUDPToPrivateDestinationIsDenied(t *testing.T) {
 	}
 }
 
+func TestGuestUDPForwardsEmptyDatagrams(t *testing.T) {
+	if runInRelayProcess(t) {
+		return
+	}
+	origin, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	noErr(t, err)
+	defer origin.Close()
+	s, _ := testNetwork(t, func(network, _ string) (net.Conn, error) {
+		return net.Dial(network, origin.LocalAddr().String())
+	})
+	guest, err := gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 443}, ipv4.ProtocolNumber)
+	noErr(t, err)
+	defer guest.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	noErr(t, origin.SetDeadline(deadline))
+	noErr(t, guest.SetDeadline(deadline))
+
+	var buf [32]byte
+	for _, payload := range []string{"before", "", "after"} {
+		_, err := guest.Write([]byte(payload))
+		noErr(t, err)
+		n, peer, err := origin.ReadFromUDP(buf[:])
+		noErr(t, err)
+		req(t, string(buf[:n]) == payload, "wrong datagram at origin", string(buf[:n]))
+		_, err = origin.WriteToUDP(buf[:n], peer)
+		noErr(t, err)
+		n, err = guest.Read(buf[:])
+		noErr(t, err)
+		req(t, string(buf[:n]) == payload, "wrong datagram at guest", string(buf[:n]))
+	}
+}
+
 func TestPublicHTTPS(t *testing.T) {
 	if os.Getenv("YIELDD_NETWORK_LIVE") != "1" {
 		t.Skip("set YIELDD_NETWORK_LIVE=1 for public HTTPS over the packet relay")

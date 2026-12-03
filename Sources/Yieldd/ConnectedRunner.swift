@@ -29,7 +29,10 @@ final class ConnectedRunner {
         try lease.requireRecoveryIdentity(server: server, deviceID: deviceID)
         try withConnectedRunnerActivity(lease.offer.runner) {
             let id = RunnerID(value: lease.offer.runner)
-            if absent != id { try backend.destroy(id, guestRemoved: releaseCapacity); absent = id }
+            if absent != id {
+                try destroyGuest(id, releaseCapacity: releaseCapacity)
+                absent = id
+            }
             else { releaseCapacity() }
             try acknowledgeConnectedRunner(lease.offer, complete: complete)
             try store.clear()
@@ -71,9 +74,12 @@ final class ConnectedRunner {
                         self.stateChanged(state)
                     }, currentTime: currentTime).run(id: id, pickupTimeout: 5 * 60)
             } catch {
-                let op: any Error = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error
-                failure = authorization.failure ?? op
-                if !jobStarted { preStartFailed(failure!) }
+                let cause: any Error
+                if let interruption = authorization.failure { cause = interruption }
+                else if case let ProcessExecutionError.cancelled(_, _, coordinator as ConnectedRunnerError) = error { cause = coordinator }
+                else { cause = jobStarted ? (ConnectedAssignmentFailure(error) ?? error) : error }
+                failure = cause
+                if !jobStarted { preStartFailed(cause) }
             }
             let graceful = (failure as? ConnectedExecutionError) == .reclaimed
                 || (failure as? ConnectedExecutionError) == .operatorAborted || (failure.map(isCancellation) ?? false)
@@ -85,17 +91,24 @@ final class ConnectedRunner {
             }
             if machineMayExist {
                 if graceful { backend.gracefulStopRunner(id) }
-                try cleanUp(step: .machine, after: failure) { try backend.destroy(id, guestRemoved: releaseCapacity) }
+                try cleanUp(step: .machine, after: failure) { try destroyGuest(id, releaseCapacity: releaseCapacity) }
             } else {
                 releaseCapacity()
+                stateChanged(.capacityReleased(id))
             }
             absent = id; releaseOnExit = false
-            stateChanged(.capacityReleased(id))
             try cleanUp(step: .githubRunner, after: failure) { try acknowledgeConnectedRunner(offer, complete: complete) }
             try cleanUp(step: .leaseRecord, after: failure) { try store.clear() }
             absent = nil
             stateChanged(.cleanupCompleted(id))
             if let failure, !isContainedConnectedFailure(failure) { throw failure }
+        }
+    }
+
+    private func destroyGuest(_ id: RunnerID, releaseCapacity: () -> Void) throws {
+        try backend.destroy(id) {
+            releaseCapacity()
+            stateChanged(.capacityReleased(id))
         }
     }
 

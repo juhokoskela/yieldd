@@ -178,6 +178,17 @@ func (c *coordinator) acceptDevice(ctx context.Context, request deviceRequest) (
 	return &deviceCredential{JIT: generated.EncodedJITConfig}, nil
 }
 
+type deviceRunMetadata struct {
+	WorkflowRunID int64 `json:"workflow_run_id,omitempty"`
+}
+
+func (l *lease) workflowRunIDForSlot(slot int) int64 {
+	if l == nil || l.Local == nil || l.Local.Slot != slot {
+		return 0
+	}
+	return l.Local.WorkflowRunID
+}
+
 type deviceAuthorization struct {
 	Continue      bool  `json:"continue"`
 	WorkflowRunID int64 `json:"workflow_run_id,omitempty"`
@@ -189,10 +200,7 @@ func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*
 	}
 	a := c.assigned(request.Runner)
 	l := a.lease
-	var runID int64
-	if l != nil && l.Local != nil {
-		runID = l.Local.WorkflowRunID
-	}
+	runID := l.workflowRunIDForSlot(request.Slot)
 	if l == nil || l.CleanupIntent || l.Local == nil || l.Local.Slot != request.Slot || l.Local.Phase != localIssued || l.Local.JobCompleted || l.Local.Fenced {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}

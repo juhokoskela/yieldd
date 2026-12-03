@@ -27,9 +27,6 @@ struct MacOSGuestSSH {
         guard hostsMode & 0o022 == 0 else { throw MacOSGuestSSHError.insecureKnownHosts(path: hostsURL.path, permissions: hostsMode) }
     }
 
-    func checkTransport(timeout: TimeInterval) throws { try run("/usr/bin/true", timeout: timeout) }
-    func validateGuest(timeout: TimeInterval) throws { try run("/Users/runner/bin/yieldd-runner-control ready", timeout: timeout) }
-
     @discardableResult func execute(_ arguments: [String], standardInput: Data? = nil, timeout: TimeInterval?,
                                     outputCapture: ProcessOutputCapture, cancellable: Bool = true) throws -> ProcessResult {
         guard let first = arguments.first, !first.isEmpty else { throw RunnerBackendError.emptyCommand }
@@ -76,62 +73,43 @@ struct MacOSGuestSSH {
     }
 }
 
-struct MacOSGuestConnection {
-    static let readinessTimeout: TimeInterval = 60
-    static let retryDelay: TimeInterval = 0.5
-    static let sshAttemptTimeout: TimeInterval = 5
+extension MacOSGuestSSH {
+    private static let readinessTimeout: TimeInterval = 60
+    private static let retryDelay: TimeInterval = 0.5
+    private static let sshAttemptTimeout: TimeInterval = 5
+    // A NUL from the guest shell distinguishes a stalled GUI check from a stalled SSH handshake.
+    private static let readinessCommand = #"printf '\000'; /Users/runner/bin/yieldd-runner-control ready"#
 
-    private let checkTransport: (TimeInterval) throws -> Void
-    private let validateGuest: (TimeInterval) throws -> Void
-    private let currentTime: () -> TimeInterval
-
-    init(ssh: MacOSGuestSSH, currentTime: @escaping () -> TimeInterval = { continuousMonotonicSeconds() }) {
-        self.init(currentTime: currentTime, checkTransport: ssh.checkTransport, validateGuest: ssh.validateGuest)
-    }
-
-    init(currentTime: @escaping () -> TimeInterval,
-         checkTransport: @escaping (TimeInterval) throws -> Void,
-         validateGuest: @escaping (TimeInterval) throws -> Void) {
-        self.currentTime = currentTime; self.checkTransport = checkTransport; self.validateGuest = validateGuest
-    }
-
-    func waitUntilReady(timeout: TimeInterval = Self.readinessTimeout, checkCancellation: () throws -> Void = {},
+    func waitUntilReady(timeout: TimeInterval = Self.readinessTimeout, currentTime: () -> TimeInterval = continuousMonotonicSeconds,
+                        checkCancellation: () throws -> Void = {},
                         wait: (TimeInterval) throws -> Void = Thread.sleep(forTimeInterval:)) throws {
         precondition(timeout.isFinite && timeout > 0)
         let deadline = currentTime() + timeout
-        try waitForSSH(deadline: deadline, attempt: checkTransport, shouldRetry: Self.isRetryableTransportFailure,
-                       timeoutError: MacOSGuestConnectionError.transportTimedOut, checkCancellation: checkCancellation, wait: wait)
-        try waitForSSH(deadline: deadline, attempt: validateGuest, shouldRetry: { error in
-            if case let .nonZeroExit(_, res) = error, res.terminationStatus == 1 { return true }
-            return Self.isRetryableTransportFailure(error)
-        }, timeoutError: MacOSGuestConnectionError.guestReadinessTimedOut, checkCancellation: checkCancellation, wait: wait)
-    }
-
-    private func waitForSSH(deadline: TimeInterval, attempt: (TimeInterval) throws -> Void,
-                            shouldRetry: (ProcessExecutionError) -> Bool,
-                            timeoutError: (ProcessExecutionError?) -> MacOSGuestConnectionError,
-                            checkCancellation: () throws -> Void, wait: (TimeInterval) throws -> Void) throws {
         var lastError: ProcessExecutionError?, readinessError: ProcessExecutionError?
         while true {
             try checkCancellation()
             let remaining = deadline - currentTime()
-            guard remaining > 0 else { throw timeoutError(readinessError ?? lastError) }
-            do { try attempt(min(Self.sshAttemptTimeout, remaining)); return }
-            catch let error as ProcessExecutionError {
-                guard shouldRetry(error) else { throw error }
+            guard remaining > 0 else {
+                if let readinessError { throw MacOSGuestConnectionError.guestReadinessTimedOut(lastError: readinessError) }
+                throw MacOSGuestConnectionError.transportTimedOut(lastError: lastError)
+            }
+            do {
+                try run(Self.readinessCommand, timeout: min(Self.sshAttemptTimeout, remaining))
+                return
+            } catch let error as ProcessExecutionError {
+                switch error {
+                case let .timedOut(_, result):
+                    if result.stdout.contains(0), readinessError == nil { readinessError = error }
+                case let .nonZeroExit(_, result) where result.terminationStatus == 1 && result.stdout.contains(0):
+                    readinessError = error
+                case let .nonZeroExit(_, result) where result.terminationStatus == 255:
+                    break
+                default: throw error
+                }
                 lastError = error
-                if case let .nonZeroExit(_, res) = error, res.terminationStatus == 1 { readinessError = error }
             }
             let after = deadline - currentTime()
             if after > 0 { try wait(min(Self.retryDelay, after)) }
-        }
-    }
-
-    private static func isRetryableTransportFailure(_ error: ProcessExecutionError) -> Bool {
-        switch error {
-        case .timedOut: true
-        case let .nonZeroExit(_, res): res.terminationStatus == 255
-        default: false
         }
     }
 }

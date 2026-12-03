@@ -38,10 +38,10 @@ func connectedSwiftClientUsesGoRouterAcrossPlatformsAndWorkers() throws {
         }
     }
     #expect(active.count == 4)
-    for (c, o) in active { #expect(try c.renewWithMetadata(o, checkDeadline: {}).shouldContinue) }
+    for (c, o) in active { #expect(try c.renew(o, checkDeadline: {})) }
     try active[0].0.complete(active[0].1)
-    #expect(try !active[0].0.renewWithMetadata(active[0].1, checkDeadline: {}).shouldContinue)
-    for (c, o) in active.dropFirst() { #expect(try c.renewWithMetadata(o, checkDeadline: {}).shouldContinue); try c.complete(o) }
+    #expect(try !active[0].0.renew(active[0].1, checkDeadline: {}))
+    for (c, o) in active.dropFirst() { #expect(try c.renew(o, checkDeadline: {})); try c.complete(o) }
     try active[0].0.complete(active[0].1)
     let declined = try #require(try active[0].0.poll(stop: RunnerPoolStop()))
     try active[0].0.decline(declined)

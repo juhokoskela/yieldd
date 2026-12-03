@@ -33,7 +33,7 @@ func recoverConnectedPlatforms(
             let id = RunnerID(value: lease.offer.runner)
             try withConnectedRunnerActivity(id.value) {
                 switch store.platform {
-                case .macOS: try removeMacOSRunnerFiles(id, in: directory, executor: executor, makeCloneStore: makeCloneStore)
+                case .macOS: try removeMacOSRunnerFiles(id, in: directory, makeCloneStore: makeCloneStore)
                 case .linux:
                     let reusing = linux != nil
                     do { try linuxBackend().destroy(id) }
@@ -42,6 +42,7 @@ func recoverConnectedPlatforms(
                     }
                 }
             }
+            control?.session(worker: store.platform.connectedWorkerID(slot: store.slot), state: .capacityReleased(id))
             staged.append((store, lease.offer))
         } catch is CancellationError { throw CancellationError() }
         catch { firstFailure = firstFailure ?? error; output.error(describeError(error)) }
@@ -53,6 +54,7 @@ func recoverConnectedPlatforms(
         let workerID = store.platform.connectedWorkerID(slot: store.slot)
         let client = confirmation == nil ? ConnectedHTTPClient(server: server, deviceID: deviceID, token: token,
             platform: store.platform, slot: store.slot, checkCancellation: stop.check, maximumExecutionDeadline: stop.executionDeadline,
+            onWorkflowRun: { control?.recordWorkflowRun(worker: workerID, runner: $0, runID: $1) },
             connectionChanged: { control?.connection(worker: workerID, state: $0, error: $1) }) : nil
         return (store, offer, client, workerID)
     }

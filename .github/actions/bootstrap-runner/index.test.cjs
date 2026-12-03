@@ -152,7 +152,7 @@ test('an already cancelled request never launches a process', () => {
     assert.throws(() => runProcess('/nonexistent-yieldd-test', [], { env: {}, signal: controller.signal }), err => err === reason);
 });
 
-async function fakeListener(t, statuses) {
+async function fakeListener(t, statuses, { startJob = false } = {}) {
     const runner = await tmp(t, 'yieldd-bootstrap-test-', d => rm(d, { recursive: true, force: true }));
     await mkdir(join(runner, 'bin'));
     await writeFile(join(runner, 'bin/Runner.Listener'), `#!${process.execPath}
@@ -162,6 +162,7 @@ async function fakeListener(t, statuses) {
         const attempts = fs.existsSync('attempts') ? JSON.parse(fs.readFileSync('attempts', 'utf8')) : [];
         attempts.push(Date.now());
         fs.writeFileSync('attempts', JSON.stringify(attempts));
+        if (${startJob} && attempts.length === 1) require('node:child_process').execFileSync(process.env.ACTIONS_RUNNER_HOOK_JOB_STARTED);
         process.exit(${JSON.stringify(statuses)}[attempts.length - 1] ?? 7);
     `, { mode: 0o700 });
     return {
@@ -176,6 +177,12 @@ test('listener retries status 2 after five seconds using the same runner directo
     const started = await attempts();
     assert.equal(started.length, 2);
     assert.ok(started[1] - started[0] >= 5000);
+});
+
+test('listener preserves status 2 after picking up its one job', async t => {
+    const { runner, options, attempts } = await fakeListener(t, [2, 0], { startJob: true });
+    await assert.rejects(runListener(runner, { ...options, signal: AbortSignal.timeout(15000) }), { exitCode: 2 });
+    assert.equal((await attempts()).length, 1);
 });
 
 test('listener terminal failures do not retry', async t => {

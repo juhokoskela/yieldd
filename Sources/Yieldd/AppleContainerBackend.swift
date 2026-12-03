@@ -33,7 +33,7 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
         self.network = try network ?? RunnerNetwork(stateDirectory: stateDirectory, platform: .linux)
         self.checkCancellation = checkCancellation; self.maximumExecutionDeadline = maximumExecutionDeadline
         self.loadStorage = loadStorage ?? {
-            let storage = try RunnerStorage.validated(in: stateDirectory, executor: executor)
+            let storage = try RunnerStorage.validated(in: stateDirectory)
             try storage.validateContainer(containerExecutable: containerURL, executor: executor)
             return storage
         }
@@ -179,7 +179,7 @@ struct AppleContainerSystem {
     var loadStorage: (() throws -> RunnerStorage)?
 
     func start() throws {
-        let storage = try (loadStorage ?? { try RunnerStorage.validated(in: stateDirectory, executor: executor) })()
+        let storage = try (loadStorage ?? { try RunnerStorage.validated(in: stateDirectory) })()
         try storage.validatePath(storage.containerURL)
         try executor.run(
             containerURL,
@@ -202,15 +202,21 @@ struct DockerReadiness {
     }
 
     func wait(probe: () throws -> Void) throws {
-        var lastError: (any Error)?
         for attempt in 1...attempts {
             try checkCancellation()
-            do { try probe(); return }
-            catch let error as ProcessExecutionError { if case .launchFailed = error { throw error }; lastError = error }
-            catch { lastError = error }
-            try checkCancellation()
-            if attempt < attempts { try wait(retryDelay) }
+            do {
+                try probe()
+                return
+            } catch let error as ProcessExecutionError {
+                switch error {
+                case .nonZeroExit, .timedOut:
+                    try checkCancellation()
+                    guard attempt < attempts else { throw error }
+                    try wait(retryDelay)
+                default:
+                    throw error
+                }
+            }
         }
-        throw lastError!
     }
 }

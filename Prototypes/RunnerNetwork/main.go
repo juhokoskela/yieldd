@@ -53,41 +53,39 @@ func runOwnedRelay(ctx context.Context, socket string, owner *os.File, ready, di
 	if err := identity.validate(); err != nil {
 		return err
 	}
-	descriptor := int(owner.Fd())
-	if err := unix.SetNonblock(descriptor, true); err != nil {
-		return fmt.Errorf("prepare relay lifetime pipe: %w", err)
+	ownerFD := int32(owner.Fd())
+	if ownerFD < 0 {
+		return fmt.Errorf("prepare relay lifetime pipe: %w", unix.EBADF)
 	}
+	defer owner.Close()
+	shutdownReader, shutdownWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("create relay shutdown pipe: %w", err)
+	}
+	defer shutdownReader.Close()
 	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 	ownerDone := make(chan struct{})
 	go func() {
 		defer close(ownerDone)
 		defer stop()
-		var command [1]byte
-		descriptors := []unix.PollFd{{Fd: int32(descriptor), Events: unix.POLLIN}}
-		for ctx.Err() == nil {
-			_, err := unix.Poll(descriptors, 100)
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			if err != nil {
-				return
-			}
-			if descriptors[0].Revents != 0 {
-				_, err := unix.Read(descriptor, command[:])
-				if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-					continue
-				}
+		// Data, EOF, or an error revokes ownership. Closing shutdownWriter
+		// also wakes the poll when serve returns with the owner still alive.
+		descriptors := []unix.PollFd{
+			{Fd: ownerFD, Events: unix.POLLIN},
+			{Fd: int32(shutdownReader.Fd()), Events: unix.POLLIN},
+		}
+		for {
+			if _, err := unix.Poll(descriptors, -1); !errors.Is(err, unix.EINTR) {
 				return
 			}
 		}
 	}()
-	defer func() { stop(); <-ownerDone; owner.Close() }()
+	defer func() { shutdownWriter.Close(); <-ownerDone }()
 	counts := &denialCounters{identity: identity, reportedAt: time.Now()}
 	// Diagnostics belong to the helper process. Never join a reporter that may
 	// be blocked by its consumer; process exit also ends that goroutine.
 	go counts.report(ctx, diagnostics)
-	err := serve(ctx, socket, ready, counts, cacheSocket)
+	err = serve(ctx, socket, ready, counts, cacheSocket)
 	if err != nil && ctx.Err() == nil {
 		return err
 	}

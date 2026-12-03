@@ -22,7 +22,7 @@ struct Doctor {
          relayURL: URL = RunnerNetwork.bundledRelayURL, supportsAppleSilicon: @escaping () -> Bool = HostCapabilities.supportsAppleSilicon) {
         self.executor = executor; self.executableLocator = executableLocator; self.supportsAppleSilicon = supportsAppleSilicon
         self.stateDirectory = stateDirectory; self.relayURL = relayURL
-        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory, executor: executor) }
+        self.loadStorage = loadStorage ?? { try RunnerStorage.validated(in: stateDirectory) }
     }
 
     private func probe(_ name: String, passed: String = "available", _ body: () throws -> Void) -> DoctorCheck {
@@ -32,13 +32,18 @@ struct Doctor {
 
     func run(templateURL: URL? = nil) -> DoctorReport {
         var checks = [DoctorCheck(name: "Apple Silicon", status: supportsAppleSilicon() ? .passed("supported") : .failed("this host does not report Apple Silicon support"))]
-        checks += templateURL.map(macOSChecks) ?? containerChecks()
+        let validateStorage: (RunnerStorage) throws -> Void
+        if let templateURL {
+            checks += macOSChecks(templateURL: templateURL)
+            validateStorage = { try $0.validateMacOS(template: templateURL, clones: $0.clonesURL) }
+        } else {
+            let container = containerChecks()
+            checks += container.checks
+            validateStorage = container.validateStorage
+        }
         checks.append(probe("network relay") { try RunnerNetwork.requireRelay(at: relayURL) })
         checks.append(probe("Runner storage", passed: "quota-backed") {
-            if let storage = try loadStorage() {
-                if let templateURL { try storage.validateMacOS(template: templateURL, clones: storage.clonesURL) }
-                else { try storage.validateContainer(containerExecutable: executableLocator.locate("container"), executor: executor) }
-            }
+            if let storage = try loadStorage() { try validateStorage(storage) }
         })
         return DoctorReport(checks: checks)
     }
@@ -52,28 +57,31 @@ struct Doctor {
         ]
     }
 
-    private func containerChecks() -> [DoctorCheck] {
+    private func containerChecks() -> (checks: [DoctorCheck], validateStorage: (RunnerStorage) throws -> Void) {
         let containerURL: URL
         do { containerURL = try executableLocator.locate("container") }
         catch {
-            return [
+            return ([
                 DoctorCheck(name: "container executable", status: .failed(describeError(error))),
                 DoctorCheck(name: "container system", status: .skipped("container executable is unavailable")),
                 DoctorCheck(name: "container machine", status: .skipped("container executable is unavailable")),
-            ]
+            ], { _ in throw error })
         }
         var checks = [DoctorCheck(name: "container executable", status: .passed(containerURL.path))]
-        let systemCheck = probe("container system", passed: "reachable") { try executor.run(containerURL, ["system", "status", "--format", "json"]) }
+        let request = RunnerStorage.containerStatusRequest(containerURL)
+        let status = Result { try executor.execute(request) }
+        let systemCheck = probe("container system", passed: "reachable") { try status.get().requireSuccess(for: request) }
         checks.append(systemCheck)
         if case .failed = systemCheck.status {
             checks.append(DoctorCheck(name: "container machine", status: .skipped("container system is unreachable")))
-            return checks
+        } else {
+            checks.append(probe("container machine") {
+                try AppleContainerBackend.requireNetworkSupport(containerURL: containerURL, executor: executor)
+                try executor.run(containerURL, ["machine", "list", "--quiet"], timeout: AppleContainerBackend.inspectionTimeout,
+                                 outputCapture: .tail(maxBytes: 64 * 1_024))
+            })
         }
-        checks.append(probe("container machine") {
-            try AppleContainerBackend.requireNetworkSupport(containerURL: containerURL, executor: executor)
-            try executor.run(containerURL, ["machine", "list", "--quiet"])
-        })
-        return checks
+        return (checks, { try $0.validateContainer(readStatus: status.get) })
     }
 }
 

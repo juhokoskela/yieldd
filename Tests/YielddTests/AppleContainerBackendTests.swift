@@ -36,16 +36,21 @@ func createBuildsMachineWaitsForDockerAndConfiguresMemory() throws {
 
 @Test
 func createDockerReadinessRetryFailureLaunchErrorAndCancellation() throws {
-    let exec1 = RecordingProcessExecutor(outcomes: bootPrefix([.failure(TestFailure.dockerInfo), .success(processResult()), .success(processResult())]))
+    let unavailable = processResult(stderr: "Docker is starting", status: 1)
+    let exec1 = RecordingProcessExecutor(outcomes: bootPrefix([.success(unavailable), .success(processResult()), .success(processResult())]))
     var waits: [TimeInterval] = []
     try makeLinuxBackend(containerURL: containerURL, executor: exec1,
         dockerReadiness: DockerReadiness(attempts: 2, retryDelay: 0.25, wait: { waits.append($0) })).create(id: runnerID, memory: .full)
     #expect(waits == [0.25] && exec1.requests.filter { $0.arguments.suffix(2) == ["docker", "info"] }.count == 2)
     #expect(exec1.requests.last?.arguments.suffix(3) == ["yieldd-runner-control", "memory", "full"])
 
-    let exec2 = RecordingProcessExecutor(outcomes: bootPrefix([.failure(TestFailure.dockerInfo), .failure(TestFailure.cleanup)]))
+    let probe = ProcessRequest(executableURL: containerURL, arguments: ["machine", "run"], timeout: DockerReadiness.probeTimeout)
+    let exec2 = RecordingProcessExecutor(outcomes: bootPrefix([
+        .failure(ProcessExecutionError.timedOut(request: probe, result: processResult())), .success(unavailable),
+    ]))
     let b2 = try makeLinuxBackend(containerURL: containerURL, executor: exec2, dockerReadiness: DockerReadiness(attempts: 2, retryDelay: 0, wait: { _ in }))
-    #expect(throws: TestFailure.cleanup) { try b2.create(id: runnerID, memory: .full) }
+    let exhausted = try #require(#expect(throws: ProcessExecutionError.self) { try b2.create(id: runnerID, memory: .full) })
+    guard case .nonZeroExit(exec2.requests.last, unavailable) = exhausted else { Issue.record("Expected the last probe failure"); return }
     #expect(exec2.requests.filter { $0.arguments.suffix(2) == ["docker", "info"] }.count == 2 && !exec2.requests.contains { $0.arguments.contains("memory") })
 
     let launchReq = ProcessRequest(executableURL: containerURL, arguments: ["machine", "run"])
@@ -56,13 +61,30 @@ func createDockerReadinessRetryFailureLaunchErrorAndCancellation() throws {
     guard case .launchFailed(launchReq, _) = err else { Issue.record("Unexpected: \(err)"); return }
     #expect(waits.isEmpty && exec3.requests.count == 4)
 
-    let exec4 = RecordingProcessExecutor(outcomes: bootPrefix([.failure(TestFailure.dockerInfo)]))
+    let exec4 = RecordingProcessExecutor(outcomes: bootPrefix([.success(unavailable)]))
     var checks = 0
     let b4 = try makeLinuxBackend(containerURL: containerURL, executor: exec4, dockerReadiness: DockerReadiness(
         wait: { _ in Issue.record("Cancelled readiness must not wait") },
         checkCancellation: { checks += 1; if checks == 2 { throw SignalInterruption(signal: SIGINT) } }))
     #expect(throws: SignalInterruption(signal: SIGINT)) { try b4.create(id: runnerID, memory: .full) }
     #expect(exec4.requests.count == 4)
+}
+
+@Test
+func dockerStartupStopsRetryingWhenTheRelayExits() throws {
+    let relay = BackendRelay()
+    let executor = RecordingProcessExecutor(outcomes: bootPrefix([.success(processResult(status: 1))]))
+    var waits: [TimeInterval] = []
+    let readiness = DockerReadiness(wait: { delay in
+        waits.append(delay)
+        relay.failure = RunnerNetworkRelayError.exited(status: 7)
+    })
+    let backend = try makeLinuxBackend(containerURL: containerURL, executor: executor,
+        network: BackendNetwork(relay: relay), dockerReadiness: readiness)
+    let error = try #require(#expect(throws: RunnerNetworkRelayError.self) { try backend.create(id: runnerID, memory: .full) })
+    guard case .exited(7) = error else { Issue.record("Expected the relay exit status"); return }
+    #expect(waits == [1])
+    #expect(executor.requests.last?.arguments.suffix(2) == ["docker", "info"])
 }
 
 @Test

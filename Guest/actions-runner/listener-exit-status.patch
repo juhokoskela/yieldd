@@ -1,0 +1,78 @@
+--- a/run.sh
++++ b/run.sh
+@@ -13,3 +13,7 @@
++shouldRestart() {
++    [[ $1 == 3 || $1 == 4 || ( $1 == 2 && ! -f "$DIR/.yieldd-runner/job-started" ) ]]
++}
++
+ run() {
+     # run the helper process which keep the listener alive
+     while :;
+@@ -17,14 +21,11 @@
+         cp -f "$DIR"/run-helper.sh.template "$DIR"/run-helper.sh
+         "$DIR"/run-helper.sh $*
+         returnCode=$?
+-        if [[ $returnCode -eq 2 ]]; then
++        if shouldRestart "$returnCode"; then
+             echo "Restarting runner..."
+-        elif [[ "$ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE" == "1" && $returnCode -eq 7 ]]; then
++        else
+             echo "Exiting runner..."
+             exit "$returnCode"
+-        else
+-            echo "Exiting runner..."
+-            exit 0
+         fi
+     done
+ }
+@@ -43,7 +44,7 @@
+         PID=$!
+         wait $PID
+         returnCode=$?
+-        if [[ $returnCode -eq 2 ]]; then
++        if shouldRestart "$returnCode"; then
+             echo "Restarting runner..."
+         elif [[ "$ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE" == "1" && $returnCode -eq 7 ]]; then
+             echo "Exiting runner..."
+--- a/run-helper.sh.template
++++ b/run-helper.sh.template
+@@ -43,10 +43,12 @@
+     exit "$returnCode"
+ elif [[ $returnCode == 1 ]]; then
+     echo "Runner listener exit with terminated error, stop the service, no retry needed."
+-    exit 0
++    exit "$returnCode"
+ elif [[ $returnCode == 2 ]]; then
+-    echo "Runner listener exit with retryable error, re-launch runner in 5 seconds."
+-    "$DIR"/safe_sleep.sh 5
++    if [[ ! -f "$DIR/.yieldd-runner/job-started" ]]; then
++        echo "Runner listener exit with retryable error, re-launch runner in 5 seconds."
++        "$DIR"/safe_sleep.sh 5
++    fi
+     exit 2
+ elif [[ $returnCode == 3 ]]; then
+     # Wait for 30 seconds or for flag file to exists for the runner update process finish
+@@ -59,7 +61,7 @@
+         fi
+         "$DIR"/safe_sleep.sh 1
+     done
+-    exit 2
++    exit "$returnCode"
+ elif [[ $returnCode == 4 ]]; then
+     # Wait for 30 seconds or for flag file to exists for the ephemeral runner update process finish
+     echo "Runner listener exit because of updating, re-launch runner after successful update"
+@@ -71,11 +73,11 @@
+         fi
+         "$DIR"/safe_sleep.sh 1
+     done
+-    exit 2
++    exit "$returnCode"
+ elif [[ $returnCode == 5 ]]; then
+     echo "Runner listener exit with Session Conflict error, stop the service, no retry needed."
+-    exit 0
++    exit "$returnCode"
+ else
+     echo "Exiting with unknown error code: ${returnCode}"
+-    exit 0
++    exit "$returnCode"
+ fi

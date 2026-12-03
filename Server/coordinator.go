@@ -350,14 +350,18 @@ func (c *coordinator) HandleDesiredRunnerCount(ctx context.Context, count int) (
 		err = ctx.Err()
 	}
 	retryable := c.paused == nil || verificationPaused
+	providerRetryAt, verificationFailure := bootstrapVerificationRetry(err)
 	switch {
-	case retryable && retryableBootstrapVerification(err):
+	case retryable && verificationFailure:
 		if !verificationPaused || retryDue {
 			c.verificationRetryDelay = nextRetryDelay(c.verificationRetryDelay)
 			c.verificationRetryAt = time.Now().Add(c.verificationRetryDelay)
+			if providerRetryAt.After(c.verificationRetryAt) {
+				c.verificationRetryAt = providerRetryAt
+			}
 		}
 		if !verificationPaused || !slices.Equal(previousRunners, c.unverifiedRunners) || retryDue && c.verificationRetryDelay == verificationMaximumRetryDelay {
-			c.logger.Warn("Bootstrap status unverified; provisioning paused for automatic retry", "runners", c.unverifiedRunners, "retry_delay", c.verificationRetryDelay, "error", err)
+			c.logger.Warn("Bootstrap status unverified; provisioning paused for automatic retry", "runners", c.unverifiedRunners, "retry_delay", time.Until(c.verificationRetryAt), "error", err)
 		}
 		c.paused = err
 	case err != nil && !isJournalWrite(err) && !onlyCancellation(err) && c.hasIssuedLocal():
@@ -926,7 +930,7 @@ func (a *assignment) reconcileWithRun(ctx context.Context, recoverOnly bool, obs
 		return true, nil
 	}
 	if l.CleanupIntent {
-		return a.finishCleanup(ctx, recoverOnly)
+		return a.retireLease(ctx, l.Conclusion, recoverOnly)
 	}
 	if l.Local != nil {
 		return a.reconcileLocal(ctx, recoverOnly, liveDemand)
@@ -1004,6 +1008,11 @@ func (a *assignment) recoverMissingRun(ctx context.Context, recoverOnly bool) (b
 }
 
 func (a *assignment) retireLease(ctx context.Context, conclusion string, recoverOnly bool) (bool, error) {
+	// Registration can only start after acceptance has been journaled.
+	if local := a.lease.Local; local != nil && (local.Phase == localOffered || local.Phase == localDeclined) {
+		err := a.replace(nil)
+		return err == nil, err
+	}
 	if err := a.beginCleanup(conclusion); err != nil {
 		return false, err
 	}

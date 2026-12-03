@@ -4,10 +4,6 @@ import Foundation
 import Testing
 @testable import Yieldd
 
-private func plist(_ object: [String: Any]) throws -> Data {
-    try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
-}
-
 @Test
 func storageConfigurationPrivacyImmutabilityAndMalformedHandling() throws {
     let temp = try TempDirectory(prefix: "storage-cfg")
@@ -39,44 +35,25 @@ func storageConfigurationRefusesUnresolvedLeases(connected: Bool) throws {
     } else {
         try leases.recordMachineTest(RunnerPlatform.linux.makeTestRunnerID())
     }
-    let executor = RecordingProcessExecutor(outcomes: [])
-    #expect(throws: RunnerStorageError.outstandingRecovery) { try configureRunnerStorage(volume: temp.url, leaseStore: leases, executor: executor) }
-    try #expect(executor.requests.isEmpty && RunnerStorage.load(in: temp.url) == nil)
+    #expect(throws: RunnerStorageError.outstandingRecovery) { try configureRunnerStorage(volume: temp.url, leaseStore: leases) }
+    #expect(try RunnerStorage.load(in: temp.url) == nil)
 }
 
-@Test(arguments: [false, true])
-func storageConfigurationValidatesTheVolumeWithoutReadingItAgain(hasQuota: Bool) throws {
-    let uuid = UUID().uuidString
-    #expect(try APFSQuotaVolume.decode(plist(["Containers": [["ContainerReference": "disk1"], ["Volumes": [["APFSVolumeUUID": uuid, "CapacityQuota": 12345]]]]]))
-        == [APFSQuotaVolume(uuid: uuid, quotaBytes: 12345)])
-
-    let temp = try TempDirectory(prefix: "storage-vol"), volume = temp.url.resolvingSymlinksInPath()
-    let leases = try RunnerLeaseStore(directory: temp.url)
-    let info = try plist(["VolumeUUID": uuid, "MountPoint": volume.path, "FilesystemType": "apfs"])
-    let listing = try plist(["Containers": [["Volumes": [["APFSVolumeUUID": uuid, "CapacityQuota": hasQuota ? 12345 : 0]]]]])
-    let executor = RecordingProcessExecutor(outcomes: [
-        .success(ProcessResult(stdout: info, stderr: Data(), terminationReason: .exit, terminationStatus: 0)),
-        .success(ProcessResult(stdout: listing, stderr: Data(), terminationReason: .exit, terminationStatus: 0)),
-    ])
-    #expect(throws: hasQuota ? RunnerStorageError.journalOnGuestVolume : .noQuota(path: volume.path)) {
-        try configureRunnerStorage(volume: volume, leaseStore: leases, executor: executor)
+@Test
+func storageRequiresAnAPFSMountPoint() throws {
+    let temp = try TempDirectory(prefix: "storage-mount")
+    for url in [temp.url, temp.child("absent"), URL(fileURLWithPath: "/dev")] {
+        #expect(throws: RunnerStorageError.volumeUnavailable(path: url.path)) { try APFSQuotaVolume.read(at: url) }
     }
-    try #expect(executor.requests.map(\.arguments) == [["info", "-plist", volume.path], ["apfs", "list", "-plist"]] && RunnerStorage.load(in: leases.directory) == nil)
 }
 
-@Test(arguments: ["missing", "identity", "unlimited", "journal"])
+@Test(arguments: ["identity", "unlimited", "journal"])
 func storageValidationFailsClosed(failure: String) throws {
     let temp = try TempDirectory(prefix: "storage-fc"), path = temp.url.resolvingSymlinksInPath().path, uuid = UUID().uuidString
     let storage = RunnerStorage(volumePath: path, volumeUUID: uuid)
-    let info = try plist(["VolumeUUID": failure == "identity" ? UUID().uuidString : uuid,
-                          "MountPoint": failure == "missing" ? "/Volumes/Elsewhere" : path, "FilesystemType": "apfs"])
-    let listing = try plist(["Containers": [["Volumes": [["APFSVolumeUUID": uuid, "CapacityQuota": failure == "unlimited" ? 0 : 12345]]]]])
-    let executor = RecordingProcessExecutor(outcomes: [
-        .success(ProcessResult(stdout: info, stderr: Data(), terminationReason: .exit, terminationStatus: 0)),
-        .success(ProcessResult(stdout: listing, stderr: Data(), terminationReason: .exit, terminationStatus: 0)),
-    ])
+    let volume = APFSQuotaVolume(uuid: failure == "identity" ? UUID().uuidString : uuid, quotaBytes: failure == "unlimited" ? 0 : 12345)
     let expected: RunnerStorageError = switch failure { case "unlimited": .noQuota(path: path); case "journal": .journalOnGuestVolume; default: .volumeUnavailable(path: path) }
-    #expect(throws: expected) { try storage.validate(stateDirectory: temp.url, executor: executor) }
+    #expect(throws: expected) { try storage.validate(volume, stateDirectory: temp.url) }
 }
 
 @Test(arguments: [false, true])
