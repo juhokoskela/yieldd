@@ -107,7 +107,9 @@ jobs:
           test -s .build/yieldd-container-installer.pkg
           pkgutil --payload-files .build/yieldd-container-installer.pkg | LC_ALL=C sort | shasum -a 256
           git -C "$PACKAGE" diff --exit-code HEAD -- Package.resolved
-          du -sk "$PACKAGE/.build" "$HOME/Library/Caches/org.swift.swiftpm/repositories"
+          du -sk "$PACKAGE/.build"
+          mirrors="$HOME/Library/Caches/org.swift.swiftpm/repositories"
+          if [ -d "$mirrors" ]; then du -sk "$mirrors"; fi
           df -h "$RUNNER_TEMP"
       - name: Save SwiftPM dependency repositories
         if: inputs.strategy == 'prime'
