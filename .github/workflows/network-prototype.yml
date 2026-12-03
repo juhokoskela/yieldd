@@ -34,6 +34,23 @@ jobs:
         with:
           go-version-file: Prototypes/RunnerNetwork/go.mod
           cache-dependency-path: Prototypes/RunnerNetwork/go.sum
+      - name: Apply upstream ARM64 race fix in a private module copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Prototypes/RunnerNetwork
+          source_dir=$(go mod download -json gvisor.dev/gvisor | jq -er .Dir)
+          target="$RUNNER_TEMP/relay-trial-gvisor"
+          cp -R "$source_dir" "$target"
+          relative=pkg/sync/race_arm64.s
+          file="$target/$relative"
+          echo "57f050dbe524b2c9bb4f4de2d2d34299dccee5af6655c94afc8e1d821671c396  $file" | shasum -a 256 -c -
+          chmod u+w "$file"
+          sed 's/new+16(FP), R1/new+16(FP), R2/' "$file" > "$RUNNER_TEMP/cas-fixed.s"
+          cat "$RUNNER_TEMP/cas-fixed.s" > "$file"
+          # Exact file from google/gvisor@1b2946c4fa59c1a64643bce962140b5686062601.
+          echo "c19cd0264647aef8f44e7269cf7c40ef91924e6391f40c73ce2e7397e281c32e  $file" | shasum -a 256 -c -
+          go mod edit -replace "gvisor.dev/gvisor=$target"
       - name: Identify Swift package, toolchain and runner
         id: swift
         shell: bash
