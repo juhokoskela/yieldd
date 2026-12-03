@@ -275,6 +275,46 @@ func failJournalSave(c *coordinator, store *stateStore, afterRename bool, fail f
 	}
 }
 
+func TestHostedCleanupStopsAtFirstFailedIntent(t *testing.T) {
+	c, world, store := multipleFallbackFixture(t, 3)
+	demandN(t, c, 3, 3)
+	names := c.names()
+	must(t, len(names) == 3, "expected three hosted leases", names)
+	first, failed, last := names[0], names[1], names[2]
+	for _, run := range world.runs {
+		finishRun(run, "success")
+	}
+	finishRun(world.runs[c.state.Leases[failed].RunID], "failure")
+	failJournalSave(c, store, false, func(s *state) bool {
+		must(t, c.pendingCleanupIntent == nil, "recorded a recovery intent before the journal write failed")
+		l := s.Leases[failed]
+		return l != nil && l.CleanupIntent
+	})
+
+	_, err := c.HandleDesiredRunnerCount(t.Context(), 0)
+	must(t, isJournalWrite(err) && errors.Is(err, syscall.ENOSPC), "lost failed intent write", err)
+	saved, err := store.read()
+	noErr(t, err)
+	failedLease, lastLease := saved.Leases[failed], saved.Leases[last]
+	must(t, saved.Leases[first] == nil && failedLease != nil && !failedLease.CleanupIntent && lastLease != nil && !lastLease.CleanupIntent, "continued cleanup after the journal error")
+
+	p := testPlatform(t, t.Context(), c, &controlledMessages{})
+	defer func() { p.cancel() }()
+	p.store = store
+	reloadWithDemand(p, world, 0)
+	router := mustRouter(t, p.loop)
+	store.syncDir = func(*os.File) error { return syscall.EIO }
+	err = p.reload(t.Context(), router, c)
+	must(t, isJournalWrite(err) && errors.Is(err, syscall.EIO), "failed reload passed its durability barrier", err)
+	store.syncDir = nil
+	noErr(t, p.reload(t.Context(), router, c))
+	saved, err = store.read()
+	noErr(t, err)
+	failedLease, lastLease = saved.Leases[failed], saved.Leases[last]
+	must(t, failedLease != nil && failedLease.CleanupIntent && failedLease.Conclusion == "failure", "reload lost the failed intent")
+	must(t, saved.Leases[first] == nil && lastLease != nil && !lastLease.CleanupIntent, "replayed cleanup for another lease")
+}
+
 func TestSupervisorReloadPreservesRejectedDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string

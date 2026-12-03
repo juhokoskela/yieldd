@@ -380,10 +380,10 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 			l.Local.Expires = expiredSentinel
 		}
 	}
-	for name, conclusion := range previous.pendingCleanupIntent {
-		if l := saved.Leases[name]; l != nil && l.Local == nil && !l.CleanupIntent {
+	if pending := previous.pendingCleanupIntent; pending != nil {
+		if l := saved.Leases[pending.Name]; l != nil && l.Local == nil && !l.CleanupIntent {
 			l.CleanupIntent = true
-			l.Conclusion = conclusion
+			l.Conclusion = pending.Conclusion
 		}
 	}
 	if err := p.store.dropOffers(saved); err != nil {
