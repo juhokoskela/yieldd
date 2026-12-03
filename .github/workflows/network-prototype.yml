@@ -1,33 +1,20 @@
 name: Network prototype
+run-name: Relay build trial ${{ inputs.sample }} (${{ inputs.strategy }}, ${{ inputs.pool }})
 
 on:
-  pull_request:
-    paths:
-      - 'Prototypes/RunnerNetwork/**'
-      - 'Sources/Yieldd/PacketSocket.swift'
-      - 'Scripts/build-network-relay.sh'
-      - 'Scripts/build-runner-container.sh'
-      - 'Scripts/prepare-runner-container.sh'
-      - 'Scripts/prepare-patched-source.sh'
-      - 'Scripts/test-prepare-patched-source.sh'
-      - '.github/workflows/network-prototype.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'Prototypes/RunnerNetwork/**'
-      - 'Sources/Yieldd/PacketSocket.swift'
-      - 'Scripts/build-network-relay.sh'
-      - 'Scripts/build-runner-container.sh'
-      - 'Scripts/prepare-runner-container.sh'
-      - 'Scripts/prepare-patched-source.sh'
-      - 'Scripts/test-prepare-patched-source.sh'
-      - '.github/workflows/network-prototype.yml'
   workflow_dispatch:
-
-# Only first attempts on the same pull request share a group.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
-  cancel-in-progress: true
+    inputs:
+      strategy:
+        type: choice
+        options: [prime, stock, repositories, incremental, concurrent-fetches, verify-invalidation]
+        required: true
+      pool:
+        type: choice
+        options: [macos-26, yieldd-macos]
+        required: true
+      sample:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -35,8 +22,8 @@ permissions:
 jobs:
   check:
     name: Relay and Container fork checks
-    runs-on: yieldd-macos
-    timeout-minutes: 30
+    runs-on: ${{ inputs.pool }}
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -47,7 +34,85 @@ jobs:
         with:
           go-version-file: Prototypes/RunnerNetwork/go.mod
           cache-dependency-path: Prototypes/RunnerNetwork/go.sum
+      - name: Identify Swift package, toolchain and runner
+        id: swift
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_root="$GITHUB_WORKSPACE"
+          prototype_dir="$repo_root/Prototypes/RunnerNetwork"
+          source Scripts/prepare-runner-container.sh
+          DEVELOPER_DIR=$(xcode-select -p)
+          export DEVELOPER_DIR
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          go clean -testcache
+          echo "package=$container_source" >> "$GITHUB_OUTPUT"
+          echo "pins=$(shasum -a 256 "$container_source/Package.resolved" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          toolchain=$({ sw_vers -buildVersion; xcodebuild -version; swift --version; xcrun --show-sdk-build-version; echo "$container_source"; } | shasum -a 256 | cut -d' ' -f1)
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$container_source"
+          xcodebuild -version
+          swift --version
+          sysctl hw.ncpu hw.memsize
+          df -h "$RUNNER_TEMP"
+      - name: Restore SwiftPM dependency repositories
+        if: inputs.strategy == 'repositories'
+        id: repos
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
+          fail-on-cache-miss: true
+      - name: Restore SwiftPM incremental build
+        if: inputs.strategy == 'incremental' || inputs.strategy == 'verify-invalidation'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.swift.outputs.package }}/.build
+          key: experiment-relay-spm-build-v1-${{ inputs.pool }}-${{ steps.swift.outputs.toolchain }}-${{ steps.swift.outputs.pins }}
+          fail-on-cache-miss: true
+      - name: Configure SwiftPM repository concurrency
+        if: inputs.strategy == 'concurrent-fetches'
+        run: echo SWIFTPM_MAX_CONCURRENT_OPERATIONS=8 >> "$GITHUB_ENV"
+      - name: Verify the cached build recompiles a changed Swift source
+        if: inputs.strategy == 'verify-invalidation'
+        shell: bash
+        env:
+          PACKAGE: ${{ steps.swift.outputs.package }}
+        run: |
+          set -euo pipefail
+          target="$PACKAGE/Sources/Services/RuntimeLinux/Server/PacketSocket.swift"
+          printf '\n#error("changed source reached the compiler")\n' >> "$target"
+          for config in debug release; do
+            log="$RUNNER_TEMP/invalidation-$config.log"
+            if swift build --package-path "$PACKAGE" --configuration "$config" -j 6 > "$log" 2>&1; then
+              echo "The $config build accepted the changed source"; exit 1
+            fi
+            grep -m1 'error: changed source reached the compiler' "$log"
+          done
+          cp Sources/Yieldd/PacketSocket.swift "$target"
       - name: Build and check without a VM or installed Container service
-        run: bash Prototypes/RunnerNetwork/check.sh
+        run: GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
       - name: Build the Container installer without installing it
         run: Scripts/build-runner-container.sh
+      - name: Record workload results
+        env:
+          PACKAGE: ${{ steps.swift.outputs.package }}
+        run: |
+          set -eu
+          test -s .build/yieldd-container-installer.pkg
+          pkgutil --payload-files .build/yieldd-container-installer.pkg | LC_ALL=C sort | shasum -a 256
+          git -C "$PACKAGE" diff --exit-code HEAD -- Package.resolved
+          du -sk "$PACKAGE/.build" "$HOME/Library/Caches/org.swift.swiftpm/repositories"
+          df -h "$RUNNER_TEMP"
+      - name: Save SwiftPM dependency repositories
+        if: inputs.strategy == 'prime'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
+      - name: Save SwiftPM incremental build
+        if: inputs.strategy == 'prime'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.swift.outputs.package }}/.build
+          key: experiment-relay-spm-build-v1-${{ inputs.pool }}-${{ steps.swift.outputs.toolchain }}-${{ steps.swift.outputs.pins }}
