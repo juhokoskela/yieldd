@@ -101,7 +101,12 @@ jobs:
           cp "zstd-$version/programs/zstd" "zstd-$version/LICENSE" "$dir/"
           ln -s zstd "$dir/zstdmt"
           ln -s zstd "$dir/unzstd"
-          /usr/bin/lipo -verify_arch arm64 "$dir/zstd"
+          /usr/bin/lipo "$dir/zstd" -verify_arch arm64
+          printf 'int probe;\n' | /usr/bin/clang -arch x86_64 -x c -c -o "$RUNNER_TEMP/x86_64.o" -
+          if /usr/bin/lipo "$RUNNER_TEMP/x86_64.o" -verify_arch arm64; then
+            echo 'Architecture check accepted an x86_64 object' >&2
+            exit 1
+          fi
           "$dir/zstd" --quiet --version | /usr/bin/cmp -s - <(printf '1.5.7\n')
           printf 'yieldd' | "$dir/zstdmt" -qc | "$dir/unzstd" -qc | /usr/bin/cmp -s - <(printf 'yieldd')
           echo "$dir" >> "$GITHUB_PATH"
