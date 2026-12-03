@@ -6,7 +6,7 @@ on:
     inputs:
       strategy:
         type: choice
-        options: [prime, stock, repositories, incremental, concurrent-fetches, verify-invalidation]
+        options: [prime, stock, repositories, incremental, concurrent-fetches, verify-invalidation, codec-pair]
         required: true
       pool:
         type: choice
@@ -66,12 +66,70 @@ jobs:
           key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
           fail-on-cache-miss: true
       - name: Restore SwiftPM incremental build
-        if: inputs.strategy == 'incremental' || inputs.strategy == 'verify-invalidation'
+        if: inputs.strategy == 'incremental' || inputs.strategy == 'verify-invalidation' || inputs.strategy == 'codec-pair'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ steps.swift.outputs.package }}/.build
           key: experiment-relay-spm-build-v1-${{ inputs.pool }}-${{ steps.swift.outputs.toolchain }}-${{ steps.swift.outputs.pins }}
           fail-on-cache-miss: true
+
+      - name: Empty the job's SwiftPM repository cache for the paired codec comparison
+        if: inputs.strategy == 'codec-pair'
+        run: |
+          mirror="$HOME/Library/Caches/org.swift.swiftpm/repositories"
+          if [ -d "$mirror" ]; then mv "$mirror" "$RUNNER_TEMP/pre-trial-repositories"; fi
+      - name: Restore the reference repository archive with gzip
+        if: inputs.strategy == 'codec-pair'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
+          fail-on-cache-miss: true
+      - name: Build and verify the codec shipped in the macOS runner bundle
+        if: inputs.strategy == 'codec-pair'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=1.5.7
+          dir="$RUNNER_TEMP/runner-zstd"
+          mkdir "$dir"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 "https://github.com/facebook/zstd/releases/download/v$version/zstd-$version.tar.gz" -o zstd.tar.gz
+          echo 'eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd.tar.gz' | shasum -a 256 -c -
+          tar -xzf zstd.tar.gz
+          MACOSX_DEPLOYMENT_TARGET=13.0 /usr/bin/make -j4 -C "zstd-$version/programs" zstd-release CC='/usr/bin/clang -arch arm64' HAVE_THREAD=1 HAVE_ZLIB=0 HAVE_LZMA=0 HAVE_LZ4=0
+          cp "zstd-$version/programs/zstd" "zstd-$version/LICENSE" "$dir/"
+          ln -s zstd "$dir/zstdmt"
+          ln -s zstd "$dir/unzstd"
+          /usr/bin/lipo -verify_arch arm64 "$dir/zstd"
+          "$dir/zstd" --quiet --version | /usr/bin/cmp -s - <(printf '1.5.7\n')
+          printf 'yieldd' | "$dir/zstdmt" -qc | "$dir/unzstd" -qc | /usr/bin/cmp -s - <(printf 'yieldd')
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Time both codecs on the complete build and verify restored contents
+        if: inputs.strategy == 'codec-pair'
+        env:
+          PACKAGE: ${{ steps.swift.outputs.package }}
+        run: python3 .github/experiments/compare-archive-codecs.py
+      - name: Save the reference repository archive with the bundled codec
+        if: inputs.strategy == 'codec-pair'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
+      - name: Move the reference aside before testing the bundled codec restore
+        if: inputs.strategy == 'codec-pair'
+        run: mv "$HOME/Library/Caches/org.swift.swiftpm/repositories" "$RUNNER_TEMP/reference-repositories"
+      - name: Restore the reference repository archive with the bundled codec
+        if: inputs.strategy == 'codec-pair'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: experiment-relay-spm-mirrors-v1-${{ inputs.pool }}-${{ steps.swift.outputs.pins }}
+          fail-on-cache-miss: true
+      - name: Compare both restored Git repository trees
+        if: inputs.strategy == 'codec-pair'
+        run: diff -qr "$RUNNER_TEMP/reference-repositories" "$HOME/Library/Caches/org.swift.swiftpm/repositories"
+
       - name: Configure SwiftPM repository concurrency
         if: inputs.strategy == 'concurrent-fetches'
         run: echo SWIFTPM_MAX_CONCURRENT_OPERATIONS=8 >> "$GITHUB_ENV"
