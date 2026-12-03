@@ -87,5 +87,5 @@ gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7 h1:uRGJdciOHaEIrze2W8Q3AKkep
 gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7/go.mod h1:dt/ZhP58zS4L8KSrWDmTeBkI65Dw0HsyUHuEVlX15mw=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-gvisor.dev/gvisor v0.0.0-20260909230408-9b1144b679cb h1:/H4j2bexKDk2187mShk3oHdt84t4VGK5h9oxp9ZFchA=
-gvisor.dev/gvisor v0.0.0-20260909230408-9b1144b679cb/go.mod h1:8aLQqUBHDH8fY5y60lzmwDpMMbQCcT3EBfoSwhfaGCY=
+gvisor.dev/gvisor v0.0.0-20260924194411-c5fddb1390aa h1:LaII8NDeM89HQG6bnPDWjqbUqBzCYhGIn/PDqiKxmRs=
+gvisor.dev/gvisor v0.0.0-20260924194411-c5fddb1390aa/go.mod h1:8aLQqUBHDH8fY5y60lzmwDpMMbQCcT3EBfoSwhfaGCY=

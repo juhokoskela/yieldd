@@ -7,7 +7,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/sirupsen/logrus v1.9.4
 	golang.org/x/sys v0.47.0
-	gvisor.dev/gvisor v0.0.0-20260909230408-9b1144b679cb
+	gvisor.dev/gvisor v0.0.0-20260924194411-c5fddb1390aa
 )
 
 require (

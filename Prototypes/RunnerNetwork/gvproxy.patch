@@ -178,7 +178,7 @@ index cf56dc3e..7dd7f445 100644
  	Debug bool `yaml:"debug,omitempty"`
  
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
-index 57c5dafa..d1b2c710 100644
+index 57c5dafa..55f45e84 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
 @@ -11,6 +11,7 @@ import (
@@ -189,7 +189,7 @@ index 57c5dafa..d1b2c710 100644
  	log "github.com/sirupsen/logrus"
  	"gvisor.dev/gvisor/pkg/tcpip"
  	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-@@ -24,9 +25,13 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+@@ -24,10 +25,14 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
  	var natLock sync.Mutex
  	translation := parseNATTable(configuration)
  
@@ -201,10 +201,12 @@ index 57c5dafa..d1b2c710 100644
 +	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess, dial)
  	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 -	udpForwarder := forwarder.UDP(s, translation, &natLock, configuration.Ec2MetadataAccess)
-+	udpForwarder := forwarder.UDP(s, translation, &natLock, configuration.Ec2MetadataAccess, dial)
- 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
+-	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
++	udpHandler := forwarder.UDP(s, translation, &natLock, configuration.Ec2MetadataAccess, dial)
++	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpHandler)
  
  	dnsMux, err := dnsServer(configuration, s)
+ 	if err != nil {
 @@ -77,22 +82,31 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
  		return nil, err
  	}
@@ -244,24 +246,37 @@ index 57c5dafa..d1b2c710 100644
  
  func dhcpServer(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
 diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
-index e2f63ae3..b91df929 100644
+index e2f63ae3..59e5105e 100644
 --- a/pkg/services/forwarder/udp.go
 +++ b/pkg/services/forwarder/udp.go
-@@ -15,11 +15,11 @@ import (
+@@ -14,12 +14,12 @@ import (
+ 	"gvisor.dev/gvisor/pkg/waiter"
  )
  
- func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, dial func(string, string) (net.Conn, error)) *udp.Forwarder {
+-func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, dial func(string, string) (net.Conn, error)) *udp.Forwarder {
 -	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
-+	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
- 		localAddress := r.ID().LocalAddress
+-		localAddress := r.ID().LocalAddress
++func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, dial func(string, string) (net.Conn, error)) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
++	return func(id stack.TransportEndpointID, packet *stack.PacketBuffer) bool {
++		localAddress := id.LocalAddress
  
- 		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) || (localAddress == header.IPv4Broadcast) {
+-		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) || (localAddress == header.IPv4Broadcast) {
 -			return
++		if (!ec2MetadataAccess && linkLocal().Contains(localAddress)) || localAddress == header.IPv4Broadcast {
 +			return true
  		}
  
  		natLock.Lock()
-@@ -37,7 +37,7 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+@@ -29,7 +29,7 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		natLock.Unlock()
+ 
+ 		var wq waiter.Queue
+-		ep, tcpErr := r.CreateEndpoint(&wq)
++		ep, tcpErr := udp.NewForwarderRequest(s, id, packet).CreateEndpoint(&wq)
+ 		if tcpErr != nil {
+ 			if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
+ 				// transient error
+@@ -37,11 +37,11 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
  			} else {
  				log.Errorf("r.CreateEndpoint() = %v", tcpErr)
  			}
@@ -270,10 +285,16 @@ index e2f63ae3..b91df929 100644
  		}
  
  		p, _ := NewUDPProxy(&autoStoppingListener{underlying: gonet.NewUDPConn(&wq, ep)}, func() (net.Conn, error) {
+-			return dial("udp", net.JoinHostPort(localAddress.String(), strconv.Itoa(int(r.ID().LocalPort))))
++			return dial("udp", net.JoinHostPort(localAddress.String(), strconv.Itoa(int(id.LocalPort))))
+ 		})
+ 		go func() {
+ 			p.Run()
 @@ -51,5 +51,6 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
  			// forwarder request.
  			ep.Close()
  		}()
+-	})
 +		return true
- 	})
++	}
  }
