@@ -603,9 +603,11 @@ final class ConnectedAgentControl: @unchecked Sendable {
                 }
             }
             // A failed resume sync can leave the marker absent while admission is still paused.
-            try Self.createMarker(pauseFile)
-            commit()
-            try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
+            let createdMarker = try Self.createMarker(pauseFile)
+            if createdMarker || !committed {
+                commit()
+                try synchronizePauseDirectory(pauseFile.deletingLastPathComponent())
+            }
         } else {
             if paused {
                 guard Darwin.unlink(pauseFile.path) == 0 || errno == ENOENT else { throw lastPOSIXError() }
@@ -699,10 +701,12 @@ final class ConnectedAgentControl: @unchecked Sendable {
         var info = stat(); return Darwin.lstat(file.path, &info) == 0 || errno != ENOENT
     }
 
-    private static func createMarker(_ file: URL) throws {
+    @discardableResult
+    private static func createMarker(_ file: URL) throws -> Bool {
         let fd = Darwin.open(file.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 || errno == EEXIST else { throw lastPOSIXError() }
         if fd >= 0 { _ = Darwin.close(fd) }
+        return fd >= 0
     }
 
     private func notifyAdmissionChanged() { lock.withLock { admissionStop }?.wake(); notifyStateChanged() }

@@ -350,6 +350,22 @@ func failedUnlinkPreservesTimedPauseAndRetriesOnMonotonicTime() throws {
 }
 
 @Test
+func updatingATimedPauseSyncsOnlyTheChangedPolicy() throws {
+    let syncs = Mutex(0)
+    let fixture = try AgentControlFixture(synchronizePauseDirectory: { directory in
+        try synchronizeRunnerState(directory)
+        syncs.withLock { $0 += 1 }
+    })
+    for (action, duration, expectedSyncs) in [("pause", 60.0, 2), ("pause", 120.0, 1), ("reclaim", 180.0, 1)] {
+        syncs.withLock { $0 = 0 }
+        let command = try AgentControlRequest(action: action, durationSeconds: duration).encodedCommand()
+        let snapshot = try fixture.control.request(command)
+        #expect(snapshot.pausedUntil == fixture.now.withLock { $0.addingTimeInterval(duration) })
+        #expect(syncs.withLock { $0 } == expectedSyncs)
+    }
+}
+
+@Test
 func timedReclaimStillAbortsAndAutomaticallyExpiresWhenDirectorySyncFails() throws {
     let syncCalls = Mutex(0), expiry = DispatchSemaphore(value: 0)
     let fixture = try AgentControlFixture(liveClock: true, synchronizePauseDirectory: { directory in
@@ -378,21 +394,22 @@ func timedReclaimStillAbortsAndAutomaticallyExpiresWhenDirectorySyncFails() thro
     #expect(!FileManager.default.fileExists(atPath: fixture.temp.child("connected-agent.paused").path))
 }
 
-@Test
-func reclaimRestoresPauseMarkerAfterFailedResumeSync() throws {
+@Test(arguments: [false, true])
+func reclaimRestoresPauseMarkerAfterFailedResumeSync(timed: Bool) throws {
     let failSync = Mutex(false)
-    let fixture = try AgentControlFixture(synchronizePauseDirectory: { directory in
+    let fixture = try AgentControlFixture(now: Date(), synchronizePauseDirectory: { directory in
         if failSync.withLock({ $0 }) { throw POSIXError(.EIO) }
         try synchronizeRunnerState(directory)
     })
     let control = fixture.control
-    _ = try control.request("pause")
+    let paused = try control.request(AgentControlRequest(action: "pause", durationSeconds: timed ? 1800 : nil).encodedCommand())
     failSync.withLock { $0 = true }
     #expect(throws: POSIXError(.EIO)) { try control.request("resume") }
     #expect(control.snapshot.manuallyPaused == true)
     failSync.withLock { $0 = false }
     #expect(try control.request("reclaim").manuallyPaused == true)
-    #expect(ConnectedAgentControl(directory: fixture.temp.url).snapshot.manuallyPaused == true)
+    let reopened = ConnectedAgentControl(directory: fixture.temp.url).snapshot
+    #expect(reopened.manuallyPaused == true && reopened.pausedUntil == paused.pausedUntil)
 }
 
 @Test
