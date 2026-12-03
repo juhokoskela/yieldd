@@ -57,7 +57,7 @@ if [[ $platform == osx-arm64 ]]; then
     cp "zstd-$zstd_version/programs/zstd" "zstd-$zstd_version/LICENSE" "$zstd_dir/"
     ln -s zstd "$zstd_dir/zstdmt"
     ln -s zstd "$zstd_dir/unzstd"
-    /usr/bin/lipo -verify_arch arm64 "$zstd_dir/zstd"
+    /usr/bin/lipo "$zstd_dir/zstd" -verify_arch arm64
     if [[ $(uname -m) == arm64 ]]; then
         "$zstd_dir/zstd" --quiet --version | /usr/bin/cmp -s - <(printf '%s\n' "$zstd_version")
         printf 'yieldd' | "$zstd_dir/zstdmt" -qc | "$zstd_dir/unzstd" -qc | /usr/bin/cmp -s - <(printf 'yieldd')
