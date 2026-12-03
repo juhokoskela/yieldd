@@ -34,23 +34,6 @@ jobs:
         with:
           go-version-file: Prototypes/RunnerNetwork/go.mod
           cache-dependency-path: Prototypes/RunnerNetwork/go.sum
-      - name: Apply upstream ARM64 race fix in a private module copy
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd Prototypes/RunnerNetwork
-          source_dir=$(go mod download -json gvisor.dev/gvisor | jq -er .Dir)
-          target="$RUNNER_TEMP/relay-trial-gvisor"
-          cp -R "$source_dir" "$target"
-          relative=pkg/sync/race_arm64.s
-          file="$target/$relative"
-          echo "57f050dbe524b2c9bb4f4de2d2d34299dccee5af6655c94afc8e1d821671c396  $file" | shasum -a 256 -c -
-          chmod u+w "$file"
-          sed 's/new+16(FP), R1/new+16(FP), R2/' "$file" > "$RUNNER_TEMP/cas-fixed.s"
-          cat "$RUNNER_TEMP/cas-fixed.s" > "$file"
-          # Exact file from google/gvisor@1b2946c4fa59c1a64643bce962140b5686062601.
-          echo "c19cd0264647aef8f44e7269cf7c40ef91924e6391f40c73ce2e7397e281c32e  $file" | shasum -a 256 -c -
-          go mod edit -replace "gvisor.dev/gvisor=$target"
       - name: Identify Swift package, toolchain and runner
         id: swift
         shell: bash
@@ -64,6 +47,8 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           go clean -testcache
           echo "package=$container_source" >> "$GITHUB_OUTPUT"
+          echo "version=$container_version" >> "$GITHUB_OUTPUT"
+          echo "revision=${container_revision:0:7}" >> "$GITHUB_OUTPUT"
           echo "pins=$(shasum -a 256 "$container_source/Package.resolved" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           toolchain=$({ sw_vers -buildVersion; xcodebuild -version; swift --version; xcrun --show-sdk-build-version; echo "$container_source"; } | shasum -a 256 | cut -d' ' -f1)
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
@@ -108,14 +93,17 @@ jobs:
           done
           cp Sources/Yieldd/PacketSocket.swift "$target"
       - name: Build and check without a VM or installed Container service
-        run: RELAY_TRIAL_FAILURE_FILE="$RUNNER_TEMP/relay-trial-failure" GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
+        run: GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
       - name: Build the Container installer without installing it
         run: Scripts/build-runner-container.sh
       - name: Record workload results
         env:
+          VERSION: ${{ steps.swift.outputs.version }}
+          REVISION: ${{ steps.swift.outputs.revision }}
           PACKAGE: ${{ steps.swift.outputs.package }}
         run: |
           set -eu
+          "$PACKAGE/.build/release/container" --version | grep -Fx "container CLI version $VERSION (build: release, commit: $REVISION)"
           test -s .build/yieldd-container-installer.pkg
           pkgutil --payload-files .build/yieldd-container-installer.pkg | LC_ALL=C sort | shasum -a 256
           git -C "$PACKAGE" diff --exit-code HEAD -- Package.resolved
@@ -133,5 +121,3 @@ jobs:
         with:
           path: ${{ steps.swift.outputs.package }}/.build
           key: experiment-relay-spm-build-v1-${{ inputs.pool }}-${{ steps.swift.outputs.toolchain }}-${{ steps.swift.outputs.pins }}
-      - name: Require every original check to pass
-        run: test ! -f "$RUNNER_TEMP/relay-trial-failure"
