@@ -10,6 +10,8 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +19,24 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	gvisorlog "gvisor.dev/gvisor/pkg/log"
 )
+
+var startupPacketLogger = gvisorlog.BasicRateLimitedLogger(time.Second)
+
+func TestNetstackLogsStayOffStderr(t *testing.T) {
+	if os.Getenv("YIELDD_RELAY_TEST") == t.Name() {
+		startupPacketLogger.Warningf("early logger fixture")
+		gvisorlog.Warningf("global logger fixture")
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "YIELDD_RELAY_TEST="+t.Name())
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	noErr(t, cmd.Run())
+	req(t, stderr.Len() == 0, "netstack wrote to relay diagnostics:", stderr.String())
+}
 
 type policyReport struct {
 	Event string `json:"event"`

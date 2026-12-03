@@ -23,11 +23,19 @@ import (
 	"github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+	gvisorlog "gvisor.dev/gvisor/pkg/log"
 )
 
-func main() {
-	// Upstream logs packet-level denials. Do not let guest traffic flood host logs.
+func init() {
 	log.SetOutput(io.Discard)
+	// Netstack's rate-limited loggers capture this logger during package initialization.
+	// Keep their packet logs off the relay's diagnostic stream.
+	logger := gvisorlog.Log()
+	logger.SetLevel(gvisorlog.Warning)
+	logger.Emitter = new(gvisorlog.MultiEmitter)
+}
+
+func main() {
 	socket := flag.String("socket", "", "Datagram socket in a private, host-owned directory")
 	runner := flag.String("runner", "", "Host-issued runner identity for diagnostic summaries")
 	platform := flag.String("platform", "", "Runner platform (linux or macos), used for diagnostics")
