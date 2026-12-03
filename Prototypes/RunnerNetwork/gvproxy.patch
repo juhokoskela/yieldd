@@ -31,19 +31,31 @@ index ae18ada5..2fa5a152 100644
  				// transient error
  				log.Debugf("r.CreateEndpoint() = %v", tcpErr)
 diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
-index 7b00312a..e2f63ae3 100644
+index 7b00312a..b91df929 100644
 --- a/pkg/services/forwarder/udp.go
 +++ b/pkg/services/forwarder/udp.go
-@@ -14,7 +14,7 @@ import (
+@@ -14,12 +14,12 @@ import (
  	"gvisor.dev/gvisor/pkg/waiter"
  )
  
 -func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool) *udp.Forwarder {
+-	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
 +func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, dial func(string, string) (net.Conn, error)) *udp.Forwarder {
- 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
++	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
  		localAddress := r.ID().LocalAddress
  
-@@ -41,7 +41,7 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) || (localAddress == header.IPv4Broadcast) {
+-			return
++			return true
+ 		}
+ 
+ 		natLock.Lock()
+@@ -37,11 +37,11 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 			} else {
+ 				log.Errorf("r.CreateEndpoint() = %v", tcpErr)
+ 			}
+-			return
++			return false
  		}
  
  		p, _ := NewUDPProxy(&autoStoppingListener{underlying: gonet.NewUDPConn(&wq, ep)}, func() (net.Conn, error) {
@@ -52,6 +64,13 @@ index 7b00312a..e2f63ae3 100644
  		})
  		go func() {
  			p.Run()
+@@ -51,5 +51,6 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 			// forwarder request.
+ 			ep.Close()
+ 		}()
++		return true
+ 	})
+ }
 diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_proxy.go
 index 246c554f..e94018ec 100644
 --- a/pkg/services/forwarder/udp_proxy.go
