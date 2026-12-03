@@ -482,6 +482,15 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 	var surplus map[string]bool
 	if !c.demandUnavailable && c.demandRetryAt.IsZero() && (c.paused == nil || count == 0) {
 		surplus = c.surplusAssignments(count, false)
+		var idle []string
+		for name := range surplus {
+			if c.state.Leases[name].Local.awaitingStart() {
+				idle = append(idle, name)
+			}
+		}
+		if err := c.retractExpiredLocals(idle); err != nil {
+			return err
+		}
 	}
 	var runs map[string]*bootstrapRunResult
 	if !retryLater {
@@ -544,11 +553,6 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 		if local != nil && l.CleanupIntent && time.Now().Before(c.cleanupRetry[name].until) {
 			continue
-		}
-		if surplus[name] && local != nil && local.Phase == localIssued {
-			if err := a.retractExpiredLocal(); err != nil {
-				return err
-			}
 		}
 		recoverOnly := (surplus[name] || provisioningPaused || c.demandUnavailable) && !l.DispatchIntent && (local == nil || local.Phase != localIssued)
 		var liveDemand *int

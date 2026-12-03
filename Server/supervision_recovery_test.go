@@ -95,7 +95,7 @@ func TestSupervisorPersistsPendingStartupRetraction(t *testing.T) {
 	}{
 		{"timer", 2, 2, 2},
 		{"renewal_before_timer", 1, 0, 0},
-		{"surplus", 1, 0, 1},
+		{"surplus", 2, 0, 2},
 	} {
 		t.Run(tc.cause, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -136,9 +136,9 @@ func TestSupervisorPersistsPendingStartupRetraction(t *testing.T) {
 				saved, err := store.read()
 				noErr(t, err)
 				for _, req := range reqs {
+					expectRenewal(t, router, req, false)
 					l := saved.Leases[req.Runner]
 					must(t, l != nil && l.Local.Expires.Equal(expiredSentinel), "observed expiry lost on reload", req.Runner)
-					expectRenewal(t, router, req, false)
 				}
 				w.busy = true
 				expectRenewal(t, router, reqs[0], true)
