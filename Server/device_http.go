@@ -415,6 +415,11 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 				return callErr
 			})
 		}
+		if err != nil && r.URL.Path == "/v1/complete" && r.Context().Err() == nil {
+			if worker := d.drainedWorker(req.Owner); worker != nil {
+				response, err = rt.handle(r.Context(), worker, req)
+			}
+		}
 		if err != nil {
 			if onlyCancellation(err) {
 				http.Error(w, "coordinator is stopping; retry with the same recovery state", http.StatusServiceUnavailable)

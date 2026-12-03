@@ -285,22 +285,27 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 	return &offer
 }
 
+type deviceRoute struct {
+	loop    *coordinatorLoop
+	drained *coordinator
+}
+
 type deviceRouter struct {
 	device string
 	queue  *deviceQueue
 	mu     sync.RWMutex
-	loops  map[string]*coordinatorLoop
+	routes map[string]deviceRoute
 }
 
 func newDeviceRouter(device string, loops []*coordinatorLoop) (*deviceRouter, error) {
-	d := &deviceRouter{device: device, loops: make(map[string]*coordinatorLoop)}
+	d := &deviceRouter{device: device, routes: make(map[string]deviceRoute)}
 	wake := make(map[string]chan struct{}, len(loops))
 	for _, loop := range loops {
 		owner := loop.worker.state.Owner
-		if _, exists := d.loops[owner]; exists {
+		if _, exists := d.routes[owner]; exists {
 			return nil, errors.New("duplicate coordinator queue identity")
 		}
-		d.loops[owner], wake[owner] = loop, loop.capacityChanged
+		d.routes[owner], wake[owner] = deviceRoute{loop: loop}, loop.capacityChanged
 	}
 	d.queue = newDeviceQueue(wake)
 	for _, loop := range loops {
@@ -327,9 +332,17 @@ func (q *deviceQueue) suspend(owner string) {
 
 func (d *deviceRouter) suspend(owner string) {
 	d.mu.Lock()
-	d.loops[owner] = nil
+	d.routes[owner] = deviceRoute{}
 	d.mu.Unlock()
 	d.queue.suspend(owner)
+}
+
+// A stopped worker with a durably empty journal can answer repeated completions
+// without running provider operations or accepting new work.
+func (d *deviceRouter) finishDrained(worker *coordinator) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.routes[worker.state.Owner] = deviceRoute{drained: worker}
 }
 
 func (d *deviceRouter) rebind(loop *coordinatorLoop) error {
@@ -341,7 +354,7 @@ func (d *deviceRouter) rebind(loop *coordinatorLoop) error {
 	owner := loop.worker.state.Owner
 	loop.worker.device = d.queue
 	loop.capacityChanged = d.queue.wake[owner]
-	d.loops[owner] = loop
+	d.routes[owner] = deviceRoute{loop: loop}
 	return nil
 }
 
@@ -375,13 +388,20 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 	}
 }
 
+func (d *deviceRouter) drainedWorker(owner string) *coordinator {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.routes[owner].drained
+}
+
 func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, renewal bool, run func(context.Context, *coordinator) error) error {
 	d.mu.RLock()
-	loop, known := d.loops[request.Owner]
+	route, known := d.routes[request.Owner]
 	d.mu.RUnlock()
 	if !known {
 		return &deviceError{status: http.StatusConflict, message: "coordinator queue identity does not match; retain local recovery state"}
 	}
+	loop := route.loop
 	if loop == nil {
 		return &deviceError{status: http.StatusServiceUnavailable, message: "coordinator is stopping; retry with the same recovery state"}
 	}

@@ -204,6 +204,95 @@ func TestSupervisorReturnsPermanentFailure(t *testing.T) {
 	})
 }
 
+func TestTerminalQueueAcknowledgesReplayedCompletion(t *testing.T) {
+	for _, fault := range []string{"lost_response", "directory_sync"} {
+		t.Run(fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c, w, store := concurrentFixture(t, 1)
+				req := issueLocal(t, c, 0, 1)
+				pause := errors.New("operator pause")
+				c.paused = pause
+				messages := make(chan *scaleset.RunnerScaleSetMessage, 1)
+				p := testPlatform(t, ctx, c, &controlledMessages{initial: 1, messages: messages})
+				p.store = store
+				reopened := reloadWithDemand(p, w, 1)
+				var blockReload atomic.Bool
+				if fault == "directory_sync" {
+					store.syncDir = func(dir *os.File) error {
+						if blockReload.Load() {
+							return syscall.EIO
+						}
+						return dir.Sync()
+					}
+					failJournalSave(c, store, true, func(s *state) bool { return len(s.Leases) == 0 })
+				}
+
+				sibling, _, _ := concurrentFixture(t, 0)
+				sibling.state.Config.Repository = "example/sibling"
+				sibling.state.Config.LocalOnly, sibling.state.Config.Fallback = true, ""
+				good := testPlatform(t, ctx, sibling, &controlledMessages{initial: 1})
+				router := mustRouter(t, p.loop, good.loop)
+				defer superviseQueues(t, ctx, cancel, router, good)()
+				run := runSupervisor(ctx, router, p)
+				defer func() { cancel(); <-run.done }()
+				synctest.Wait()
+
+				if fault == "directory_sync" {
+					deviceReply(t, router, "complete", req, 503)
+					saved, err := store.read()
+					noErr(t, err)
+					must(t, len(saved.Leases) == 0, "final deletion did not reach rename")
+					blockReload.Store(true)
+					advanceTime(listenerRetryDelay)
+					deviceReply(t, router, "complete", req, 503)
+					blockReload.Store(false)
+					advanceTime(2 * listenerRetryDelay)
+				} else {
+					deviceReply(t, router, "complete", req, 200)
+					// A later demand callback stops the empty paused queue while the Mac
+					// is still retrying its unacknowledged completion.
+					messages <- &scaleset.RunnerScaleSetMessage{MessageID: 1, Statistics: &scaleset.RunnerScaleSetStatistic{}}
+					synctest.Wait()
+				}
+				must(t, errors.Is(run.stopped(t), pause), "queue lost its permanent pause")
+				deviceReply(t, router, "complete", req, 200)
+				must(t, p.loop.ctx.Err() != nil, "unused replacement loop retained its context")
+
+				for _, action := range []string{"renew", "accept", "decline"} {
+					deviceReply(t, router, action, req, 503)
+				}
+				for _, alter := range []func(*deviceRequest){
+					func(r *deviceRequest) { r.Owner = "unknown" },
+					func(r *deviceRequest) { r.DeviceID = "another-device" },
+					func(r *deviceRequest) { r.Runner = "invalid" },
+				} {
+					invalid := req
+					alter(&invalid)
+					deviceReply(t, router, "complete", invalid, 409)
+				}
+				invalidSlot := req
+				invalidSlot.Slot = maximumAssignments
+				deviceReply(t, router, "complete", invalidSlot, 400)
+
+				var offer deviceOffer
+				noErr(t, json.Unmarshal([]byte(deviceReply(t, router, "poll", deviceRequest{DeviceID: req.DeviceID, Slot: req.Slot}, 200)), &offer))
+				must(t, offer.Owner == sibling.state.Owner && offer.Slot == req.Slot, "slot was not offered to healthy sibling", offer)
+				next := requestFor(&offer)
+				deviceReply(t, router, "accept", next, 200)
+				deviceReply(t, router, "complete", req, 200)
+				expectRenewal(t, router, next, true)
+				select {
+				case <-reopened:
+					t.Fatal("terminal queue opened another Scale Set session")
+				default:
+				}
+			})
+		})
+	}
+}
+
 func TestImmediateJournalFailuresKeepSupervisorBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

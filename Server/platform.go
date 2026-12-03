@@ -318,6 +318,10 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	return nil
 }
 
+func (c *coordinator) permanentlyDrained() bool {
+	return c.paused != nil && !c.verificationPaused() && len(c.state.Leases) == 0
+}
+
 // Each run joins its loop before the supervisor reads the journal or replaces the route.
 func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRouter) error {
 	delay := listenerRetryDelay
@@ -329,10 +333,16 @@ func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRoute
 		} else {
 			err = p.run(ctx, false)
 		}
-		if !isJournalWrite(err) || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return err
 		}
 		previous := p.loop.worker
+		if !isJournalWrite(err) {
+			if previous.permanentlyDrained() && errors.Is(err, previous.paused) {
+				router.finishDrained(previous)
+			}
+			return err
+		}
 		router.suspend(previous.state.Owner)
 		if time.Since(started) >= listenerMaximumRetryDelay {
 			delay = listenerRetryDelay
@@ -349,8 +359,9 @@ func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRoute
 			}
 		}
 		worker := p.loop.worker
-		if worker.paused != nil && !worker.verificationPaused() && len(worker.state.Leases) == 0 {
-			router.suspend(worker.state.Owner)
+		if worker.permanentlyDrained() {
+			p.cancel()
+			router.finishDrained(worker)
 			if ctx.Err() == nil {
 				p.closeSessionWithTimeout(context.Background())
 			}
