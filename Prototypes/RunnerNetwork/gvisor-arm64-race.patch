@@ -1,0 +1,5 @@
+--- a/pkg/sync/race_arm64.s
++++ b/pkg/sync/race_arm64.s
+@@ -24 +24 @@
+-	MOVD new+16(FP), R1
++	MOVD new+16(FP), R2

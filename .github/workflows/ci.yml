@@ -69,7 +69,7 @@ jobs:
         working-directory: Prototypes/RunnerNetwork
         env:
           YIELDD_TEST_CACHE: ${{ github.workspace }}/.build/yieldd.app/Contents/Helpers/yieldd-cache-server
-        run: go test -race -modfile ../../.build/network-relay.mod -run '^TestArchiveRouting$' .
+        run: bash test-race.sh -count=1 -run '^TestArchiveRouting$' .
 
       - name: Build coordinator protocol fixture
         working-directory: Server

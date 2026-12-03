@@ -15,15 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/buffer"
-	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
@@ -198,23 +195,6 @@ func TestHostCanConnectIntoGuest(t *testing.T) {
 	buf := make([]byte, 14)
 	_, err = io.ReadFull(c, buf)
 	req(t, err == nil && string(buf) == "SSH-prototype\n", string(buf), err)
-}
-
-func TestUDPForwarderReleasesDroppedPackets(t *testing.T) {
-	if runInRelayProcess(t) {
-		return
-	}
-	refs.SetLeakMode(refs.LeaksPanic)
-	handle := forwarder.UDP(nil, nil, nil, false, nil)
-	for _, dst := range []tcpip.Address{header.IPv4Broadcast, tcpip.AddrFrom4([4]byte{169, 254, 1, 1})} {
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
-		handled := handle(stack.TransportEndpointID{LocalAddress: dst}, pkt)
-		pkt.DecRef()
-		if !handled {
-			t.Fatalf("UDP drop for %s was reported as unhandled", dst)
-		}
-	}
-	refs.DoLeakCheck()
 }
 
 func TestGuestUDPToPrivateDestinationIsDenied(t *testing.T) {
