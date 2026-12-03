@@ -439,21 +439,25 @@ func (c *coordinator) noteLocalContact(name string) {
 	c.localProbeAfter[name] = time.Now().Add(localContactGrace)
 }
 
+func (l *lease) canProbeLocal() bool {
+	if l == nil || l.CleanupIntent || l.Local == nil {
+		return false
+	}
+	local := l.Local
+	return local.Phase == localIssued && local.JobStarted && !local.JobCompleted && !local.Fenced
+}
+
 // Probe at most one runner per placement turn. A failed lookup retains supply and
 // delays this runner's next probe so other stale leases can be checked.
 func (c *coordinator) probeStaleLocal(ctx context.Context) (bool, error) {
 	var candidate *lease
 	now := time.Now()
 	for name, l := range c.state.Leases {
-		local := l.Local
-		if local == nil || l.CleanupIntent {
-			continue
-		}
 		// A lookup can occupy the coordinator for the entire acceptance window.
-		if local.Phase == localOffered && !local.expired() {
+		if local := l.Local; local != nil && !l.CleanupIntent && local.Phase == localOffered && !local.expired() {
 			return false, nil
 		}
-		if local.Phase != localIssued || !local.JobStarted || local.JobCompleted || local.Fenced {
+		if !l.canProbeLocal() {
 			continue
 		}
 		after, known := c.localProbeAfter[name]

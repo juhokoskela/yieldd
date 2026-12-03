@@ -419,6 +419,105 @@ func TestSupervisorReloadPreservesFailedBootstrapOutcome(t *testing.T) {
 	}
 }
 
+func TestSupervisorRechecksStaleLocalAfterFenceWriteFails(t *testing.T) {
+	for _, outcome := range []string{"still absent", "registered again"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c, w, store := concurrentFixture(t, 1)
+				req := issueLocal(t, c, 0, 1)
+				runner := w.runners[req.Runner]
+				mustJobStarted(t, c, req.Runner, runner.ID, 42)
+				delete(w.runners, req.Runner)
+				time.Sleep(localContactGrace)
+
+				var probes atomic.Int64
+				w.onGetRunner = func(_ context.Context, name string) (*scaleset.RunnerReference, error) {
+					if name == req.Runner {
+						probes.Add(1)
+					}
+					return w.runners[name], nil
+				}
+				failJournalSave(c, store, false, func(s *state) bool { return s.Leases[req.Runner].Local.Fenced })
+				p := testPlatform(t, ctx, c, &controlledMessages{initial: 1})
+				p.store = store
+				reappeared := outcome == "registered again"
+				reloaded := openOnReload(p, w, func(context.Context) (listenerSession, error) {
+					if reappeared {
+						w.runners[req.Runner], w.busy = runner, true
+					}
+					return &controlledMessages{initial: 1}, nil
+				})
+				router := mustRouter(t, p.loop)
+				original := p.loop
+				defer superviseQueues(t, ctx, cancel, router, p)()
+				synctest.Wait()
+				must(t, original.ctx.Err() != nil && probes.Load() == 1, "failed fence did not suspend the first worker", probes.Load())
+				must(t, !mustLoad(t, store, c.state.Config).Leases[req.Runner].Local.Fenced, "failed fence reached the journal")
+
+				advanceTime(listenerRetryDelay)
+				recvWake(t, reloaded, "replacement session did not open")
+				must(t, probes.Load() == 2, "first placement after reload did not recheck the stale runner", probes.Load())
+				saved := mustLoad(t, store, c.state.Config)
+				if reappeared {
+					must(t, !saved.Leases[req.Runner].Local.Fenced && w.dispatched == 0, "registered runner was replaced")
+					expectRenewal(t, router, req, true)
+				} else {
+					must(t, saved.Leases[req.Runner].Local.Fenced && w.dispatched == 1, "absent runner still counted as supply")
+				}
+			})
+		})
+	}
+}
+
+func TestLocalProbeGraceAcrossReload(t *testing.T) {
+	for _, restart := range []string{"same registration", "new registration", "cold start"} {
+		t.Run(restart, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store := concurrentFixture(t, 1)
+				req := issueLocal(t, c, 0, 1)
+				mustJobStarted(t, c, req.Runner, w.runners[req.Runner].ID, 42)
+				time.Sleep(time.Minute)
+				must(t, mustRenew(t, c, req).Continue, "live runner could not renew")
+				time.Sleep(time.Minute)
+
+				saved := mustLoad(t, store, c.state.Config)
+				next := &coordinator{state: saved, runners: w, logger: c.logger}
+				if restart == "new registration" {
+					saved.Leases[req.Runner].RunnerID++
+					w.runners[req.Runner].ID = saved.Leases[req.Runner].RunnerID
+				}
+				if restart != "cold start" {
+					next.carryRuntimeLimits(c)
+				}
+				probes := 0
+				w.onGetRunner = func(_ context.Context, name string) (*scaleset.RunnerReference, error) {
+					probes++
+					return w.runners[name], nil
+				}
+				probe := func() {
+					t.Helper()
+					fenced, err := next.probeStaleLocal(t.Context())
+					noErr(t, err)
+					must(t, !fenced, "registered runner was fenced")
+				}
+				probe()
+				delay := localContactGrace
+				if restart == "same registration" {
+					delay -= time.Minute // Elapsed since the last renewal.
+				}
+				time.Sleep(delay - time.Nanosecond)
+				probe()
+				must(t, probes == 0, "runner was probed before its grace period elapsed")
+				time.Sleep(time.Nanosecond)
+				probe()
+				must(t, probes == 1, "runner was not probed when its grace period elapsed")
+			})
+		})
+	}
+}
+
 func TestStaleLocalProbeTimeoutDoesNotStarveSiblingRenewal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, w, _ := concurrentFixture(t, 2)

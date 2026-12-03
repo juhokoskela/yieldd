@@ -110,6 +110,17 @@ func (c *coordinator) carryRuntimeLimits(previous *coordinator) {
 		c.verificationRetryAt = previous.verificationRetryAt
 		c.verificationRetryDelay = previous.verificationRetryDelay
 	}
+	// The same registration keeps its contact deadline. Placement verifies absence again before fencing.
+	for name, deadline := range previous.localProbeAfter {
+		old, restored := previous.state.Leases[name], c.state.Leases[name]
+		if !old.canProbeLocal() || !restored.canProbeLocal() || old.validateTransition(restored) != nil {
+			continue
+		}
+		if c.localProbeAfter == nil {
+			c.localProbeAfter = make(map[string]time.Time)
+		}
+		c.localProbeAfter[name] = deadline
+	}
 	for name, retry := range previous.cleanupRetry {
 		if l := c.state.Leases[name]; l != nil && l.CleanupIntent {
 			if c.cleanupRetry == nil {
