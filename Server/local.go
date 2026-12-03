@@ -182,16 +182,16 @@ type deviceRunMetadata struct {
 	WorkflowRunID int64 `json:"workflow_run_id,omitempty"`
 }
 
-func (l *lease) runMetadata(slot int) deviceRunMetadata {
+func (l *lease) workflowRunIDForSlot(slot int) int64 {
 	if l == nil || l.Local == nil || l.Local.Slot != slot {
-		return deviceRunMetadata{}
+		return 0
 	}
-	return deviceRunMetadata{WorkflowRunID: l.Local.WorkflowRunID}
+	return l.Local.WorkflowRunID
 }
 
 type deviceAuthorization struct {
-	Continue bool `json:"continue"`
-	deviceRunMetadata
+	Continue      bool  `json:"continue"`
+	WorkflowRunID int64 `json:"workflow_run_id,omitempty"`
 }
 
 func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*deviceAuthorization, error) {
@@ -200,12 +200,12 @@ func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*
 	}
 	a := c.assigned(request.Runner)
 	l := a.lease
-	metadata := l.runMetadata(request.Slot)
+	runID := l.workflowRunIDForSlot(request.Slot)
 	if l == nil || l.CleanupIntent || l.Local == nil || l.Local.Slot != request.Slot || l.Local.Phase != localIssued || l.Local.JobCompleted || l.Local.Fenced {
-		return &deviceAuthorization{Continue: false, deviceRunMetadata: metadata}, nil
+		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if checkedAt, ok := a.busyConfirmedAt[l.Name]; ok && !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && time.Since(checkedAt) < busyCheckInterval {
-		return &deviceAuthorization{Continue: true, deviceRunMetadata: metadata}, nil
+		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	busy, err := a.bootstrap.runnerBusy(ctx, a.state.Config.Repository, l.RunnerID)
 	if err != nil {
@@ -219,16 +219,16 @@ func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*
 		if wasStarted {
 			a.markBusyConfirmed(l.Name)
 		}
-		return &deviceAuthorization{Continue: true, deviceRunMetadata: metadata}, nil
+		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	delete(a.busyConfirmedAt, l.Name)
 	if l.Local.FenceIntent {
-		return &deviceAuthorization{Continue: false, deviceRunMetadata: metadata}, nil
+		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if l.Local.JobStarted {
 		return nil, &deviceError{status: http.StatusServiceUnavailable, message: "GitHub has not confirmed an active runner; execution authorization was not renewed"}
 	}
-	return &deviceAuthorization{Continue: !l.Local.expired(), deviceRunMetadata: metadata}, nil
+	return &deviceAuthorization{Continue: !l.Local.expired(), WorkflowRunID: runID}, nil
 }
 
 func (a *assignment) recordLocalJob(id int, workflowRunID int64, completed bool) error {

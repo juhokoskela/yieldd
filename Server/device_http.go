@@ -351,7 +351,7 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 			if err := c.completeDevice(ctx, r); err != nil {
 				return nil, err
 			}
-			return l.runMetadata(r.Slot), nil
+			return deviceRunMetadata{WorkflowRunID: l.workflowRunIDForSlot(r.Slot)}, nil
 		}},
 		"/v1/decline": {handle: func(_ context.Context, c *coordinator, r deviceRequest) (any, error) {
 			return struct{}{}, c.declineDevice(r)
