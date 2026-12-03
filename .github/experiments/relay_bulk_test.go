@@ -141,7 +141,11 @@ func attachBulkGuest(t *testing.T, dir, relaySocket string) *stack.Stack {
 
 func exchange(t *testing.T, origin net.Listener, conn net.Conn) {
 	t.Helper()
-	const transfers = 4
+	measureExchange(t, origin, conn, 4, nil, nil)
+}
+
+func measureExchange(t *testing.T, origin net.Listener, conn net.Conn, transfers int, startRelay, endRelay func()) {
+	t.Helper()
 	payload := make([]byte, 16<<20)
 	for i := range payload {
 		payload[i] = byte(i + i/256)
@@ -170,6 +174,9 @@ func exchange(t *testing.T, origin net.Listener, conn net.Conn) {
 	var elapsed time.Duration
 	for i := 0; i <= transfers; i++ {
 		if i == 1 {
+			if startRelay != nil {
+				startRelay()
+			}
 			runtime.ReadMemStats(&before)
 		}
 		start := time.Now()
@@ -184,6 +191,9 @@ func exchange(t *testing.T, origin net.Listener, conn net.Conn) {
 		}
 	}
 	runtime.ReadMemStats(&after)
+	if endRelay != nil {
+		endRelay()
+	}
 	noErr(t, <-done)
 	t.Logf("TRANSFER_RESULT %d %.6f %d %d", 2*transfers*len(payload), elapsed.Seconds(), after.TotalAlloc-before.TotalAlloc, after.Mallocs-before.Mallocs)
 }

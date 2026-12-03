@@ -1,12 +1,12 @@
 name: CI
-run-name: Compare ordinary relay throughput on one yieldd guest
+run-name: Isolate the relay change during outbound TCP transfers
 on: workflow_dispatch
 permissions:
   contents: read
 
 jobs:
   compare:
-    name: Ordinary TCP with a fixed guest and paired revisions
+    name: Outbound TCP with independently selected guest and relay
     runs-on: yieldd-macos
     timeout-minutes: 20
     steps:
@@ -41,34 +41,35 @@ jobs:
             (
               cd "$root/Prototypes/RunnerNetwork"
               cp "$GITHUB_WORKSPACE/.github/experiments/relay_bulk_test.go" relay_bulk_probe_test.go
+              cp "$GITHUB_WORKSPACE/.github/experiments/relay_egress_test.go" relay_egress_probe_test.go
               go test -mod=readonly -modfile "$root/.build/network-relay.mod" -c -o "$RUNNER_TEMP/bulk-$revision"
             )
           done
-      - name: Compare ordinary TCP throughput in balanced pairs
+      - name: Measure both relay revisions with each guest held fixed
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PYTHON'
-          import os, random, re, subprocess
+          import itertools, os, random, re, subprocess
           from pathlib import Path
           binaries = Path(os.environ["RUNNER_TEMP"])
           trials = Path("trial").resolve()
-          for mode, test in [("egress", "TestRelayBulkTransfer"), ("ssh", "TestRelayBinaryBulkTransfer")]:
-              orders = [("base", "pr"), ("pr", "base")] * 8
-              random.Random(75).shuffle(orders)
-              for pair, order in enumerate(orders, start=1):
-                  for position, revision in enumerate(order, start=1):
-                      driver = "base" if mode == "ssh" else revision
-                      args = [binaries / f"bulk-{driver}", "-test.v", "-test.timeout=90s", f"-test.run=^{test}$"]
-                      env = dict(os.environ, RELAY_BINARY=str(trials / revision / ".build/yieldd-network-relay"))
-                      result = subprocess.run(args, cwd=trials / driver / "Prototypes/RunnerNetwork",
+          orders = [("base", "pr"), ("pr", "base")]
+          blocks = list(itertools.product(orders, repeat=3)) * 3
+          random.Random(75).shuffle(blocks)
+          for block, (guests, base_order, pr_order) in enumerate(blocks, start=1):
+              for guest in guests:
+                  for position, relay in enumerate(base_order if guest == "base" else pr_order, start=1):
+                      args = [binaries / f"bulk-{guest}", "-test.v", "-test.timeout=90s", "-test.run=^TestSeparateEgressTransfer$"]
+                      env = dict(os.environ, RELAY_TEST_BINARY=str(binaries / f"bulk-{relay}"))
+                      result = subprocess.run(args, cwd=trials / guest / "Prototypes/RunnerNetwork",
                                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                       if result.returncode:
                           print(result.stdout, flush=True)
                           result.check_returncode()
-                      metrics = re.search(r"TRANSFER_RESULT (\d+ [\d.]+ \d+ \d+)", result.stdout)
-                      cpu = re.search(r"HELPER_CPU ([\d.]+)", result.stdout)
-                      if not metrics or (mode == "ssh" and not cpu):
+                      speed = re.search(r"TRANSFER_RESULT (\d+ [\d.]+) \d+ \d+", result.stdout)
+                      cost = re.search(r"RELAY_COST (\d+ \d+ [\d.]+)", result.stdout)
+                      if not speed or not cost:
                           raise RuntimeError(result.stdout)
-                      print(f"PAIRED_RESULT {mode} {pair} {position} {revision} {metrics[1]} {cpu[1] if cpu else '-'}", flush=True)
+                      print(f"EGRESS_RESULT {block} {guest} {position} {relay} {speed[1]} {cost[1]}", flush=True)
           PYTHON
