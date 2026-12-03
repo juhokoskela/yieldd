@@ -590,6 +590,41 @@ func TestRunHidesStaleOffersWhileSessionCloseBlocks(t *testing.T) {
 	})
 }
 
+func TestFailedRouteMigrationReloadPreservesScaleSetID(t *testing.T) {
+	for _, journal := range []string{"missing", "changed scale set"} {
+		t.Run(journal, func(t *testing.T) {
+			c, _, store := newFixture(t)
+			dir := store.root.Name()
+			noErr(t, store.Close())
+			route := c.state.Config
+			route.Fallback = `"other-provider"`
+			noErr(t, os.Chmod(dir, 0o500))
+			p, err := openPlatformCoordinator(t.Context(), route, dir, testToken, false, 1)
+			noErr(t, os.Chmod(dir, 0o700))
+			noErr(t, err)
+			defer closeCoordinators(p)
+			previous := p.loop.worker
+			must(t, isJournalWrite(p.startupJournalErr) && p.pendingInitialSave && previous.state.ScaleSetID == c.state.ScaleSetID, "expected pending migration with known scale set")
+			router := mustRouter(t, p.loop)
+			if journal == "missing" {
+				noErr(t, p.store.root.Remove("state.json"))
+			} else {
+				changed := *c.state
+				changed.ScaleSetID++
+				noErr(t, p.store.save(&changed))
+			}
+			err = p.reload(t.Context(), router, previous)
+			mustf(t, err != nil, "reload accepted scale set %d, previously %d", p.loop.worker.state.ScaleSetID, c.state.ScaleSetID)
+
+			noErr(t, p.store.save(c.state))
+			noErr(t, p.reload(t.Context(), router, previous))
+			saved, err := p.store.read()
+			noErr(t, err)
+			must(t, saved.Owner == c.state.Owner && saved.ScaleSetID == c.state.ScaleSetID && saved.Config == route, "valid route migration did not recover", saved)
+		})
+	}
+}
+
 func TestColdStartupFreshUnwritableQueueSuspendsWithoutBlockingSibling(t *testing.T) {
 	badDir, goodDir := t.TempDir(), t.TempDir()
 	noErr(t, os.Chmod(goodDir, 0o700))

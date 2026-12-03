@@ -363,16 +363,17 @@ func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, 
 	prevState := previous.state
 	saved, err := p.store.read()
 	if err != nil {
-		if !p.pendingInitialSave || !errors.Is(err, os.ErrNotExist) {
+		if !p.pendingInitialSave || prevState.ScaleSetID != 0 || !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		saved = &state{Config: prevState.Config, Owner: prevState.Owner}
 	} else if p.pendingInitialSave && !saved.Config.sameRoute(prevState.Config) {
-		if saved.Owner != prevState.Owner || saved.validateRouteChange(prevState.Config) != nil {
-			return errors.New("saved journal belongs to a different queue")
+		if err := saved.validateRouteChange(prevState.Config); err != nil {
+			return err
 		}
 		saved.Config = prevState.Config
-	} else if saved.Owner != prevState.Owner || !saved.Config.sameRoute(prevState.Config) || (prevState.ScaleSetID != 0 && saved.ScaleSetID != prevState.ScaleSetID) {
+	}
+	if saved.Owner != prevState.Owner || !saved.Config.sameRoute(prevState.Config) || (prevState.ScaleSetID != 0 && saved.ScaleSetID != prevState.ScaleSetID) {
 		return errors.New("saved journal belongs to a different queue")
 	}
 	for name, observed := range previous.observedExpired {
