@@ -1,57 +1,18 @@
 name: CI
-run-name: Relay race and dependency cache on yieldd
+run-name: SwiftPM dependency resolution on yieldd
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   measure:
-    name: Measure both Relay versions on one yieldd guest
+    name: Compare fresh resolutions on one yieldd guest
     runs-on: yieldd-macos
-    timeout-minutes: 20
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: 97f74debe49650645bb42ad07309cc1b242fddeb
-          path: .build/stock-source
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        with:
-          go-version-file: Prototypes/RunnerNetwork/go.mod
-          cache-dependency-path: Prototypes/RunnerNetwork/go.sum
-      - name: Compile the two race suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          sysctl hw.ncpu hw.memsize
-          for version in stock fixed; do
-            root="$GITHUB_WORKSPACE"
-            if [ "$version" = stock ]; then root="$root/.build/stock-source"; fi
-            bash "$root/Scripts/build-network-relay.sh"
-            (cd "$root/Prototypes/RunnerNetwork" && go test -c -race -modfile "$root/.build/network-relay.mod" -o "$RUNNER_TEMP/relay-$version")
-          done
-      - name: Run both complete suites in both orders
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd Prototypes/RunnerNetwork
-          python3 - "$RUNNER_TEMP" <<'PY'
-          import os, resource, subprocess, sys, time
-          failed = False
-          for version in ('stock', 'fixed', 'fixed', 'stock'):
-              before = resource.getrusage(resource.RUSAGE_CHILDREN)
-              start = time.monotonic()
-              result = subprocess.run([os.path.join(sys.argv[1], 'relay-' + version), '-test.v', '-test.timeout=90s'])
-              elapsed = time.monotonic() - start
-              after = resource.getrusage(resource.RUSAGE_CHILDREN)
-              cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-              print(f'RELAY_RESULT {version} {result.returncode} {elapsed:.3f} {cpu:.3f}', flush=True)
-              failed |= version == 'fixed' and result.returncode != 0
-          sys.exit(failed)
-          PY
-      - name: Resolve the pinned Swift dependencies
+      - name: Identify the pinned package
         id: swift
         shell: bash
         run: |
@@ -59,12 +20,40 @@ jobs:
           repo_root="$GITHUB_WORKSPACE"
           prototype_dir="$repo_root/Prototypes/RunnerNetwork"
           source Scripts/prepare-runner-container.sh
-          pins=$(shasum -a 256 "$container_source/Package.resolved" | cut -d' ' -f1)
-          echo "pins=$pins" >> "$GITHUB_OUTPUT"
-          swift package --package-path "$container_source" resolve
-          git -C "$container_source" diff --exit-code HEAD -- Package.resolved
-      - name: Save SwiftPM dependency repositories
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+          echo "package=$container_source" >> "$GITHUB_OUTPUT"
+          echo "pins=$(shasum -a 256 "$container_source/Package.resolved" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Restore dependency repositories from the yieldd archive service
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/Library/Caches/org.swift.swiftpm/repositories
           key: experiment-relay-spm-mirrors-v1-yieldd-macos-${{ steps.swift.outputs.pins }}
+          fail-on-cache-miss: true
+      - name: Resolve all locked dependencies in both orders
+        shell: bash
+        env:
+          PACKAGE: ${{ steps.swift.outputs.package }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile, time
+          from pathlib import Path
+          package = Path(os.environ['PACKAGE'])
+          mirror = Path.home() / 'Library/Caches/org.swift.swiftpm/repositories'
+          locked = {p['identity']: p['state']['revision'] for p in json.loads((package / 'Package.resolved').read_text())['pins']}
+          for mode in ('cold', 'mirrors', 'mirrors', 'cold'):
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+                  cache = Path(tmp) / 'cache'
+                  scratch = Path(tmp) / 'scratch'
+                  cache.mkdir()
+                  if mode == 'mirrors':
+                      subprocess.run(['cp', '-cR', mirror, cache / 'repositories'], check=True)
+                  start = time.monotonic()
+                  subprocess.run(['swift', 'package', '--package-path', package, '--cache-path', cache, '--scratch-path', scratch, 'resolve'], check=True)
+                  duration = time.monotonic() - start
+                  deps = json.loads((scratch / 'workspace-state.json').read_text())['object']['dependencies']
+                  got = {p['packageRef']['identity']: p['state']['checkoutState']['revision'] for p in deps}
+                  if got != locked:
+                      raise RuntimeError('Resolved revisions differ from Package.resolved')
+                  print(f'RESOLVE_RESULT {mode} {duration:.3f} {len(got)}', flush=True)
+          PY
+          git -C "$PACKAGE" diff --exit-code HEAD -- Package.resolved
