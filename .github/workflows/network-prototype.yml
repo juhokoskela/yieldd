@@ -91,7 +91,7 @@ jobs:
           done
           cp Sources/Yieldd/PacketSocket.swift "$target"
       - name: Build and check without a VM or installed Container service
-        run: GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
+        run: RELAY_TRIAL_FAILURE_FILE="$RUNNER_TEMP/relay-trial-failure" GITHUB_EVENT_NAME=pull_request bash Prototypes/RunnerNetwork/check.sh
       - name: Build the Container installer without installing it
         run: Scripts/build-runner-container.sh
       - name: Record workload results
@@ -116,3 +116,5 @@ jobs:
         with:
           path: ${{ steps.swift.outputs.package }}/.build
           key: experiment-relay-spm-build-v1-${{ inputs.pool }}-${{ steps.swift.outputs.toolchain }}-${{ steps.swift.outputs.pins }}
+      - name: Require every original check to pass
+        run: test ! -f "$RUNNER_TEMP/relay-trial-failure"
