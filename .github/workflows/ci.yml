@@ -68,8 +68,9 @@ jobs:
       - name: Verify cache authorization and archive transfers
         working-directory: Prototypes/RunnerNetwork
         env:
+          GOFLAGS: -count=1
           YIELDD_TEST_CACHE: ${{ github.workspace }}/.build/yieldd.app/Contents/Helpers/yieldd-cache-server
-        run: bash test-race.sh -count=1 -run '^TestArchiveRouting$' .
+        run: bash test-race.sh -run '^TestArchiveRouting$' .
 
       - name: Build coordinator protocol fixture
         working-directory: Server
