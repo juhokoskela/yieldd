@@ -213,13 +213,13 @@ func TestDeviceRouterSchedulingAndIsolation(t *testing.T) {
 		mustAccept(t, c3, req3)
 		saved := mustLoad(t, store3, c3.state.Config)
 		q := newDeviceQueue(nil)
-		noErr(t, q.restore(saved))
+		noErr(t, q.rebind(saved))
 		q.pollNow(0)
 		_, ok := q.claim("another", "other")
 		must(t, !ok, "issued assignment lost local hold")
 		other := *saved
 		other.Owner = testDevice
-		must(t, q.restore(&other) != nil, "overlapping assignments accepted")
+		must(t, q.rebind(&other) != nil, "overlapping assignments accepted")
 		c3.device, c3.state = q, saved
 		mustComplete(t, c3, req3)
 		q.pollNow(0)

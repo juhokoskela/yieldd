@@ -154,7 +154,7 @@ func (q *deviceQueue) wakeNext() {
 	}
 }
 
-func (q *deviceQueue) restore(s *state) error {
+func (q *deviceQueue) rebind(s *state) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, l := range s.Leases {
@@ -162,10 +162,24 @@ func (q *deviceQueue) restore(s *state) error {
 			continue
 		}
 		slot := &q.slots[l.Local.Slot]
-		if slot.owner != "" {
+		if slot.owner != "" && slot.owner != s.Owner {
 			return errors.New("multiple local assignments occupy one Mac slot; recover their original coordinators before combining repositories")
 		}
+	}
+	for i := range q.slots {
+		slot := &q.slots[i]
+		l := s.Leases[slot.runner]
+		if slot.owner == s.Owner && (l == nil || l.Local == nil || l.Local.Slot != i) {
+			q.release(slot)
+		}
+	}
+	for _, l := range s.Leases {
+		if l.Local == nil {
+			continue
+		}
+		slot := &q.slots[l.Local.Slot]
 		slot.owner, slot.runner = s.Owner, l.Name
+		slot.availableUntil = time.Time{}
 	}
 	q.publish(s)
 	return nil
@@ -227,15 +241,13 @@ func (q *deviceQueue) publish(s *state) {
 			continue
 		}
 		prevOffer, prevLease := slot.offer, slot.lease
-		slot.offer = nil
 		l := s.Leases[slot.runner]
 		if l == nil || l.Local == nil {
-			slot.releasedOwner = slot.owner
-			slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
-			if slot.polling {
-				q.advertiseIdle(slot)
-			}
-		} else if !l.CleanupIntent && l.Local.Phase == localOffered {
+			q.release(slot)
+			continue
+		}
+		slot.offer, slot.lease = nil, localLease{}
+		if !l.CleanupIntent && l.Local.Phase == localOffered {
 			slot.offer = &deviceOffer{Slot: i, Owner: s.Owner, Runner: l.Name, Repository: s.Config.Repository, Platform: s.Config.platform(), Architecture: "arm64"}
 			slot.lease = *l.Local
 		}
@@ -243,6 +255,17 @@ func (q *deviceQueue) publish(s *state) {
 			slot.notify()
 		}
 	}
+}
+
+// Caller holds q.mu. An outstanding long poll can advertise the released slot immediately.
+func (q *deviceQueue) release(slot *deviceSlot) {
+	slot.releasedOwner = slot.owner
+	slot.owner, slot.runner, slot.availableUntil = "", "", time.Time{}
+	slot.offer, slot.lease = nil, localLease{}
+	if slot.polling {
+		q.advertiseIdle(slot)
+	}
+	slot.notify()
 }
 
 func (q *deviceQueue) pollNow(index int) *deviceOffer {
@@ -262,30 +285,77 @@ func (q *deviceQueue) pollNow(index int) *deviceOffer {
 	return &offer
 }
 
+type deviceRoute struct {
+	loop    *coordinatorLoop
+	drained *coordinator
+}
+
 type deviceRouter struct {
 	device string
 	queue  *deviceQueue
-	loops  map[string]*coordinatorLoop
+	mu     sync.RWMutex
+	routes map[string]deviceRoute
 }
 
 func newDeviceRouter(device string, loops []*coordinatorLoop) (*deviceRouter, error) {
-	d := &deviceRouter{device: device, loops: make(map[string]*coordinatorLoop)}
+	d := &deviceRouter{device: device, routes: make(map[string]deviceRoute)}
 	wake := make(map[string]chan struct{}, len(loops))
 	for _, loop := range loops {
 		owner := loop.worker.state.Owner
-		if _, exists := d.loops[owner]; exists {
+		if _, exists := d.routes[owner]; exists {
 			return nil, errors.New("duplicate coordinator queue identity")
 		}
-		d.loops[owner], wake[owner] = loop, loop.capacityChanged
+		d.routes[owner], wake[owner] = deviceRoute{loop: loop}, loop.capacityChanged
 	}
 	d.queue = newDeviceQueue(wake)
 	for _, loop := range loops {
-		if err := d.queue.restore(loop.worker.state); err != nil {
+		if err := d.queue.rebind(loop.worker.state); err != nil {
 			return nil, err
 		}
 		loop.worker.device = d.queue
 	}
 	return d, nil
+}
+
+func (q *deviceQueue) suspend(owner string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.slots {
+		slot := &q.slots[i]
+		if slot.owner != owner || slot.offer == nil {
+			continue
+		}
+		slot.offer, slot.lease = nil, localLease{}
+		slot.notify()
+	}
+}
+
+func (d *deviceRouter) suspend(owner string) {
+	d.mu.Lock()
+	d.routes[owner] = deviceRoute{}
+	d.mu.Unlock()
+	d.queue.suspend(owner)
+}
+
+// A stopped worker with a durably empty journal can answer repeated completions
+// without running provider operations or accepting new work.
+func (d *deviceRouter) finishDrained(worker *coordinator) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.routes[worker.state.Owner] = deviceRoute{drained: worker}
+}
+
+func (d *deviceRouter) rebind(loop *coordinatorLoop) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.queue.rebind(loop.worker.state); err != nil {
+		return err
+	}
+	owner := loop.worker.state.Owner
+	loop.worker.device = d.queue
+	loop.capacityChanged = d.queue.wake[owner]
+	d.routes[owner] = deviceRoute{loop: loop}
+	return nil
 }
 
 func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*deviceOffer, error) {
@@ -318,10 +388,22 @@ func (d *deviceRouter) poll(ctx context.Context, request deviceRequest) (*device
 	}
 }
 
+func (d *deviceRouter) drainedWorker(owner string) *coordinator {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.routes[owner].drained
+}
+
 func (d *deviceRouter) invokeCall(ctx context.Context, request deviceRequest, renewal bool, run func(context.Context, *coordinator) error) error {
-	loop := d.loops[request.Owner]
-	if loop == nil {
+	d.mu.RLock()
+	route, known := d.routes[request.Owner]
+	d.mu.RUnlock()
+	if !known {
 		return &deviceError{status: http.StatusConflict, message: "coordinator queue identity does not match; retain local recovery state"}
+	}
+	loop := route.loop
+	if loop == nil {
+		return &deviceError{status: http.StatusServiceUnavailable, message: "coordinator is stopping; retry with the same recovery state"}
 	}
 	invoke := loop.invoke
 	if renewal {

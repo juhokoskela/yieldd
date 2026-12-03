@@ -45,6 +45,8 @@ type missingWorkflowRun struct{ id int64 }
 
 func (e *missingWorkflowRun) Error() string { return fmt.Sprintf("workflow run %d is missing", e.id) }
 
+const maxRateLimitWait = time.Hour
+
 func githubResponseError(response *http.Response) error {
 	failure := &apiError{response.StatusCode}
 	if failure.status != http.StatusForbidden && failure.status != http.StatusTooManyRequests {
@@ -52,13 +54,16 @@ func githubResponseError(response *http.Response) error {
 	}
 	now := time.Now()
 	var until time.Time
-	if retry, err := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 31); err == nil {
-		until = now.Add(time.Duration(retry) * time.Second)
+	if retry, err := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 64); err == nil && retry > 0 {
+		until = now.Add(time.Duration(min(retry, uint64(maxRateLimitWait/time.Second))) * time.Second)
 	}
 	exhausted := response.Header.Get("X-RateLimit-Remaining") == "0"
 	if exhausted {
-		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && time.Unix(reset, 0).After(until) {
-			until = time.Unix(reset, 0)
+		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			deadline := time.Unix(min(reset, now.Add(maxRateLimitWait).Unix()), 0)
+			if deadline.After(now) && deadline.After(until) {
+				until = deadline
+			}
 		}
 	}
 	if failure.status == http.StatusForbidden && !exhausted && until.IsZero() {

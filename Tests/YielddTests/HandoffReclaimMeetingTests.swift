@@ -69,8 +69,10 @@ func authorizationAbortPrepareAnchoringAndGenerationIsolation() throws {
     var now: TimeInterval = 100
     let prep = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {}, currentTime: { now })
     prep.prepare(runner: offerLinux.runner)
+    let acceptedAt = prep.captureTimestamp()
+    now += 75
     #expect(prep.abort(reason: .reclaimed, expectedRunner: offerLinux.runner))
-    prep.start(offerLinux)
+    prep.start(offerLinux, authorizedAt: acceptedAt)
     #expect(throws: ConnectedExecutionError.reclaimed) { try prep.check() }
     prep.stop()
 
@@ -485,6 +487,27 @@ func timedMeetingModeExpiresViaScheduledTimerAndParallelGuestsDoNotBlockEachOthe
 }
 
 @Test
+func wallClockJumpsLeaveWakeAndThermalHoldDownsOnTheirOriginalDeadlines() throws {
+    let fixture = try AgentControlFixture(thermal: .fair)
+    let control = fixture.control
+    _ = try fixture.meetingMode(enabled: true, cpus: 4)
+    control.sleepCoordinator.handleSystemDidWake()
+    fixture.thermal.withLock { $0 = .nominal }
+    fixture.elapsed.withLock { $0 = 29 }
+    for jump in [86_400.0, -172_800.0] {
+        fixture.now.withLock { $0.addTimeInterval(jump) }
+        #expect(control.snapshot.admissionReasons?.contains(.wakeHoldDown) == true)
+        #expect(control.effectiveLinuxCPUs == 2)
+    }
+    fixture.elapsed.withLock { $0 = 30 }
+    #expect(control.snapshot.admissionReasons?.contains(.wakeHoldDown) == false)
+    fixture.elapsed.withLock { $0 = 599 }
+    #expect(control.effectiveLinuxCPUs == 2)
+    fixture.elapsed.withLock { $0 = 600 }
+    #expect(control.effectiveLinuxCPUs == 4)
+}
+
+@Test
 func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws {
     // 1. Aborts latch before parallel relay severs & bounded duration
     let f = try AgentControlFixture()
@@ -500,9 +523,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     #expect(events.withLock { $0 }.prefix(4).allSatisfy { $0.hasPrefix("abort-") })
 
     // 2. Foreground sleep coordinator aborts, severs, holds across sleep, 30s after wake
-    let now = Mutex(Date(timeIntervalSince1970: 5_000_000))
-    let coord = ConnectedSleepCoordinator(currentDate: { now.withLock { $0 } })
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let foreground = try AgentControlFixture()
+    let coord = foreground.control.sleepCoordinator
+    coord.setStateCallbacks(onWillSleep: nil, onDidWake: nil)
+    let auth = ConnectedExecutionAuthorization { _, _ in throw TestFailure.unexpectedBackendCall } checkCancellation: {}
     let severed = Mutex(false)
     coord.register(worker: "linux-0", handler: .init(
         abort: { auth.abort(reason: $0, expectedRunner: $1) }, severNetwork: { _ in severed.withLock { $0 = true } }, applyCPUQuota: { _, _ in }))
@@ -511,20 +535,20 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     coord.handleSystemWillSleep()
     #expect(severed.withLock { $0 } && coord.isPausedForWake() && !coord.beginAssignment())
     #expect(throws: ConnectedExecutionError.sleepInterrupted) { try auth.check() }
-    now.withLock { $0 = $0.addingTimeInterval(3600) }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(3600); #expect(coord.isPausedForWake() && !coord.beginAssignment())
     coord.handleSystemDidWake()
-    now.withLock { $0 = $0.addingTimeInterval(15) }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
-    now.withLock { $0 = $0.addingTimeInterval(16) }; #expect(!coord.isPausedForWake() && coord.beginAssignment())
+    foreground.advance(15); #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(16); #expect(!coord.isPausedForWake() && coord.beginAssignment())
 
     // 3. Sleep handler never blocks on slow powerStatus()
     let temp = try TempDirectory(prefix: "sleep-nonblock")
     _ = try RunnerLeaseStore(directory: temp.url)
-    let now3 = Mutex(Date(timeIntervalSince1970: 8_000_000))
+    let now3 = Mutex<TimeInterval>(0)
     let powerEntered = DispatchSemaphore(value: 0), releasePower = DispatchSemaphore(value: 0), blockPower = Mutex(true)
     let ctl = ConnectedAgentControl(directory: temp.url, powerStatus: {
         if blockPower.withLock({ let b = $0; $0 = false; return b }) { powerEntered.signal(); _ = releasePower.wait(timeout: .now() + 5) }
         return hostPower()
-    }, thermalState: { .nominal }, isDarkWake: { false }, currentDate: { now3.withLock { $0 } }, notificationName: nil)
+    }, thermalState: { .nominal }, isDarkWake: { false }, currentMonotonicTime: { now3.withLock { $0 } }, notificationName: nil)
     ctl.markReady()
     let aborted3 = Mutex(false)
     ctl.sleepCoordinator.register(worker: "linux-0", handler: .init(
@@ -536,10 +560,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     ctl.sleepCoordinator.handleSystemWillSleep()
     #expect(continuousMonotonicSeconds() - t1 < 0.5 && aborted3.withLock { $0 })
     releasePower.signal(); #expect(pollDone.wait(timeout: .now() + 2) == .success)
-    now3.withLock { $0 = $0.addingTimeInterval(3600) }; #expect(!ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
+    now3.withLock { $0 += 3600 }; #expect(!ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
     ctl.sleepCoordinator.handleSystemDidWake()
-    now3.withLock { $0 = $0.addingTimeInterval(15) }; #expect(!ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
-    now3.withLock { $0 = $0.addingTimeInterval(16) }; #expect(ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
+    now3.withLock { $0 += 15 }; #expect(!ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
+    now3.withLock { $0 += 16 }; #expect(ctl.beginAssignment(worker: "linux-0", offer: testOffer(.linux)))
 
     // 4. Reclaim captures runner UUID and never aborts replacement after resume
     let f4 = try AgentControlFixture(linuxSlots: 1)

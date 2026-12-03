@@ -115,11 +115,13 @@ final class AgentControlFixture: Sendable {
     let thermal: OSAllocatedUnfairLock<HostThermalState>
     let darkWake: OSAllocatedUnfairLock<Bool>
     let now: OSAllocatedUnfairLock<Date>
+    let elapsed: OSAllocatedUnfairLock<TimeInterval>
     let control: ConnectedAgentControl
 
     init(power: HostPowerStatus = hostPower(), thermal: HostThermalState = .nominal, darkWake: Bool = false,
          now: Date = Date(timeIntervalSince1970: 1_000_000), liveClock: Bool = false,
          hardware: HostHardwareProfile = HostHardwareProfile(modelIdentifier: "Mac16,7", logicalCPUs: 16),
+         synchronizePauseDirectory: @escaping @Sendable (URL) throws -> Void = synchronizeRunnerState,
          notificationName: String? = nil, ready: Bool = true, linuxSlots: Int = 0, memoryGiB: UInt64 = 48) throws {
         temp = try TempDirectory(prefix: "agent-ctl")
         _ = try RunnerLeaseStore(directory: temp.url)
@@ -127,10 +129,14 @@ final class AgentControlFixture: Sendable {
         let th = OSAllocatedUnfairLock(initialState: thermal)
         let dw = OSAllocatedUnfairLock(initialState: darkWake)
         let n = OSAllocatedUnfairLock(initialState: now)
+        let elapsed = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+        self.elapsed = elapsed
         self.power = p; self.thermal = th; self.darkWake = dw; self.now = n
         control = ConnectedAgentControl(directory: temp.url, powerStatus: { p.withLock { $0 } },
             thermalState: { th.withLock { $0 } }, isDarkWake: { dw.withLock { $0 } },
-            currentDate: { liveClock ? Date() : n.withLock { $0 } }, hardwareProfile: hardware, notificationName: notificationName)
+            currentDate: { liveClock ? Date() : n.withLock { $0 } },
+            currentMonotonicTime: { liveClock ? continuousMonotonicSeconds() : elapsed.withLock { $0 } },
+            synchronizePauseDirectory: synchronizePauseDirectory, hardwareProfile: hardware, notificationName: notificationName)
         if linuxSlots > 0 {
             let workers = (0..<linuxSlots).map { ConnectedWorker(backend: .linux(containerURL: URL(fileURLWithPath: "/usr/bin/true")), slot: $0) }
             control.configure(workers: workers, memory: RunnerMemoryAdmission(physicalMemoryBytes: memoryGiB * .gib))
@@ -143,7 +149,10 @@ final class AgentControlFixture: Sendable {
         try control.request(AgentControlRequest(action: "meeting-mode", durationSeconds: duration, enabled: enabled, cpus: cpus).encodedCommand())
     }
 
-    func advance(_ seconds: TimeInterval) { now.withLock { $0 = $0.addingTimeInterval(seconds) } }
+    func advance(_ seconds: TimeInterval) {
+        now.withLock { $0.addTimeInterval(seconds) }
+        elapsed.withLock { $0 += seconds }
+    }
 }
 
 func runTestConnectedClient(

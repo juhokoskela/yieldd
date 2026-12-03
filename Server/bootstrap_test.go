@@ -354,7 +354,7 @@ func TestBootstrapLookupsAndConcurrency(t *testing.T) {
 					noErr(t, err)
 				}
 				c.state, c.device = mustLoad(t, store, c.state.Config), newDeviceQueue(nil)
-				noErr(t, c.device.restore(c.state))
+				noErr(t, c.device.rebind(c.state))
 				before := len(w.events)
 				mustDemand(t, c, 3)
 				must(t, c.verificationPaused(), "missing verification pause")

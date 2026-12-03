@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -495,4 +496,161 @@ func TestLocalAuthorization(t *testing.T) {
 		wrong.Slot++
 		must(t, !mustRenew(t, c, wrong).Continue, "wrong slot renewed")
 	})
+}
+
+func TestAcceptedExpiryRechecksDemandWithoutAnotherCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		live               int
+		readErr            error
+		blocked, localOnly bool
+		wantDispatch       int
+	}{
+		{name: "no work"},
+		{name: "work remains", live: 1, wantDispatch: 1},
+		{name: "read unavailable", readErr: context.DeadlineExceeded},
+		{name: "hosted blocked", live: 1, blocked: true},
+		{name: "local only with idle slot", localOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, _, req := localFixture(t)
+				w.generateErr = context.DeadlineExceeded
+				_, err := c.acceptDevice(t.Context(), req)
+				must(t, err != nil, "expected interrupted registration")
+				w.generateErr = nil
+				c.hostedDisabled = tc.blocked
+				if tc.localOnly {
+					c.state.Config.LocalOnly, c.state.Config.Fallback = true, ""
+				}
+				loop, router := startLoop(t, c)
+				if tc.localOnly {
+					router.queue.setPolling(0, true)
+				}
+				w.assignedJobs, w.demandErr = tc.live, tc.readErr
+				mustLoopDemand(t, loop, 1)
+				time.Sleep(registrationLifetime)
+				synctest.Wait()
+				must(t, c.state.Leases[req.Runner] == nil && w.dispatched == tc.wantDispatch && w.demandCalls > 0,
+					"unexpected expiry reconciliation", c.names(), w.dispatched, w.demandCalls)
+				if tc.localOnly {
+					must(t, len(c.state.Leases) == 0, "local offer placed on stale demand")
+				}
+				if tc.blocked {
+					must(t, slices.Contains(router.queue.waiting, c.state.Owner), "owner missing from capacity queue")
+				}
+				if tc.readErr != nil {
+					must(t, !c.demandRetryAt.IsZero(), "demand retry was not armed")
+				}
+			})
+		})
+	}
+}
+
+func TestStaleLocalProbeWaitsForOutstandingOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		w.assignedJobs = 2
+		started, offer := issuedWithSiblingOffer(t, c, 2)
+		mustJobStarted(t, c, started.Runner, c.state.Leases[started.Runner].RunnerID, 0)
+		c.localProbeAfter[started.Runner] = time.Now()
+		var probed string
+		w.onGetRunner = func(ctx context.Context, name string) (*scaleset.RunnerReference, error) {
+			probed = name
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		loop, router := startLoop(t, c)
+		accepted := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			time.Sleep(time.Second)
+			accepted <- requestDevice(router.deviceHandler(testToken), "accept", requestFor(offer))
+		}()
+		mustLoopDemand(t, loop, 2)
+		response := <-accepted
+		mustf(t, response.Code == http.StatusOK, "timely acceptance returned HTTP %d: %s", response.Code, response.Body.String())
+		mustLoopDemand(t, loop, 2)
+		must(t, probed == started.Runner, "stale runner was not probed after acceptance")
+	})
+}
+
+func TestStrandedStartedLeaseRequiresConfirmedAbsence(t *testing.T) {
+	for _, result := range []string{"absent", "present", "lookup failure"} {
+		t.Run(result, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w, store := concurrentFixture(t, 1)
+				req := issueLocal(t, c, 0, 1)
+				id := c.state.Leases[req.Runner].RunnerID
+				mustJobStarted(t, c, req.Runner, id, 0)
+				time.Sleep(time.Minute)
+				must(t, mustRenew(t, c, req).Continue, "cached renewal denied")
+				if result != "present" {
+					delete(w.runners, req.Runner)
+				}
+				if result == "lookup failure" {
+					w.lookupErr = errors.New("offline")
+				}
+				time.Sleep(localContactGrace - time.Minute)
+				mustDemand(t, c, 1)
+				must(t, !c.state.Leases[req.Runner].Local.Fenced, "cached renewal did not extend grace")
+				time.Sleep(time.Minute + time.Second)
+				mustDemand(t, c, 1)
+				wantFence := result == "absent"
+				got := mustLoad(t, store, c.state.Config).Leases[req.Runner].Local
+				must(t, got.Fenced == wantFence && (w.dispatched == 1) == wantFence && c.device.slots[0].runner == req.Runner,
+					"unexpected stale reconciliation", got, w.dispatched)
+				if wantFence {
+					must(t, w.demandCalls > 0 && !mustRenew(t, c, req).Continue, "fenced lease was renewed or replaced without live demand")
+					mustJobCompleted(t, c, req.Runner, id, 54321, "succeeded")
+					got = mustLoad(t, store, c.state.Config).Leases[req.Runner].Local
+					must(t, got.JobCompleted && got.WorkflowRunID == 54321, "late completion lost", got)
+					mustComplete(t, c, req)
+					must(t, c.device.slots[0].owner == "", "completion retained fenced slot")
+				}
+			})
+		})
+	}
+}
+
+func TestExpiredStartupRemainsRetractedOnReload(t *testing.T) {
+	for _, cause := range []string{"surplus", "renew"} {
+		t.Run(cause, func(t *testing.T) {
+			c, w, store, req := localFixture(t)
+			mustAccept(t, c, req)
+			if cause == "renew" {
+				c.state.Leases[req.Runner].Local.Expires = time.Now().Add(2 * localStartupLifetime)
+			}
+			writes := 0
+			c.save = func(s *state) error {
+				writes++
+				return store.save(s)
+			}
+			for range 2 {
+				if cause == "surplus" {
+					mustDemand(t, c, 0)
+				} else {
+					must(t, !mustRenew(t, c, req).Continue, "expired idle runner renewed")
+				}
+			}
+			c.state = mustLoad(t, store, c.state.Config)
+			must(t, c.state.Leases[req.Runner].Local.Expires.Equal(expiredSentinel) && writes == 1,
+				"expiry was not durably retracted exactly once", writes)
+			w.busy = true
+			must(t, mustRenew(t, c, req).Continue && c.state.Leases[req.Runner].Local.JobStarted, "busy runner was not promoted")
+		})
+	}
+}
+
+func TestAcceptedLocalKeepsQueueServingAfterCleanupFailure(t *testing.T) {
+	c, w, _, req := localFixture(t)
+	w.generateErr = context.DeadlineExceeded
+	_, err := c.acceptDevice(t.Context(), req)
+	must(t, err != nil, "expected interrupted registration")
+	w.generateErr = nil
+	c.state.Leases[req.Runner].Local.Expires = expiredSentinel
+	w.runner = &scaleset.RunnerReference{ID: 7, Name: req.Runner, RunnerScaleSetID: c.state.ScaleSetID + 1}
+	mustDemand(t, c, 1)
+	must(t, c.paused != nil && strings.Contains(c.paused.Error(), "identity does not match"), "permanent cleanup failure did not pause provisioning", c.paused)
+	must(t, len(c.state.Leases) == 1 && c.state.Leases[req.Runner].Local.Phase == localAccepted && c.device.slots[0].runner == req.Runner,
+		"cleanup failure lost accepted reservation")
 }

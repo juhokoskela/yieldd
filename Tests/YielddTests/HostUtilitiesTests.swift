@@ -26,14 +26,37 @@ func signalMonitorHandlesTimeoutFailedInstallAndCaughtSignal() throws {
 func executableLocatorFindsToolsAndRejectsBadPathsAndNames() throws {
     let temp = try TempDirectory(prefix: "yieldd-locator"), exe = temp.child("tool")
     try writeExecutable(at: exe, contents: "")
-    #expect(try ExecutableLocator(searchPath: temp.url.path).locate("tool") == exe)
-    #expect(throws: ExecutableLocatorError.notFound(name: "missing", searchedDirectories: ["/first", "/second"])) {
-        try ExecutableLocator(searchPath: "/first:/second").locate("missing")
+    #expect(try ExecutableLocator(searchPath: ".:relative/bin:" + temp.url.path).locate("tool") == exe)
+    #expect(throws: ExecutableLocatorError.notFound(name: "missing", searchedDirectories: ["/first", "/\u{0301}tools", "/second"])) {
+        try ExecutableLocator(searchPath: ".:/first:relative/bin:./bin:/\u{0301}tools:/second").locate("missing")
     }
-    for path in ["", ":/usr/bin", "/usr/bin:", "/usr/bin::/bin"] {
+    for path in ["", ":/usr/bin", ":\u{0301}relative:/usr/bin", "/usr/bin:", "/usr/bin::/bin"] {
         #expect(throws: ExecutableLocatorError.emptySearchPathComponent) { try ExecutableLocator(searchPath: path).locate("tool") }
     }
-    #expect(throws: ExecutableLocatorError.invalidName("bin/tool")) { try ExecutableLocator(searchPath: "/usr/bin").locate("bin/tool") }
+    for invalid in ["bin/tool", "bin/\u{0301}tool", "bad\0name"] {
+        #expect(throws: ExecutableLocatorError.invalidName(invalid)) { try ExecutableLocator(searchPath: "/usr/bin").locate(invalid) }
+    }
+}
+
+@Test
+func skipsExecutableInWorkingDirectory() async {
+    await #expect(processExitsWith: .success) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yieldd-locator-cwd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        guard FileManager.default.changeCurrentDirectoryPath(directory.path) else { exit(2) }
+        let name = "local-tool"
+        let file = directory.appendingPathComponent(name)
+        try Data().write(to: file, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        do {
+            _ = try ExecutableLocator(searchPath: ".:relative/bin").locate(name)
+            exit(3)
+        } catch ExecutableLocatorError.notFound(name: name, searchedDirectories: []) {
+            // Expected: non-absolute PATH entries are skipped without searching CWD.
+        }
+    }
 }
 
 @Test
@@ -92,8 +115,11 @@ func machineOptionsPlatformSelectionAndRepositoryValidation() throws {
         && RunnerPlatform.macOS.makeTestRunnerID().isValid && RunnerPlatform.macOS.makeTestRunnerID().value.hasPrefix("yieldd-macos-test-")
         && RunnerPlatform.linux.makeTestRunnerID().value.hasPrefix("yieldd-test-"))
 
-    try validateGitHubRepository("juhokoskela/yieldd")
-    for bad in ["owner", "owner/", "/repository", "-owner/repository", "owner-/repository", "owner/..", "owner/repository/extra", "owner/repo name"] {
+    for valid in ["juhokoskela/yieldd", "a/repo", "a-b/-repo-", String(repeating: "a", count: 39) + "/repo", "owner/" + String(repeating: "r", count: 100)] {
+        try validateGitHubRepository(valid)
+    }
+    for bad in ["owner", "owner/", "/repository", "-owner/repository", "owner-/repository", "owner/.", "owner/..", "K/repo",
+                String(repeating: "a", count: 40) + "/repo", "owner/" + String(repeating: "r", count: 101), "owner/repository/extra", "owner/repo name"] {
         #expect(throws: GitHubRepositoryError.invalidFormat(bad)) { try validateGitHubRepository(bad) }
     }
 }

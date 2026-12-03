@@ -75,8 +75,9 @@ type state struct {
 }
 
 type stateStore struct {
-	root *os.Root
-	lock *os.File
+	root    *os.Root
+	lock    *os.File
+	syncDir func(*os.File) error
 }
 
 const maximumStateBytes = 2 << 20
@@ -116,27 +117,44 @@ func openStore(path string) (*stateStore, error) {
 
 func (s *stateStore) Close() error { return errors.Join(s.lock.Close(), s.root.Close()) }
 
-func (s *stateStore) load(c config) (*state, error) {
-	value, err := s.read()
-	if errors.Is(err, os.ErrNotExist) {
+func (p *platformCoordinator) loadState(c config, recoverOnly bool) (*state, error) {
+	value, err := p.store.read()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		value = &state{Config: c, Owner: uuid.NewString()}
-		return value, s.save(value)
-	}
-	if err != nil {
+	case err != nil:
 		return nil, err
-	}
-	if !value.Config.sameRoute(c) {
-		old := value.Config
-		if old.Repository != c.Repository || old.Platform != c.Platform || old.DeviceID != c.DeviceID {
-			return nil, errors.New("state belongs to a different configuration; finish recovery with the original identity and use a fresh state directory for the new one")
+	case value.Config.sameRoute(c):
+		if !recoverOnly {
+			p.startupJournalErr = p.store.dropOffers(value)
 		}
-		if len(value.Leases) > 0 || old.validate() != nil || c.validate() != nil {
-			return nil, errors.New("state belongs to a different configuration; recover with its original configuration")
+		return value, nil
+	default:
+		if err := value.validateRouteChange(c); err != nil {
+			return nil, err
 		}
 		value.Config = c
-		return value, s.save(value)
+	}
+	if err := p.store.save(value); err != nil {
+		failure := &journalWriteError{err}
+		if recoverOnly {
+			return value, failure
+		}
+		p.startupJournalErr = failure
+		p.pendingInitialSave = true
 	}
 	return value, nil
+}
+
+func (s *state) validateRouteChange(c config) error {
+	old := s.Config
+	if old.Repository != c.Repository || old.Platform != c.Platform || old.DeviceID != c.DeviceID {
+		return errors.New("state belongs to a different configuration; finish recovery with the original identity and use a fresh state directory for the new one")
+	}
+	if len(s.Leases) > 0 || old.validate() != nil || c.validate() != nil {
+		return errors.New("state belongs to a different configuration; recover with its original configuration")
+	}
+	return nil
 }
 
 func (s *stateStore) read() (*state, error) {
@@ -228,6 +246,9 @@ func (s *stateStore) save(value *state) error {
 		return err
 	}
 	defer dir.Close()
+	if s.syncDir != nil {
+		return s.syncDir(dir)
+	}
 	return dir.Sync()
 }
 

@@ -30,7 +30,8 @@ func readPrivateRunnerFile(_ file: URL, maximumBytes: Int) throws -> Data? {
     return data
 }
 
-func writePrivateRunnerFile(_ data: Data, to file: URL, publish: ((URL, URL) throws -> Void)? = nil) throws {
+func writePrivateRunnerFile(_ data: Data, to file: URL, publish: ((URL, URL) throws -> Void)? = nil,
+                            synchronizeDirectory: (URL) throws -> Void = synchronizeRunnerState) throws {
     let directory = file.deletingLastPathComponent()
     let temporary = directory.appendingPathComponent(".runner-state-\(UUID().uuidString).tmp")
     let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -46,15 +47,16 @@ func writePrivateRunnerFile(_ data: Data, to file: URL, publish: ((URL, URL) thr
     } else {
         guard Darwin.rename(temporary.path, file.path) == 0 else { throw lastPOSIXError() }
     }
-    try synchronizeRunnerState(directory)
+    try synchronizeDirectory(directory)
 }
 
 func readPrivateJSON<T: Decodable>(_ type: T.Type, from file: URL, maximumBytes: Int = 65_536) throws -> T? {
     try readPrivateRunnerFile(file, maximumBytes: maximumBytes).map { try JSONDecoder().decode(type, from: $0) }
 }
 
-func writePrivateJSON<T: Encodable>(_ value: T, to file: URL, publish: ((URL, URL) throws -> Void)? = nil) throws {
-    try writePrivateRunnerFile(try JSONEncoder().encode(value), to: file, publish: publish)
+func writePrivateJSON<T: Encodable>(_ value: T, to file: URL, publish: ((URL, URL) throws -> Void)? = nil,
+                                    synchronizeDirectory: (URL) throws -> Void = synchronizeRunnerState) throws {
+    try writePrivateRunnerFile(try JSONEncoder().encode(value), to: file, publish: publish, synchronizeDirectory: synchronizeDirectory)
 }
 
 enum RunnerStateFileError: Error, LocalizedError {

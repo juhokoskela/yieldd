@@ -98,9 +98,20 @@ struct ExecutableLocator {
     }
 
     func locate(_ name: String) throws -> URL {
-        guard !name.isEmpty, !name.contains("/") else { throw ExecutableLocatorError.invalidName(name) }
-        let dirs = searchPath.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard dirs.allSatisfy({ !$0.isEmpty }) else { throw ExecutableLocatorError.emptySearchPathComponent }
+        guard !name.isEmpty,
+              !name.utf8.contains(UInt8(ascii: "/")),
+              !name.utf8.contains(0) else {
+            throw ExecutableLocatorError.invalidName(name)
+        }
+
+        // POSIX splits PATH on raw ":" bytes and tests absolute paths by leading "/" byte.
+        let entries = searchPath.utf8
+            .split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        guard entries.allSatisfy({ !$0.isEmpty }) else {
+            throw ExecutableLocatorError.emptySearchPathComponent
+        }
+        let dirs = entries.filter { $0.utf8.first == UInt8(ascii: "/") }
         for dir in dirs {
             let candidate = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(name, isDirectory: false)
             var isDir: ObjCBool = false

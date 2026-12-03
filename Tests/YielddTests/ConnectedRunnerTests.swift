@@ -6,6 +6,45 @@ import Testing
 
 private let connectedOffer = testOffer(.linux)
 
+@Test(arguments: [60.0, 75.0])
+func slowAcceptanceExpiresBeforeRunnerCreation(_ latency: TimeInterval) throws {
+    let fixture = try ConnectedFixture()
+    let backend = ConnectedBackend()
+    var now: TimeInterval = 100
+    var acknowledged = false
+    var renewals = 0
+    var failure: ConnectedExecutionError?
+    let runner = fixture.runner(backend: backend, accept: { _ in
+        now += latency
+        return try testJIT()
+    }, complete: { _ in acknowledged = true }, renew: { _, _ in
+        renewals += 1
+        return true
+    }, currentTime: { now })
+    runner.preStartFailed = { failure = $0 as? ConnectedExecutionError }
+    try runner.run(connectedOffer, memory: .constrained)
+    #expect(failure == .expired)
+    #expect(renewals == 0 && backend.creates == 0)
+    #expect(acknowledged)
+    #expect(try fixture.store.load() == nil)
+}
+
+@Test(arguments: [false, true])
+func slowAcceptanceLeavesRemainingGraceForRenewal(online: Bool) throws {
+    let fixture = try ConnectedFixture(), backend = ConnectedBackend()
+    var now: TimeInterval = 0, renewals = 0
+    var failure: ConnectedExecutionError?
+    let runner = fixture.runner(backend: backend, accept: { _ in now = 50; return try testJIT() }, complete: { _ in },
+        renew: { _, _ in renewals += 1; if !online { throw ConnectedRunnerError.transport }; return true },
+        currentTime: { now })
+    runner.preStartFailed = { failure = $0 as? ConnectedExecutionError }
+    backend.onOperation = { now = 60 }
+    try runner.run(connectedOffer, memory: .constrained)
+    #expect(renewals == 1 && backend.creates == 1 && backend.destroyed)
+    #expect(failure == (online ? nil : .expired))
+    #expect((backend.statusPolls == 1) == online)
+}
+
 @Test(arguments: [false, true])
 func connectedRunnerDestroysGuestAfterOfflineGraceDespiteGuestStatus(started: Bool) throws {
     let f = try ConnectedFixture()

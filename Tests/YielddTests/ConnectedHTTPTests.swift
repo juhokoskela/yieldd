@@ -50,6 +50,17 @@ func connectedHTTPRoutesMacOSAndRejectsLinuxOffers(wrongPlatform: Bool) throws {
     #expect(server.request.contains("POST /v1/macos/poll HTTP/1.1"))
 }
 
+@Test(arguments: [
+    (410, "Gone", "offer no longer has confirmed demand"),
+    (503, "Service Unavailable", "coordinator is stopping; retry with the same recovery state"),
+])
+func connectedHTTPPreservesExpiredDemandReason(status: Int, text: String, reason: String) throws {
+    let server = try ConnectedHTTPFixture(response: httpResponse(status, text, body: reason))
+    #expect(throws: ConnectedRunnerError.http(status, request: "POST /v1/accept (linux ARM64 slot 0)", reason: reason)) {
+        try server.makeClient().accept(testOffer())
+    }
+}
+
 @Test(arguments: [302, 401, 503])
 func connectedHTTPRejectsRedirectsAndErrorsWithoutLeakingBodies(_ status: Int) throws {
     let server = try ConnectedHTTPFixture(response: httpResponse(status, "Error", body: "private-jit secret-token",

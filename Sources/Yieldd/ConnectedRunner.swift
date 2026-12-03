@@ -51,8 +51,9 @@ final class ConnectedRunner {
             do {
                 authorization.prepare(runner: offer.runner)
                 try authorization.check()
+                let acceptStartedAt = authorization.captureTimestamp()
                 let jit = try accept(offer)
-                authorization.start(offer)
+                authorization.start(offer, authorizedAt: acceptStartedAt)
                 try validateConnectedJIT(jit, runner: offer.runner)
                 try authorization.check()
                 try backend.create(id: id, memory: memory) { releaseOnExit = false; machineMayExist = true }

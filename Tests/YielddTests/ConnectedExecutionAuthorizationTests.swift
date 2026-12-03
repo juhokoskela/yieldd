@@ -4,6 +4,10 @@ import Testing
 
 private let authOffer = testOffer()
 
+extension ConnectedExecutionAuthorization {
+    func start(_ offer: ConnectedOffer) { start(offer, authorizedAt: captureTimestamp()) }
+}
+
 @Test
 func executionAuthorizationRenewsDeadlinesGraceRevocationAndCancellation() throws {
     var now: TimeInterval = 0, renewals = 0
@@ -63,14 +67,18 @@ func executionAuthorizationExpiresOfflineWithoutGuestInput(_ failure: ConnectedR
 
 @Test
 func executionAuthorizationInterruptsAHostOwnedProcessWhileGuestCommandIsStuck() throws {
+    let temp = try TempDirectory(prefix: "yieldd-lease")
+    let ready = temp.child("ready")
     var now: TimeInterval = 0
     let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in now = 60; throw ConnectedRunnerError.transport },
                                                checkCancellation: {}, currentTime: { now })
     auth.start(authOffer)
     let err = try #require(#expect(throws: ProcessExecutionError.self) {
-        _ = try ProcessExecutor(checkCancellation: auth.check).execute(
-            ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 3, outputCapture: .tail(maxBytes: 1024)))
+        _ = try ProcessExecutor(checkCancellation: {
+            if FileManager.default.fileExists(atPath: ready.path) { try auth.check() }
+        }).execute(ProcessRequest(executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", #": > "$1"; exec /bin/sleep 10"#, "sh", ready.path], timeout: 3))
     })
-    guard case let .cancelled(_, _, underlying) = err else { Issue.record("Unexpected: \(err)"); return }
+    guard case let .cancelled(_, _?, underlying) = err else { Issue.record("Unexpected: \(err)"); return }
     #expect(underlying as? ConnectedExecutionError == .expired && auth.failure == .expired)
 }

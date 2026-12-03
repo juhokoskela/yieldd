@@ -140,6 +140,13 @@ func TestDispatchBehaviorAndRateLimits(t *testing.T) {
 		{"secondary", 403, nil, "You have exceeded a secondary rate limit.", time.Minute},
 		{"no headers", 429, nil, "", time.Minute},
 		{"retry-after", 429, map[string]string{"Retry-After": "150"}, "", 150 * time.Second},
+		{"zero forbidden", 403, map[string]string{"Retry-After": "0"}, "Permission denied", 0},
+		{"zero throttled", 429, map[string]string{"Retry-After": "0"}, "", time.Minute},
+		{"large delay", 403, map[string]string{"Retry-After": "999999999999"}, "", time.Hour},
+		{"unsigned max", 429, map[string]string{"Retry-After": "18446744073709551615"}, "", time.Hour},
+		{"far future reset", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9223372036854775807"}, "", time.Hour - time.Second},
+		{"zero reset", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0"}, "", time.Minute},
+		{"past reset", 429, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(time.Now().Add(-time.Minute).Unix())}, "", time.Minute},
 		{"permissions", 403, nil, "Resource not accessible by integration", 0},
 	} {
 		t.Run("rate_limit/"+tc.name, func(t *testing.T) {
@@ -155,7 +162,7 @@ func TestDispatchBehaviorAndRateLimits(t *testing.T) {
 			var limited *rateLimitError
 			must(t, dispatchRejected(err) && errors.As(err, &limited) == (tc.minimum != 0), err)
 			if limited != nil {
-				must(t, !limited.retryAt.Before(before.Add(tc.minimum)), limited.retryAt)
+				must(t, !limited.retryAt.Before(before.Add(tc.minimum)) && !limited.retryAt.After(time.Now().Add(maxRateLimitWait)), limited.retryAt)
 				c, w, _ := concurrentFixture(t, 0)
 				w.dispatchErr = err
 				mustDemand(t, c, 1)

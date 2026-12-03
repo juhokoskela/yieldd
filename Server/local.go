@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"time"
 )
 
 const (
-	offerLifetime        = 5 * time.Second
-	availabilityLifetime = 30 * time.Second
-	registrationLifetime = 30 * time.Second
-	localStartupLifetime = 10 * time.Minute
-	busyCheckInterval    = 2 * time.Minute
+	offerLifetime          = 5 * time.Second
+	availabilityLifetime   = 30 * time.Second
+	registrationLifetime   = 30 * time.Second
+	localStartupLifetime   = 10 * time.Minute
+	busyCheckInterval      = 2 * time.Minute
+	localContactGrace      = 6 * time.Minute // Includes one minute beyond the Mac's offline authorization grace.
+	staleLocalProbeTimeout = 5 * time.Second
 )
+
+var expiredSentinel = time.Unix(1, 0).UTC()
 
 type localPhase string
 
@@ -197,6 +202,7 @@ func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if checkedAt, ok := a.busyConfirmedAt[l.Name]; ok && !l.Local.FenceIntent && l.Local.JobStarted && !a.demandUnavailable && time.Since(checkedAt) < busyCheckInterval {
+		a.noteLocalContact(l.Name)
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	busy, err := a.bootstrap.runnerBusy(ctx, a.state.Config.Repository, l.RunnerID)
@@ -211,16 +217,23 @@ func (c *coordinator) renewDevice(ctx context.Context, request deviceRequest) (*
 		if wasStarted {
 			a.markBusyConfirmed(l.Name)
 		}
+		a.noteLocalContact(l.Name)
 		return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 	}
 	delete(a.busyConfirmedAt, l.Name)
+	if !l.Local.JobStarted && l.Local.expired() {
+		if err := a.retractExpiredLocal(); err != nil {
+			return nil, err
+		}
+		return &deviceAuthorization{WorkflowRunID: runID}, nil
+	}
 	if l.Local.FenceIntent {
 		return &deviceAuthorization{Continue: false, WorkflowRunID: runID}, nil
 	}
 	if l.Local.JobStarted {
 		return nil, &deviceError{status: http.StatusServiceUnavailable, message: "GitHub has not confirmed an active runner; execution authorization was not renewed"}
 	}
-	return &deviceAuthorization{Continue: !l.Local.expired(), WorkflowRunID: runID}, nil
+	return &deviceAuthorization{Continue: true, WorkflowRunID: runID}, nil
 }
 
 func (a *assignment) recordLocalJob(id int, workflowRunID int64, completed bool) error {
@@ -247,7 +260,7 @@ func (a *assignment) recordLocalJob(id int, workflowRunID int64, completed bool)
 		delete(a.cleanupRetry, l.Name)
 		delete(a.fenceDelay, l.Name)
 	}
-	if !completed && !l.CleanupIntent {
+	if !completed && !l.CleanupIntent && !l.Local.JobStarted {
 		a.markBusyConfirmed(l.Name)
 	}
 	if next == *l.Local {
@@ -341,10 +354,70 @@ func (a *assignment) reconcileLocal(ctx context.Context, recoverOnly bool, liveD
 	return a.lease == nil && err == nil, err
 }
 
+func (a *assignment) retractExpiredLocal() error {
+	if a.lease == nil {
+		return nil
+	}
+	name := a.lease.Name
+	if err := a.retractExpiredLocals([]string{name}); err != nil {
+		return err
+	}
+	a.lease = a.state.Leases[name]
+	return nil
+}
+
+// Persist all observed startup expiries in one journal write, recording every
+// observation first so a write failure still preserves sibling expiries across reload.
+func (c *coordinator) retractExpiredLocals(names []string) error {
+	var targets []*lease
+	for _, name := range names {
+		l := c.state.Leases[name]
+		if l == nil || l.Local == nil || l.Local.Expires.Equal(expiredSentinel) {
+			continue
+		}
+		if c.observedExpired == nil {
+			c.observedExpired = make(map[string]time.Time)
+		}
+		c.observedExpired[name] = l.Local.Expires
+		targets = append(targets, l)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	next := *c.state
+	next.Leases = maps.Clone(c.state.Leases)
+	for _, l := range targets {
+		nextLocal := *l.Local
+		nextLocal.Expires = expiredSentinel
+		nextLease := *l
+		nextLease.Local = &nextLocal
+		if err := l.validateTransition(&nextLease); err != nil {
+			return err
+		}
+		next.Leases[l.Name] = &nextLease
+	}
+	if err := c.save(&next); err != nil {
+		return &journalWriteError{err}
+	}
+	for _, l := range targets {
+		delete(c.observedExpired, l.Name)
+	}
+	*c.state = next
+	c.device.update(c.state)
+	return nil
+}
+
 func (a *assignment) saveLocal(local *localLease) error {
+	started := local != nil && local.JobStarted && !a.lease.Local.JobStarted
 	nextLease := *a.lease
 	nextLease.Local = local
-	return a.replace(&nextLease)
+	if err := a.replace(&nextLease); err != nil {
+		return err
+	}
+	if started {
+		a.noteLocalContact(nextLease.Name)
+	}
+	return nil
 }
 
 func (a *assignment) reportLocalHold(message string) {
@@ -357,4 +430,69 @@ func (a *assignment) reportLocalHold(message string) {
 	}
 	a.reportedLocalHold[l.Name] = l.Local.Phase
 	a.logger.Warn(message, "runner", l.Name, "phase", l.Local.Phase)
+}
+
+func (c *coordinator) noteLocalContact(name string) {
+	if c.localProbeAfter == nil {
+		c.localProbeAfter = make(map[string]time.Time)
+	}
+	c.localProbeAfter[name] = time.Now().Add(localContactGrace)
+}
+
+func (l *lease) canProbeLocal() bool {
+	if l == nil || l.CleanupIntent || l.Local == nil {
+		return false
+	}
+	local := l.Local
+	return local.Phase == localIssued && local.JobStarted && !local.JobCompleted && !local.Fenced
+}
+
+// Probe at most one runner per placement turn. A failed lookup retains supply and
+// delays this runner's next probe so other stale leases can be checked.
+func (c *coordinator) probeStaleLocal(ctx context.Context) (bool, error) {
+	var candidate *lease
+	now := time.Now()
+	for name, l := range c.state.Leases {
+		// A lookup can occupy the coordinator for the entire acceptance window.
+		if local := l.Local; local != nil && !l.CleanupIntent && local.Phase == localOffered && !local.expired() {
+			return false, nil
+		}
+		if !l.canProbeLocal() {
+			continue
+		}
+		after, known := c.localProbeAfter[name]
+		if !known {
+			c.noteLocalContact(name)
+			continue
+		}
+		if now.Before(after) {
+			continue
+		}
+		if candidate == nil || after.Before(c.localProbeAfter[candidate.Name]) || (after.Equal(c.localProbeAfter[candidate.Name]) && name < candidate.Name) {
+			candidate = l
+		}
+	}
+	if candidate == nil {
+		return false, nil
+	}
+	name := candidate.Name
+	probeCtx, cancel := context.WithTimeout(ctx, staleLocalProbeTimeout)
+	defer cancel()
+	runner, err := c.runners.GetRunnerByName(probeCtx, name)
+	if err != nil {
+		c.localProbeAfter[name] = time.Now().Add(cleanupRetryDelay)
+		c.logger.Warn("Could not verify stale local runner", "runner", name, "error", &sdkError{"look up local runner", err})
+		return false, nil
+	}
+	if runner != nil {
+		c.noteLocalContact(name)
+		return false, nil
+	}
+	next := *candidate.Local
+	next.FenceIntent, next.Fenced = false, true
+	if err := c.assigned(name).saveLocal(&next); err != nil {
+		return false, err
+	}
+	c.logger.Warn("Fenced absent local runner after contact expired", "runner", name)
+	return true, nil
 }

@@ -82,8 +82,13 @@ func parseRepositoryRoutes(value string, repositories, localOnly []string) (map[
 	}
 	routes := make(map[string]repositoryRoute, len(entries))
 	for _, entry := range entries {
-		entry.Repository = strings.ToLower(strings.TrimSpace(entry.Repository))
-		entry.Infrastructure = strings.ToLower(strings.TrimSpace(entry.Infrastructure))
+		entry.Repository = strings.TrimSpace(entry.Repository)
+		entry.Infrastructure = strings.TrimSpace(entry.Infrastructure)
+		if !validRepositoryName(entry.Repository) || !validRepositoryName(entry.Infrastructure) {
+			return nil, errors.New("route repository and infrastructure must be OWNER/REPOSITORY")
+		}
+		entry.Repository = strings.ToLower(entry.Repository)
+		entry.Infrastructure = strings.ToLower(entry.Infrastructure)
 		if !slices.Contains(repositories, entry.Repository) {
 			return nil, fmt.Errorf("repository route %q must also appear in --repositories", entry.Repository)
 		}
@@ -105,10 +110,11 @@ func repositoryList(value string) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for i, name := range names {
-		name = strings.ToLower(strings.TrimSpace(name))
+		name = strings.TrimSpace(name)
 		if !validRepositoryName(name) {
 			return nil, errors.New("repositories must be a comma-separated list of OWNER/REPOSITORY names")
 		}
+		name = strings.ToLower(name)
 		if seen[name] {
 			return nil, fmt.Errorf("duplicate repository %s", name)
 		}
@@ -190,7 +196,7 @@ func (c config) scaleSetName() string {
 	return "yieldd"
 }
 
-var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$`)
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}$`)
 
 func validRepositoryName(value string) bool {
 	_, name, _ := strings.Cut(value, "/")

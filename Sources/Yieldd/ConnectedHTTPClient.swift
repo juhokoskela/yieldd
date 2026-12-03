@@ -147,6 +147,7 @@ final class ConnectedHTTPClient {
         "one poll per worker slot", "device identity does not match", "device or coordinator identity does not match",
         "coordinator queue identity does not match; retain local recovery state",
         "only an unaccepted offer for this worker can be declined",
+        "offer no longer has confirmed demand",
         "offer is no longer available; clean up without starting a runner",
         "assignment belongs to another worker slot",
         "coordinator is stopping; retry with the same recovery state",

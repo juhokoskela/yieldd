@@ -73,16 +73,30 @@ struct RunnerStorage: Codable, Equatable {
     func validatePath(_ url: URL) throws { try validatePaths([url]) }
 
     func validatePaths(_ urls: [URL]) throws {
+        // POSIX separates components at each slash byte, including before a combining character.
+        func components(of path: String) -> [String]? {
+            guard path.utf8.first == UInt8(ascii: "/"), !path.utf8.contains(0) else { return nil }
+            let parts = path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+            return parts.contains(".") || parts.contains("..") ? nil : parts
+        }
+        guard let volumeComponents = components(of: volumePath) else {
+            throw RunnerStorageError.volumeUnavailable(path: volumePath)
+        }
+        let rootPath = "/" + volumeComponents.joined(separator: "/")
         var root = stat()
-        guard lstat(volumePath, &root) == 0, root.st_mode & S_IFMT == S_IFDIR else { throw RunnerStorageError.volumeUnavailable(path: volumePath) }
+        guard lstat(rootPath, &root) == 0, root.st_mode & S_IFMT == S_IFDIR else {
+            throw RunnerStorageError.volumeUnavailable(path: volumePath)
+        }
         for url in urls {
-            let path = url.standardizedFileURL
-            guard path.pathComponents.starts(with: volumeURL.pathComponents) else { throw RunnerStorageError.outsideVolume(path: url.path) }
-            var prefix = volumeURL
-            for component in path.pathComponents.dropFirst(volumeURL.pathComponents.count) {
-                prefix.appendPathComponent(component)
+            guard url.isFileURL, let pathComponents = components(of: url.path),
+                  pathComponents.starts(with: volumeComponents, by: { $0.utf8.elementsEqual($1.utf8) }) else {
+                throw RunnerStorageError.outsideVolume(path: url.path)
+            }
+            var prefix = rootPath == "/" ? "" : rootPath
+            for component in pathComponents.dropFirst(volumeComponents.count) {
+                prefix += "/" + component
                 var status = stat()
-                if lstat(prefix.path, &status) != 0 {
+                if lstat(prefix, &status) != 0 {
                     if errno == ENOENT { break }
                     throw lastPOSIXError()
                 }

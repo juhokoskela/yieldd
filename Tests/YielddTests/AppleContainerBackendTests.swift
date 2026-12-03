@@ -34,6 +34,25 @@ func createBuildsMachineWaitsForDockerAndConfiguresMemory() throws {
     #expect(execConstrained.requests.last?.arguments.suffix(3) == ["yieldd-runner-control", "memory", "constrained"])
 }
 
+@Test(arguments: [false, true])
+func linuxBackendCleansRegisteredRelayBeforeCreatingMachine(relayFailed: Bool) throws {
+    let executor = RecordingProcessExecutor(outcomes: [])
+    let network = BackendNetwork()
+    if relayFailed { network.relayFailure = TestFailure.cancelled }
+    let backend = try AppleContainerBackend(containerURL: containerURL, executor: executor,
+        stateDirectory: unconfiguredContainerStateDirectory, loadStorage: { nil }, network: network,
+        checkCancellation: {
+            if !relayFailed && !network.relays.isEmpty { throw TestFailure.cancelled }
+        })
+
+    #expect(throws: TestFailure.cancelled) { try backend.create(id: runnerID, memory: .full) }
+    let relay = try #require(network.relays.first)
+    #expect(!relay.isRunning)
+    backend.severNetwork(runnerID, deadline: .now())
+    #expect(relay.stops == 1)
+    #expect(executor.requests.isEmpty)
+}
+
 @Test
 func createDockerReadinessRetryFailureLaunchErrorAndCancellation() throws {
     let exec1 = RecordingProcessExecutor(outcomes: bootPrefix([.failure(TestFailure.dockerInfo), .success(processResult()), .success(processResult())]))

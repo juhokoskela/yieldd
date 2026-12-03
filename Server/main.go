@@ -106,6 +106,7 @@ func run() error {
 		workers = append(workers, worker)
 		platforms[c.platform()] = append(platforms[c.platform()], worker.loop)
 	}
+	routers := make(map[string]*deviceRouter)
 	for _, platform := range []string{"linux", "macos"} {
 		loops := platforms[platform]
 		if len(loops) == 0 {
@@ -115,11 +116,18 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		routers[platform] = router
 		handler := router.deviceHandler(deviceToken)
 		if platform == "macos" {
 			mux.Handle("/v1/macos/", platformDeviceHandler(handler))
 		} else {
 			mux.Handle("/", handler)
+		}
+	}
+	for _, worker := range workers {
+		if worker.startupJournalErr != nil {
+			router := routers[worker.loop.worker.state.Config.platform()]
+			router.suspend(worker.loop.worker.state.Owner)
 		}
 	}
 	if deviceListener != nil {
@@ -147,7 +155,12 @@ func run() error {
 	results := make(chan error, len(workers))
 	for _, worker := range workers {
 		go func() {
-			err := worker.run(ctx, recoverOnly)
+			var err error
+			if recoverOnly {
+				err = worker.run(ctx, true)
+			} else {
+				err = worker.supervise(ctx, routers[worker.loop.worker.state.Config.platform()])
+			}
 			if err != nil && !onlyCancellation(err) {
 				worker.loop.worker.logger.Error("Queue stopped; recovery state retained", "error", err)
 			}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -59,11 +60,11 @@ func (s *coordinatorLoop) run() error {
 		}
 		deadline = earliestDeadline(deadline, fenceDeadline)
 		retryPending := false
-		if s.worker.verificationPaused() {
+		protectDevices := s.protectColdDevices()
+		if !protectDevices && s.worker.verificationPaused() {
 			deadline = earliestDeadline(deadline, s.worker.verificationRetryAt)
 		}
 		deadline = earliestDeadline(deadline, s.worker.hostedRetryAt())
-		protectDevices := s.protectColdDevices()
 		observeStartup := s.demandObserved && s.desiredCount > 0 && s.worker.paused == nil && !s.worker.demandUnavailable
 		for name := range observedStartupExpiry {
 			if l := s.worker.state.Leases[name]; l == nil || !l.Local.awaitingStart() {
@@ -86,7 +87,11 @@ func (s *coordinatorLoop) run() error {
 				continue
 			}
 			if local := l.Local; observeStartup && local.awaitingStart() && s.worker.fenceRetryAt[l.Name].IsZero() && !local.Expires.Equal(observedStartupExpiry[l.Name]) {
-				startupDeadline = earliestDeadline(startupDeadline, local.Expires)
+				when := local.Expires
+				if local.expired() {
+					when = time.Now()
+				}
+				startupDeadline = earliestDeadline(startupDeadline, when)
 			}
 			if l.Name == s.worker.fenceBlockedOffer && !fenceDeadline.IsZero() {
 				continue
@@ -123,11 +128,18 @@ func (s *coordinatorLoop) run() error {
 			}
 		case <-expired:
 			if !startupDeadline.IsZero() && !time.Now().Before(startupDeadline) {
-				now := time.Now()
+				var expiredNames []string
 				for name, l := range s.worker.state.Leases {
-					if l.Local.awaitingStart() && !l.Local.Expires.After(now) {
-						observedStartupExpiry[name] = l.Local.Expires
+					if l.Local.awaitingStart() && l.Local.expired() {
+						expiredNames = append(expiredNames, name)
 					}
+				}
+				slices.Sort(expiredNames)
+				if err := s.worker.retractExpiredLocals(expiredNames); err != nil {
+					return err
+				}
+				for _, name := range expiredNames {
+					observedStartupExpiry[name] = expiredSentinel
 				}
 				s.worker.refreshDemand = true
 			}
@@ -178,7 +190,7 @@ func (s *coordinatorLoop) runCall(call coordinatorCall) error {
 }
 
 func (s *coordinatorLoop) protectColdDevices() bool {
-	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasIssuedLocal()
+	return !s.demandObserved && s.worker.demandUnavailable && s.worker.hasActiveLocal()
 }
 
 func (s *coordinatorLoop) yieldToLeaseEvents() error {
@@ -402,6 +414,11 @@ func (d *deviceRouter) deviceHandler(token string) http.Handler {
 				response, callErr = rt.handle(ctx, worker, req)
 				return callErr
 			})
+		}
+		if err != nil && r.URL.Path == "/v1/complete" && r.Context().Err() == nil {
+			if worker := d.drainedWorker(req.Owner); worker != nil {
+				response, err = rt.handle(r.Context(), worker, req)
+			}
 		}
 		if err != nil {
 			if onlyCancellation(err) {

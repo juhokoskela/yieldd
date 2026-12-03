@@ -423,6 +423,11 @@ func mustComplete(t *testing.T, c *coordinator, req deviceRequest) {
 	noErr(t, c.completeDevice(t.Context(), req))
 }
 
+func (s *stateStore) load(cfg config) (*state, error) {
+	p := platformCoordinator{store: s}
+	return p.loadState(cfg, true)
+}
+
 func mustLoad(t *testing.T, store *stateStore, cfg config) *state {
 	t.Helper()
 	saved, err := store.load(cfg)
@@ -621,13 +626,14 @@ func (s *controlledMessages) AcquireJobs(ctx context.Context, ids []int64) ([]in
 func testPlatform(t *testing.T, ctx context.Context, c *coordinator, stream *controlledMessages) *platformCoordinator {
 	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
-	messages, err := listener.New(shutdownAwareListenerClient{Client: stream, lifetime: ctx}, listener.Config{ScaleSetID: c.state.ScaleSetID, MaxRunners: maximumAssignments})
+	loop := newCoordinatorLoop(ctx, c)
+	messages, err := listener.New(&shutdownAwareListenerClient{Client: stream, lifetime: ctx, loop: loop}, listener.Config{ScaleSetID: c.state.ScaleSetID, MaxRunners: maximumAssignments})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
 	return &platformCoordinator{
-		cancel: cancel, loop: newCoordinatorLoop(ctx, c), messages: messages, session: stream, scaleSetID: c.state.ScaleSetID,
+		cancel: cancel, loop: loop, messages: messages, session: stream, scaleSetID: c.state.ScaleSetID,
 		newSession: func(context.Context) (listenerSession, error) { return stream, nil },
 	}
 }

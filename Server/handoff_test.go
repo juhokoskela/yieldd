@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -1192,6 +1193,34 @@ func TestFenceSchedulingFairnessAndPriority(t *testing.T) {
 				noErr(t, <-events)
 			}
 			must(t, !c.state.Leases[reqs[0].Runner].Local.Fenced && w.dispatched == 0, "started runner was replaced")
+		})
+	})
+}
+
+func TestFutureSkewedStartupExpiryWakesOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, store := concurrentFixture(t, 1)
+		req := issueLocal(t, c, 0, 1)
+		c.hostedDisabled = true
+		loop, stop := startOfferLoop(t, c)
+		defer stop()
+		mustInvoke(t, loop, func(context.Context) error {
+			next := *c.state.Leases[req.Runner].Local
+			next.Expires = time.Now().Add(localStartupLifetime + 5*time.Second)
+			return c.assigned(req.Runner).saveLocal(&next)
+		})
+		synctest.Wait()
+		must(t, w.demandCalls == 1 && slices.Contains(c.device.waiting, c.state.Owner), "expiry wake did not settle", w.demandCalls)
+		must(t, mustLoad(t, store, c.state.Config).Leases[req.Runner].Local.Expires.Equal(expiredSentinel), "startup expiry was not persisted")
+
+		// The original timestamp would now be inside the normal startup window again.
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		mustInvoke(t, loop, func(context.Context) error {
+			must(t, !mustRenew(t, c, req).Continue, "idle runner regained authorization")
+			w.busy = true
+			must(t, mustRenew(t, c, req).Continue && c.state.Leases[req.Runner].Local.JobStarted, "busy runner was not promoted")
+			return nil
 		})
 	})
 }

@@ -99,6 +99,24 @@ func storageRejectsSymlinkEscapesAndRetainedMachines(dangling: Bool) throws {
 }
 
 @Test
+func storageRejectsDotComponentsBeforeWalkingCreationPaths() throws {
+    let temp = try TempDirectory(prefix: "storage-path")
+    let root = temp.url.resolvingSymlinksInPath().appendingPathComponent("volume")
+    let parent = root.appendingPathComponent("a")
+    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: parent.appendingPathComponent("link"), withDestinationURL: temp.url)
+    let storage = RunnerStorage(volumePath: root.path, volumeUUID: UUID().uuidString)
+    for relative in ["a/link/../nonexistent.txt", "a/./missing", "a/../missing", "missing/../target"] {
+        let url = URL(fileURLWithPath: root.path + "/" + relative)
+        #expect(throws: RunnerStorageError.outsideVolume(path: url.path)) { try storage.validatePaths([url]) }
+    }
+    for path in [root.path + "/.", parent.path + "/.."] {
+        let invalid = RunnerStorage(volumePath: path, volumeUUID: storage.volumeUUID)
+        #expect(throws: RunnerStorageError.volumeUnavailable(path: path)) { try invalid.validatePaths([parent]) }
+    }
+}
+
+@Test
 func startupRejectsTemplateInsideCleanupRootsWithoutDeletingIt() throws {
     let temp = try TempDirectory(prefix: "storage-template-guard")
     let root = temp.url.resolvingSymlinksInPath().appendingPathComponent("volume", isDirectory: true)

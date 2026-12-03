@@ -49,6 +49,18 @@ final class AppleContainerBackend: RunnerBackend, @unchecked Sendable {
             try recordIntent()
             let relay = try network.start(for: id, checkCancellation: checkCancellation)
             stateLock.withLock { guests[id] = Guest(relay: relay) }
+            do {
+                try checkCancellation()
+                try relay.check()
+            } catch {
+                // Retain the relay for destroy() if it cannot be stopped before machine creation.
+                do { try relay.stop(deadline: maximumExecutionDeadline()) }
+                catch let cleanup {
+                    throw RunnerSessionError.operationAndCleanupFailed(operation: error, cleanup: [.init(step: .network, error: cleanup)])
+                }
+                stateLock.withLock { _ = guests.removeValue(forKey: id) }
+                throw error
+            }
             _ = try run(["machine", "create", "--name", id.value, "--no-boot", "--network-socket", relay.socketURL.path,
                          "--home-mount", "none", "--cpus", String(Self.virtualCPUs), "--memory", Self.memoryArgument, Self.image],
                         timeout: Self.creationTimeout, ownershipDescriptor: ownershipDescriptor, checking: relay.check)

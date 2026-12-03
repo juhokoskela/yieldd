@@ -142,6 +142,30 @@ func macOSBackendRetainsMachineWhenStopFailsAndRecoversClonesWithoutTemplate() t
     #expect(throws: RunnerLeaseError.self) { try store.remove(RunnerID(value: "yieldd-../../Template")) }
 }
 
+@Test(arguments: [false, true], [false, true])
+func macOSBackendChecksGuestBeforeConstructingAndStartingMachine(afterConstruction: Bool, relayFailed: Bool) throws {
+    let fixture = try ProbeBundleFixture()
+    defer { fixture.remove() }
+    let network = BackendNetwork()
+    if !afterConstruction && relayFailed { network.relayFailure = TestFailure.cancelled }
+    let machine = ProbeVirtualMachine()
+    var constructed = false
+    let backend = try makeBackend(fixture, executor: RecordingProcessExecutor(outcomes: []), network: network,
+        checkCancellation: {
+            if !relayFailed && (afterConstruction ? constructed : !network.relays.isEmpty) { throw TestFailure.cancelled }
+        }, makeMachine: { _, _, _ in
+            constructed = true
+            if relayFailed { network.relays.first?.failure = TestFailure.cancelled }
+            return machine
+        })
+    #expect(throws: TestFailure.cancelled) { try backend.create(id: macOSBackendID, memory: .full) }
+    #expect(constructed == afterConstruction && machine.startCount == 0)
+    let relay = try #require(network.relays.first)
+    #expect(!relay.isRunning)
+    backend.severNetwork(macOSBackendID, deadline: .now())
+    try #expect(relay.stops == 1 && fixture.cloneRootContents().isEmpty)
+}
+
 @Test
 func macOSBackendRelayFailureGuardsStartupBootAndExec() throws {
     let f1 = try ProbeBundleFixture(); defer { f1.remove() }
@@ -152,9 +176,11 @@ func macOSBackendRelayFailureGuardsStartupBootAndExec() throws {
     try #expect(f1.cloneRootContents().isEmpty)
 
     let f2 = try ProbeBundleFixture(); defer { f2.remove() }
-    let n2 = BackendNetwork(); n2.relayFailure = TestFailure.runnerJob
+    let n2 = BackendNetwork()
     let m2 = ProbeVirtualMachine(completesStart: false)
-    let b2 = try makeBackend(f2, executor: RecordingProcessExecutor(outcomes: []), network: n2, bootTimeout: 0.1, makeMachine: { _, _, _ in m2 })
+    let b2 = try makeBackend(f2, executor: RecordingProcessExecutor(outcomes: []), network: n2,
+        checkCancellation: { if m2.startCount > 0 { n2.relays.first?.failure = TestFailure.runnerJob } },
+        bootTimeout: 0.1, makeMachine: { _, _, _ in m2 })
     #expect(throws: TestFailure.runnerJob) { try b2.create(id: macOSBackendID, memory: .full) }
     try #expect(m2.isStopped && n2.relays.first?.stops == 1 && f2.cloneRootContents().isEmpty)
 

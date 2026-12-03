@@ -24,7 +24,7 @@ func TestConcurrentLocalAssignmentsAndCapacityBounds(t *testing.T) {
 		must(t, c.state.Leases[first.Name].Local.JobCompleted && !c.state.Leases[reqs[1].Runner].Local.JobStarted, "job events crossed")
 		saved := mustLoad(t, store, c.state.Config)
 		c.state, c.device = saved, newDeviceQueue(nil)
-		noErr(t, c.device.restore(saved))
+		noErr(t, c.device.rebind(saved))
 		for i := range reqs {
 			c.device.pollNow(i)
 			_, ok := c.device.claim("other", "unrelated")
@@ -135,7 +135,7 @@ func TestConcurrentPublicationPauseAndDecline(t *testing.T) {
 		offer := &lease{Name: "yieldd-bootstrap-ffffffff-ffff-4fff-8fff-ffffffffffff", Created: time.Now().UTC(), Local: &localLease{DeviceID: testDevice, Slot: 1, Phase: localOffered, Expires: time.Now().Add(-time.Second)}}
 		c3.state.Leases[fallback.Name], c3.state.Leases[offer.Name] = fallback, offer
 		c3.device = newDeviceQueue(nil)
-		noErr(t, c3.device.restore(c3.state))
+		noErr(t, c3.device.rebind(c3.state))
 		w3.getErr = errors.New("GitHub unavailable")
 		must(t, mustDemand(t, c3, 3) == 2 && c3.paused != nil, "expired offer starved")
 		saved3 := mustLoad(t, store3, c3.state.Config)

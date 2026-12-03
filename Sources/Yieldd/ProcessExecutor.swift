@@ -61,7 +61,7 @@ enum ProcessExecutionError: Error, LocalizedError {
     case inputWriteFailed(request: ProcessRequest, underlying: any Error)
     case outputReadFailed(request: ProcessRequest, stream: CapturedStream, underlying: any Error)
     case waitFailed(request: ProcessRequest, underlying: any Error)
-    case cancelled(request: ProcessRequest, result: ProcessResult, underlying: any Error)
+    case cancelled(request: ProcessRequest, result: ProcessResult?, underlying: any Error)
     case executionDeadlineExceeded(request: ProcessRequest, result: ProcessResult?)
     case timedOut(request: ProcessRequest, result: ProcessResult)
     case nonZeroExit(request: ProcessRequest, result: ProcessResult)
@@ -73,7 +73,7 @@ enum ProcessExecutionError: Error, LocalizedError {
         case let .inputWriteFailed(r, e): "Failed to write stdin to \(r.executableURL.path): \(e.localizedDescription)"
         case let .outputReadFailed(r, s, e): "Failed to read \(s.rawValue) from \(r.executableURL.path): \(e.localizedDescription)"
         case let .waitFailed(r, e): "Failed to wait for \(r.executableURL.path): \(e.localizedDescription)"
-        case let .cancelled(r, res, e): failure(r.executableURL, "was cancelled: \(e.localizedDescription)", res.stderrText)
+        case let .cancelled(r, res, e): failure(r.executableURL, "was cancelled: \(e.localizedDescription)", res?.stderrText ?? "")
         case let .executionDeadlineExceeded(r, res):
             res.map { failure(r.executableURL, "exceeded its execution deadline", $0.stderrText) }
                 ?? "Process \(r.executableURL.path) was not launched because its execution deadline had expired."
@@ -144,7 +144,10 @@ struct ProcessExecutor: ProcessExecuting {
     }
 
     func execute(_ request: ProcessRequest, checking: @escaping () throws -> Void) throws -> ProcessResult {
-        try checking()
+        if !request.cancellable {
+            try checking()
+            return try execute(request)
+        }
         var monitored = self
         monitored.checkCancellation = {
             try self.checkCancellation?()
@@ -160,12 +163,27 @@ struct ProcessExecutor: ProcessExecuting {
         if let limit = maximumExecutionDeadline?(), DispatchTime.now() >= limit {
             throw ProcessExecutionError.executionDeadlineExceeded(request: request, result: nil)
         }
+        if request.cancellable {
+            do { try checkCancellation?() }
+            catch { throw ProcessExecutionError.cancelled(request: request, result: nil, underlying: error) }
+        }
         let stdinPipe = request.standardInput.map { _ in Pipe() }
         let stdoutPipe = Pipe(), stderrPipe = Pipe()
+        let wakeup = Pipe()
+        let cancellationFD = wakeup.fileHandleForReading.fileDescriptor
+        defer { try? wakeup.fileHandleForReading.close(); try? wakeup.fileHandleForWriting.close() }
         let process: SpawnedProcess
         do {
-            if let stdinPipe, fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
-                throw ProcessExecutionError.inputWriteFailed(request: request, underlying: lastPOSIXError())
+            for handle in [stdoutPipe.fileHandleForReading, stderrPipe.fileHandleForReading,
+                           wakeup.fileHandleForReading, wakeup.fileHandleForWriting] {
+                try configurePipeDescriptor(handle.fileDescriptor)
+            }
+            if let stdinPipe {
+                let fd = stdinPipe.fileHandleForWriting.fileDescriptor
+                try configurePipeDescriptor(fd)
+                guard fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
+                    throw ProcessExecutionError.inputWriteFailed(request: request, underlying: lastPOSIXError())
+                }
             }
             process = try spawn(request, stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
             try? stdinPipe?.fileHandleForReading.close()
@@ -178,29 +196,26 @@ struct ProcessExecutor: ProcessExecuting {
             }
             throw (error as? ProcessExecutionError) ?? ProcessExecutionError.launchFailed(request: request, underlying: error)
         }
+        defer { process.reap() }
 
         let timeoutDeadline = request.timeout.map(deadline(after:))
         let continuousDeadline = request.timeout.map { continuousMonotonicSeconds() + $0 }
-        let readers = [
-            (CapturedStream.stdout, PipeReader(handle: stdoutPipe.fileHandleForReading, capture: request.outputCapture)),
-            (.stderr, PipeReader(handle: stderrPipe.fileHandleForReading, capture: request.outputCapture)),
-        ]
-        let inputHandle = stdinPipe?.fileHandleForWriting
+        let outputResults = Mutex<[CapturedStream: Result<Data, any Error>]>([:])
         let inputResult = Mutex<Result<Void, any Error>?>(nil)
         let group = DispatchGroup()
 
-        for (_, reader) in readers {
-            group.enter()
-            Thread.detachNewThread { reader.readToEnd(); group.leave() }
-        }
-        if let standardInput = request.standardInput, let inputHandle {
+        for (stream, handle) in [(CapturedStream.stdout, stdoutPipe.fileHandleForReading), (.stderr, stderrPipe.fileHandleForReading)] {
             group.enter()
             Thread.detachNewThread {
-                let result = Result<Void, any Error> {
-                    try inputHandle.write(contentsOf: standardInput)
-                    try inputHandle.close()
-                }
-                if case .failure = result { try? inputHandle.close() }
+                let output = Result { try readProcessOutput(from: handle, capture: request.outputCapture, cancellationFD: cancellationFD) }
+                outputResults.withLock { $0[stream] = output }
+                group.leave()
+            }
+        }
+        if let standardInput = request.standardInput, let inputHandle = stdinPipe?.fileHandleForWriting {
+            group.enter()
+            Thread.detachNewThread {
+                let result = Result { try writeProcessInput(standardInput, to: inputHandle, cancellationFD: cancellationFD) }
                 inputResult.withLock { $0 = result }
                 group.leave()
             }
@@ -218,8 +233,8 @@ struct ProcessExecutor: ProcessExecuting {
         }
         if case .exited = outcome {} else {
             terminate(process)
-            for (_, reader) in readers { reader.cancel() }
-            try? inputHandle?.close()
+            // EOF wakes every pipe worker, including one that has not entered poll yet.
+            try? wakeup.fileHandleForWriting.close()
             group.wait()
         }
 
@@ -227,13 +242,12 @@ struct ProcessExecutor: ProcessExecuting {
         do { exit = try process.result().get() }
         catch { throw ProcessExecutionError.waitFailed(request: request, underlying: error) }
 
-        var output: [CapturedStream: Data] = [:]
-        for (stream, reader) in readers {
-            do { output[stream] = try reader.result().get() }
+        func output(_ stream: CapturedStream) throws -> Data {
+            do { return try outputResults.withLock { try $0[stream]!.get() } }
             catch { throw ProcessExecutionError.outputReadFailed(request: request, stream: stream, underlying: error) }
         }
-        let result = ProcessResult(
-            stdout: output[.stdout] ?? Data(), stderr: output[.stderr] ?? Data(),
+        let result = try ProcessResult(
+            stdout: output(.stdout), stderr: output(.stderr),
             terminationReason: exit.reason, terminationStatus: exit.status
         )
         switch outcome {
@@ -243,7 +257,7 @@ struct ProcessExecutor: ProcessExecuting {
         case .exited: break
         }
         if case let .failure(error)? = inputResult.withLock({ $0 }),
-           result.terminationReason == .exit, result.terminationStatus == 0, !isBrokenPipe(error) {
+           result.terminationReason == .exit, result.terminationStatus == 0 {
             throw ProcessExecutionError.inputWriteFailed(request: request, underlying: error)
         }
         return result
@@ -327,16 +341,17 @@ struct ProcessExecutor: ProcessExecuting {
         _ = Darwin.kill(-pid, SIGTERM)
         let grace = deadline(after: terminationGracePeriod)
         let pause = DispatchSemaphore(value: 0)
-        while processGroupExists(pid), DispatchTime.now() < grace {
+        while hasLiveMembers(process), DispatchTime.now() < grace {
             let step = min(grace, deadline(after: cancellationPollInterval))
-            if process.wait(timeout: step) == .success, processGroupExists(pid) { _ = pause.wait(timeout: step) }
+            if process.wait(timeout: step) == .success, hasLiveMembers(process) { _ = pause.wait(timeout: step) }
         }
-        if processGroupExists(pid) { _ = Darwin.kill(-pid, SIGKILL) }
+        if hasLiveMembers(process) { _ = Darwin.kill(-pid, SIGKILL) }
         process.waitUntilExit()
     }
 
-    private func processGroupExists(_ pgid: pid_t) -> Bool {
-        Darwin.kill(-pgid, 0) == 0 || errno == EPERM
+    private func hasLiveMembers(_ process: SpawnedProcess) -> Bool {
+        // Darwin returns EPERM for a group containing only its zombie leader.
+        process.wait(timeout: .now()) != .success || Darwin.kill(-process.pid, 0) == 0
     }
 
     private func deadline(after interval: TimeInterval) -> DispatchTime {
@@ -345,20 +360,44 @@ struct ProcessExecutor: ProcessExecuting {
         let now = DispatchTime.now().uptimeNanoseconds, delta = UInt64(ns)
         return delta <= UInt64.max - now ? DispatchTime(uptimeNanoseconds: now + delta) : .distantFuture
     }
-
-    private func isBrokenPipe(_ error: any Error) -> Bool {
-        var current: NSError? = error as NSError
-        while let err = current {
-            if err.domain == NSPOSIXErrorDomain, err.code == Int(EPIPE) { return true }
-            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
-        }
-        return false
-    }
 }
 
 private struct ProcessMonitorFailure: Error { let cause: any Error }
 private enum ProcessWaitOutcome { case exited, timedOut, executionDeadlineExceeded, cancelled(any Error) }
-private struct SpawnedProcessExit: Sendable { let reason: Process.TerminationReason; let status: Int32 }
+struct SpawnedProcessExit: Sendable { let reason: Process.TerminationReason; let status: Int32 }
+
+func waitForProcessExit(of pid: pid_t, onWait: () -> Void = {}) throws -> SpawnedProcessExit {
+    // Keep the leader waitable until group signalling and pipe cleanup finish.
+    var unexpectedDelay: TimeInterval = 0.005
+    while true {
+        onWait()
+        var info = siginfo_t()
+        if waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 {
+            if errno == EINTR { continue }
+            throw lastPOSIXError()
+        }
+        if info.si_pid == pid {
+            switch info.si_code {
+            case CLD_EXITED: return SpawnedProcessExit(reason: .exit, status: info.si_status)
+            case CLD_KILLED, CLD_DUMPED: return SpawnedProcessExit(reason: .uncaughtSignal, status: info.si_status)
+            case CLD_STOPPED:
+                // Darwin can return a stop even for WEXITED. Consume only that notification.
+                var stopped = siginfo_t()
+                var result: Int32
+                repeat {
+                    result = waitid(P_PID, id_t(pid), &stopped, WSTOPPED | WNOHANG)
+                } while result == -1 && errno == EINTR
+                if result == 0, stopped.si_pid == pid {
+                    unexpectedDelay = 0.005
+                    continue
+                }
+            default: break
+            }
+        }
+        Thread.sleep(forTimeInterval: unexpectedDelay)
+        unexpectedDelay = min(unexpectedDelay * 2, 0.1)
+    }
+}
 
 private final class SpawnedProcess: @unchecked Sendable {
     let pid: pid_t
@@ -369,7 +408,7 @@ private final class SpawnedProcess: @unchecked Sendable {
         self.pid = pid
         completion.enter()
         Thread.detachNewThread { [self] in
-            let res = Result { try Self.waitForExit(pid) }
+            let res = Result { try waitForProcessExit(of: pid) }
             stored.withLock { $0 = res }
             completion.leave()
         }
@@ -379,48 +418,74 @@ private final class SpawnedProcess: @unchecked Sendable {
     func waitUntilExit() { completion.wait() }
     func result() -> Result<SpawnedProcessExit, any Error> { stored.withLock { $0! } }
 
-    private static func waitForExit(_ pid: pid_t) throws -> SpawnedProcessExit {
+    func reap() {
+        completion.wait()
         var status: Int32 = 0
-        while true {
-            let r = waitpid(pid, &status, 0)
-            if r == pid { break }
-            if r == -1, errno == EINTR { continue }
-            throw lastPOSIXError()
-        }
-        let sig = status & 0o177
-        return sig == 0 ? SpawnedProcessExit(reason: .exit, status: (status >> 8) & 0xff)
-                        : SpawnedProcessExit(reason: .uncaughtSignal, status: sig)
+        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
     }
 }
 
-private final class PipeReader: @unchecked Sendable {
-    private let handle: FileHandle
-    private let maximumBytes: Int?
-    private let state = Mutex<(cancelled: Bool, result: Result<Data, any Error>?)>((false, nil))
+private func configurePipeDescriptor(_ fd: Int32) throws {
+    let flags = fcntl(fd, F_GETFL)
+    guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1,
+          fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else { throw lastPOSIXError() }
+}
 
-    init(handle: FileHandle, capture: ProcessOutputCapture) {
-        self.handle = handle
-        self.maximumBytes = if case let .tail(maxBytes) = capture { maxBytes } else { nil }
+private func waitForPipe(_ fd: Int32, events: Int32, cancellationFD: Int32) throws -> Bool {
+    var descriptors = [pollfd(fd: fd, events: Int16(events), revents: 0),
+                       pollfd(fd: cancellationFD, events: Int16(POLLIN), revents: 0)]
+    while poll(&descriptors, 2, -1) == -1 {
+        if errno != EINTR { throw lastPOSIXError() }
     }
+    // After every writer closes, only finite buffered output remains. Preserve it on cancellation.
+    if events == POLLIN, descriptors[0].revents & Int16(POLLHUP) != 0 { return true }
+    return descriptors[1].revents == 0
+}
 
-    func readToEnd() {
-        var storage = Data()
-        let result: Result<Data, any Error>
-        do {
-            while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: 64 * 1_024) }), !chunk.isEmpty {
-                storage.append(chunk)
-                if let max = maximumBytes, storage.count > max, storage.count - max >= max { storage = Data(storage.suffix(max)) }
-            }
-            if let max = maximumBytes, storage.count > max { storage = Data(storage.suffix(max)) }
-            result = .success(storage)
-        } catch {
-            if let max = maximumBytes, storage.count > max { storage = Data(storage.suffix(max)) }
-            result = state.withLock { $0.cancelled ? .success(storage) : .failure(error) }
+private func readProcessOutput(from handle: FileHandle, capture: ProcessOutputCapture, cancellationFD: Int32) throws -> Data {
+    defer { try? handle.close() }
+    let fd = handle.fileDescriptor
+    let maximumBytes: Int? = if case let .tail(maxBytes) = capture { maxBytes } else { nil }
+    var storage = Data()
+    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    while try waitForPipe(fd, events: POLLIN, cancellationFD: cancellationFD) {
+        let count = Darwin.read(fd, &buffer, buffer.count)
+        if count == 0 { break }
+        if count < 0 {
+            if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            throw lastPOSIXError()
         }
-        try? handle.close()
-        state.withLock { $0.result = result }
+        buffer.withUnsafeBufferPointer {
+            let bytes = $0.prefix(count)
+            if let maximumBytes, count >= maximumBytes {
+                storage = Data(bytes.suffix(maximumBytes))
+            } else {
+                storage.append(UnsafeBufferPointer(rebasing: bytes))
+                if let maximumBytes, storage.count > maximumBytes, storage.count - maximumBytes >= maximumBytes {
+                    storage = Data(storage.suffix(maximumBytes))
+                }
+            }
+        }
     }
+    if let maximumBytes, storage.count > maximumBytes { return Data(storage.suffix(maximumBytes)) }
+    return storage
+}
 
-    func result() -> Result<Data, any Error> { state.withLock { $0.result! } }
-    func cancel() { state.withLock { $0.cancelled = true }; try? handle.close() }
+private func writeProcessInput(_ input: Data, to handle: FileHandle, cancellationFD: Int32) throws {
+    defer { try? handle.close() }
+    let fd = handle.fileDescriptor
+    try input.withUnsafeBytes { bytes in
+        guard let base = bytes.baseAddress else { return }
+        var offset = 0
+        while offset < bytes.count {
+            guard try waitForPipe(fd, events: POLLOUT, cancellationFD: cancellationFD) else { return }
+            let count = Darwin.write(fd, base + offset, bytes.count - offset)
+            if count < 0 {
+                if errno == EPIPE { return }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                throw lastPOSIXError()
+            }
+            offset += count
+        }
+    }
 }

@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,13 +17,16 @@ import (
 	"github.com/actions/scaleset/listener"
 )
 
-// The upstream listener deliberately strips cancellation while acknowledging messages and acquiring jobs.
+// The upstream listener deliberately strips cancellation while acknowledging
+// messages and acquiring jobs. Bind those calls back to their worker's lifetime.
 type shutdownAwareListenerClient struct {
 	listener.Client
 	lifetime context.Context
+	loop     *coordinatorLoop
+	pending  *scaleset.RunnerScaleSetMessage
 }
 
-func (c shutdownAwareListenerClient) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func (c *shutdownAwareListenerClient) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.lifetime, cancel)
 	if c.lifetime.Err() != nil {
@@ -29,16 +35,51 @@ func (c shutdownAwareListenerClient) requestContext(ctx context.Context) (contex
 	return ctx, func() { stop(); cancel() }
 }
 
-func (c shutdownAwareListenerClient) DeleteMessage(ctx context.Context, id int) error {
+// The SDK reads and acknowledges one message at a time on the listener goroutine.
+func (c *shutdownAwareListenerClient) GetMessage(ctx context.Context, lastID, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
+	msg, err := c.Client.GetMessage(ctx, lastID, capacity)
+	c.pending = nil
+	if err == nil && msg != nil && (len(msg.JobStartedMessages) != 0 || len(msg.JobCompletedMessages) != 0) {
+		c.pending = msg
+	}
+	return msg, err
+}
+
+func (c *shutdownAwareListenerClient) DeleteMessage(ctx context.Context, id int) error {
 	ctx, cancel := c.requestContext(ctx)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if msg := c.pending; msg != nil && msg.MessageID == id {
+		err := c.loop.enqueue(c.loop.jobEvents, coordinatorCall{ctx: ctx, run: func(ctx context.Context) error {
+			worker := c.loop.worker
+			for _, job := range msg.JobStartedMessages {
+				if err := worker.recordStart(job); err != nil {
+					return err
+				}
+			}
+			for _, job := range msg.JobCompletedMessages {
+				if err := worker.recordCompletion(job); err != nil {
+					return err
+				}
+			}
+			return nil
+		}})
+		if err != nil {
+			return err
+		}
+	}
+	if err := c.lifetime.Err(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return c.Client.DeleteMessage(ctx, id)
 }
 
-func (c shutdownAwareListenerClient) AcquireJobs(ctx context.Context, ids []int64) ([]int64, error) {
+func (c *shutdownAwareListenerClient) AcquireJobs(ctx context.Context, ids []int64) ([]int64, error) {
 	ctx, cancel := c.requestContext(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -48,13 +89,16 @@ func (c shutdownAwareListenerClient) AcquireJobs(ctx context.Context, ids []int6
 }
 
 type platformCoordinator struct {
-	cancel     context.CancelFunc
-	store      *stateStore
-	loop       *coordinatorLoop
-	session    listenerSession
-	messages   *listener.Listener
-	scaleSetID int
-	newSession func(context.Context) (listenerSession, error)
+	initialize         func(context.Context, *state) error
+	cancel             context.CancelFunc
+	store              *stateStore
+	loop               *coordinatorLoop
+	session            listenerSession
+	messages           *listener.Listener
+	scaleSetID         int
+	newSession         func(context.Context) (listenerSession, error)
+	startupJournalErr  error
+	pendingInitialSave bool
 }
 
 type listenerSession interface {
@@ -83,37 +127,59 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 			closeCoordinators(p)
 		}
 	}()
-	saved, err := store.load(cfg)
+	saved, err := p.loadState(cfg, recoverOnly)
 	if err != nil {
 		return nil, err
 	}
-	worker, err := newQueueWorker(saved, store, token, maxFallbackRunners)
-	if err != nil {
+	p.initialize = func(ctx context.Context, saved *state) error {
+		return p.initializeLoop(ctx, saved, token, recoverOnly, maxFallbackRunners)
+	}
+	if err := p.initialize(ctx, saved); err != nil {
 		return nil, err
+	}
+	return p, nil
+}
+
+func (s *stateStore) dropOffers(saved *state) error {
+	// An offered lease has never reached registration. A Mac holding an old
+	// offer will get a rejection and poll again after reconnection.
+	// Always persist and sync so startup and supervisor reload establish a
+	// durability barrier before serving or acknowledging work.
+	next := *saved
+	next.Leases = maps.Clone(saved.Leases)
+	for name, l := range next.Leases {
+		if l.Local != nil && l.Local.Phase == localOffered && !l.CleanupIntent {
+			delete(next.Leases, name)
+		}
+	}
+	if err := s.save(&next); err != nil {
+		return &journalWriteError{err}
+	}
+	*saved = next
+	return nil
+}
+
+func (p *platformCoordinator) initializeLoop(ctx context.Context, saved *state, token string, recoverOnly bool, maxFallbackRunners int) error {
+	worker, err := newQueueWorker(saved, p.store, token, maxFallbackRunners)
+	if err != nil {
+		return err
+	}
+	var sessionClient *scaleset.Client
+	cfg := saved.Config
+	if !recoverOnly {
+		// Session setup can overlap device requests; keep its SDK client independent.
+		sessionClient, err = newScaleSetClient("https://github.com/"+cfg.Repository, token)
+		if err != nil {
+			return &sdkError{"initialize session client", err}
+		}
+		worker.demandUnavailable = true
 	}
 	loopContext, cancel := context.WithCancel(ctx)
 	p.cancel, p.loop = cancel, newCoordinatorLoop(loopContext, worker)
 	if recoverOnly {
-		return p, nil
+		return nil
 	}
-	droppedOffer := false
-	for name, l := range saved.Leases {
-		if l.Local != nil && l.Local.Phase == localOffered && !l.CleanupIntent {
-			delete(saved.Leases, name)
-			droppedOffer = true
-		}
-	}
-	if droppedOffer {
-		if err := store.save(saved); err != nil {
-			return nil, &journalWriteError{err}
-		}
-	}
-	worker.demandUnavailable = true
 	savedID, owner := saved.ScaleSetID, saved.Owner
-	sessionClient, err := newScaleSetClient("https://github.com/"+cfg.Repository, token)
-	if err != nil {
-		return nil, &sdkError{"initialize session client", err}
-	}
 	p.newSession = func(ctx context.Context) (listenerSession, error) {
 		if p.scaleSetID == 0 {
 			id, err := ensurePlatformScaleSet(ctx, sessionClient, cfg, savedID)
@@ -130,7 +196,7 @@ func openPlatformCoordinator(ctx context.Context, cfg config, directory, token s
 		}
 		return sessionClient.MessageSessionClient(ctx, p.scaleSetID, owner)
 	}
-	return p, nil
+	return nil
 }
 
 func (p *platformCoordinator) recordScaleSetID(ctx context.Context, id int) error {
@@ -187,24 +253,39 @@ func (p *platformCoordinator) close(ctx context.Context) {
 	}
 }
 
-func (p *platformCoordinator) closeSession(ctx context.Context) {
-	if p.session == nil {
-		return
+func isSessionNotFound(err error) bool {
+	// Inspect only the SDK's leading request/status metadata, ignoring the appended response body.
+	prefix, _, ok := strings.Cut(err.Error(), "):")
+	if !ok {
+		return false
 	}
-	if err := p.session.Close(ctx); err != nil {
-		slog.Error("Close scale set session", "error", &sdkError{"close message session", err})
-	} else {
-		p.session = nil
+	reqPart, meta, ok := strings.Cut(prefix, " failed(")
+	if !ok || !strings.HasPrefix(reqPart, "request DELETE ") || !strings.Contains(reqPart, "/sessions/") {
+		return false
 	}
+	return strings.HasPrefix(meta, `status="404 `) || strings.HasPrefix(meta, `status="404"`)
 }
 
-func (p *platformCoordinator) closeSessionWithTimeout(parent context.Context) {
+func (p *platformCoordinator) closeSession(ctx context.Context) error {
 	if p.session == nil {
-		return
+		return nil
+	}
+	err := p.session.Close(ctx)
+	if err == nil || isSessionNotFound(err) {
+		p.session = nil
+		return nil
+	}
+	slog.Error("Close scale set session", "error", &sdkError{"close message session", err})
+	return err
+}
+
+func (p *platformCoordinator) closeSessionWithTimeout(parent context.Context) error {
+	if p.session == nil {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, listenerRetryDelay)
 	defer cancel()
-	p.closeSession(ctx)
+	return p.closeSession(ctx)
 }
 
 func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
@@ -216,7 +297,12 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	defer worker.device.forget(worker.state.Owner)
 	logger := worker.logger.With("local_only", worker.state.Config.LocalOnly, "fallback", worker.state.Config.Fallback)
 	done := make(chan error, 1)
-	go func() { done <- p.loop.run(); p.cancel() }()
+	go func() {
+		err := p.loop.run()
+		worker.device.suspend(worker.state.Owner)
+		p.cancel()
+		done <- err
+	}()
 	err := p.listen(logger)
 	p.cancel()
 	loopErr := <-done
@@ -232,16 +318,118 @@ func (p *platformCoordinator) run(ctx context.Context, recoverOnly bool) error {
 	return nil
 }
 
+func (c *coordinator) permanentlyDrained() bool {
+	return c.paused != nil && !c.verificationPaused() && len(c.state.Leases) == 0
+}
+
+// Each run joins its loop before the supervisor reads the journal or replaces the route.
+func (p *platformCoordinator) supervise(ctx context.Context, router *deviceRouter) error {
+	delay := listenerRetryDelay
+	for {
+		var err error
+		started := time.Now()
+		if p.startupJournalErr != nil {
+			err, p.startupJournalErr = p.startupJournalErr, nil
+		} else {
+			err = p.run(ctx, false)
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		previous := p.loop.worker
+		if !isJournalWrite(err) {
+			if previous.permanentlyDrained() && errors.Is(err, previous.paused) {
+				router.finishDrained(previous)
+			}
+			return err
+		}
+		router.suspend(previous.state.Owner)
+		if time.Since(started) >= listenerMaximumRetryDelay {
+			delay = listenerRetryDelay
+		}
+		for {
+			previous.logger.Warn("Queue suspended until journal reload", "retry_delay", delay, "error", err)
+			if err := waitForRetry(ctx, delay); err != nil {
+				return err
+			}
+			delay = nextBackoff(delay, listenerRetryDelay, listenerMaximumRetryDelay)
+			err = p.reload(ctx, router, previous)
+			if err == nil {
+				break
+			}
+		}
+		worker := p.loop.worker
+		if worker.permanentlyDrained() {
+			p.cancel()
+			router.finishDrained(worker)
+			if ctx.Err() == nil {
+				p.closeSessionWithTimeout(context.Background())
+			}
+			return worker.paused
+		}
+	}
+}
+
+func (p *platformCoordinator) reload(ctx context.Context, router *deviceRouter, previous *coordinator) error {
+	prevState := previous.state
+	saved, err := p.store.read()
+	if err != nil {
+		if !p.pendingInitialSave || prevState.ScaleSetID != 0 || !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		saved = &state{Config: prevState.Config, Owner: prevState.Owner}
+	} else if p.pendingInitialSave && !saved.Config.sameRoute(prevState.Config) {
+		if err := saved.validateRouteChange(prevState.Config); err != nil {
+			return err
+		}
+		saved.Config = prevState.Config
+	}
+	if saved.Owner != prevState.Owner || !saved.Config.sameRoute(prevState.Config) || (prevState.ScaleSetID != 0 && saved.ScaleSetID != prevState.ScaleSetID) {
+		return errors.New("saved journal belongs to a different queue")
+	}
+	for name, observed := range previous.observedExpired {
+		if l := saved.Leases[name]; l != nil && l.Local.awaitingStart() && l.Local.Expires.Equal(observed) {
+			l.Local.Expires = expiredSentinel
+		}
+	}
+	if pending := previous.pendingCleanupIntent; pending != nil {
+		if l := saved.Leases[pending.Name]; l != nil && l.Local == nil && !l.CleanupIntent {
+			l.CleanupIntent = true
+			l.Conclusion = pending.Conclusion
+		}
+	}
+	if err := p.store.dropOffers(saved); err != nil {
+		return err
+	}
+	p.pendingInitialSave = false
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.scaleSetID, p.messages = 0, nil
+	if err := p.initialize(ctx, saved); err != nil {
+		return err
+	}
+	p.loop.worker.carryRuntimeLimits(previous)
+	if err := router.rebind(p.loop); err != nil {
+		p.cancel()
+		return err
+	}
+	return nil
+}
+
 func (p *platformCoordinator) openMessages(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := p.closeSessionWithTimeout(ctx); err != nil {
+		return &sdkError{"close message session", err}
 	}
 	session, err := p.newSession(ctx)
 	if err != nil {
 		return &sdkError{"open message session", err}
 	}
 	p.session = session
-	p.messages, err = listener.New(shutdownAwareListenerClient{Client: session, lifetime: p.loop.ctx}, listener.Config{ScaleSetID: p.scaleSetID, MaxRunners: maximumAssignments})
+	p.messages, err = listener.New(&shutdownAwareListenerClient{Client: session, lifetime: p.loop.ctx, loop: p.loop}, listener.Config{ScaleSetID: p.scaleSetID, MaxRunners: maximumAssignments})
 	return err
 }
 
@@ -282,7 +470,6 @@ func (p *platformCoordinator) listen(logger *slog.Logger) error {
 			return err
 		}
 		delay = nextBackoff(delay, listenerRetryDelay, listenerMaximumRetryDelay)
-		p.closeSessionWithTimeout(ctx)
 	}
 }
 
