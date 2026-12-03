@@ -446,7 +446,14 @@ func (c *coordinator) probeStaleLocal(ctx context.Context) (bool, error) {
 	now := time.Now()
 	for name, l := range c.state.Leases {
 		local := l.Local
-		if local == nil || local.Phase != localIssued || !local.JobStarted || local.JobCompleted || local.Fenced || l.CleanupIntent {
+		if local == nil || l.CleanupIntent {
+			continue
+		}
+		// A lookup can occupy the coordinator for the entire acceptance window.
+		if local.Phase == localOffered && !local.expired() {
+			return false, nil
+		}
+		if local.Phase != localIssued || !local.JobStarted || local.JobCompleted || local.Fenced {
 			continue
 		}
 		after, known := c.localProbeAfter[name]

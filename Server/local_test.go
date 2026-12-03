@@ -547,6 +547,33 @@ func TestAcceptedExpiryRechecksDemandWithoutAnotherCallback(t *testing.T) {
 	}
 }
 
+func TestStaleLocalProbeWaitsForOutstandingOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, w, _ := concurrentFixture(t, 2)
+		w.assignedJobs = 2
+		started, offer := issuedWithSiblingOffer(t, c, 2)
+		mustJobStarted(t, c, started.Runner, c.state.Leases[started.Runner].RunnerID, 0)
+		c.localProbeAfter[started.Runner] = time.Now()
+		var probed string
+		w.onGetRunner = func(ctx context.Context, name string) (*scaleset.RunnerReference, error) {
+			probed = name
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		loop, router := startLoop(t, c)
+		accepted := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			time.Sleep(time.Second)
+			accepted <- requestDevice(router.deviceHandler(testToken), "accept", requestFor(offer))
+		}()
+		mustLoopDemand(t, loop, 2)
+		response := <-accepted
+		mustf(t, response.Code == http.StatusOK, "timely acceptance returned HTTP %d: %s", response.Code, response.Body.String())
+		mustLoopDemand(t, loop, 2)
+		must(t, probed == started.Runner, "stale runner was not probed after acceptance")
+	})
+}
+
 func TestStrandedStartedLeaseRequiresConfirmedAbsence(t *testing.T) {
 	for _, result := range []string{"absent", "present", "lookup failure"} {
 		t.Run(result, func(t *testing.T) {
