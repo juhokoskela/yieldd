@@ -523,9 +523,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     #expect(events.withLock { $0 }.prefix(4).allSatisfy { $0.hasPrefix("abort-") })
 
     // 2. Foreground sleep coordinator aborts, severs, holds across sleep, 30s after wake
-    let now = Mutex<TimeInterval>(0)
-    let coord = ConnectedSleepCoordinator(currentMonotonicTime: { now.withLock { $0 } })
-    let auth = ConnectedExecutionAuthorization(renewWithMetadata: { _, _ in .init(shouldContinue: true) }, checkCancellation: {})
+    let foreground = try AgentControlFixture()
+    let coord = foreground.control.sleepCoordinator
+    coord.setStateCallbacks(onWillSleep: nil, onDidWake: nil)
+    let auth = ConnectedExecutionAuthorization { _, _ in throw TestFailure.unexpectedBackendCall } checkCancellation: {}
     let severed = Mutex(false)
     coord.register(worker: "linux-0", handler: .init(
         abort: { auth.abort(reason: $0, expectedRunner: $1) }, severNetwork: { _ in severed.withLock { $0 = true } }, applyCPUQuota: { _, _ in }))
@@ -534,10 +535,10 @@ func sleepCoordinatorOrderingWakeHoldDownNonBlockingPowerAndReclaimUUID() throws
     coord.handleSystemWillSleep()
     #expect(severed.withLock { $0 } && coord.isPausedForWake() && !coord.beginAssignment())
     #expect(throws: ConnectedExecutionError.sleepInterrupted) { try auth.check() }
-    now.withLock { $0 += 3600 }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(3600); #expect(coord.isPausedForWake() && !coord.beginAssignment())
     coord.handleSystemDidWake()
-    now.withLock { $0 += 15 }; #expect(coord.isPausedForWake() && !coord.beginAssignment())
-    now.withLock { $0 += 16 }; #expect(!coord.isPausedForWake() && coord.beginAssignment())
+    foreground.advance(15); #expect(coord.isPausedForWake() && !coord.beginAssignment())
+    foreground.advance(16); #expect(!coord.isPausedForWake() && coord.beginAssignment())
 
     // 3. Sleep handler never blocks on slow powerStatus()
     let temp = try TempDirectory(prefix: "sleep-nonblock")
