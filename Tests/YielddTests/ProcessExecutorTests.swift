@@ -22,7 +22,7 @@ func monitoredProcessPropagatesRelayFailureInsteadOfCancellation() throws {
         }
     })
     #expect(!isCancellation(error))
-    #expect(!processGroupExists(try #require(recordedPID(at: pidURL))))
+    #expect(waitForProcessGroupExit(try #require(recordedPID(at: pidURL))))
 }
 
 @Test
@@ -256,16 +256,16 @@ private func recordedPID(at url: URL) -> Int32? {
     (try? String(contentsOf: url, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
 }
 
-private func processGroupExists(_ pgid: Int32) -> Bool {
-    Darwin.kill(-pgid, 0) == 0 || errno == EPERM
-}
-
-private func waitForProcessGroupExit(_ pgid: Int32) -> Bool {
-    // waitpid reaps the group leader. Its orphaned children can still be exiting after SIGKILL.
-    let deadline = ContinuousClock.now + .seconds(1)
-    while processGroupExists(pgid) {
-        guard ContinuousClock.now < deadline else { return false }
-        usleep(1_000)
+private func waitForProcessGroupExit(_ pid: pid_t) -> Bool {
+    var info = siginfo_t()
+    guard waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1, errno == ECHILD else {
+        return false
     }
-    return true
+    // The executor reaps the leader itself. launchd reaps orphaned descendants asynchronously.
+    let deadline = ContinuousClock.now + .seconds(1)
+    repeat {
+        if Darwin.kill(-pid, 0) == -1 && errno == ESRCH { return true }
+        Thread.sleep(forTimeInterval: 0.005)
+    } while ContinuousClock.now < deadline
+    return false
 }
