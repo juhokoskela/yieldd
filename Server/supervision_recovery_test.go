@@ -275,6 +275,65 @@ func failJournalSave(c *coordinator, store *stateStore, afterRename bool, fail f
 	}
 }
 
+func TestDueHostedCleanupRetractsKnownLocalSurplus(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		count, wantRenewals               int
+		unavailable, refresh, failCleanup bool
+	}{
+		{name: "zero demand"},
+		{name: "one job", count: 1, wantRenewals: 1},
+		{name: "unavailable demand", unavailable: true, wantRenewals: 2},
+		{name: "positive demand needs refresh", count: 1, refresh: true, wantRenewals: 2},
+		{name: "failed hosted deletion", failCleanup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, store := concurrentFixture(t, 2)
+			w.assignedJobs = 3
+			reqs := issueSlots(t, c, 2, 3)
+			mustDemand(t, c, 3)
+			hosted := w.runner.Name
+			must(t, w.dispatched == 1 && c.state.Leases[hosted].Local == nil, "missing hosted runner")
+			noErr(t, c.assigned(hosted).beginCleanup("success"))
+			if tc.failCleanup {
+				failJournalSave(c, store, false, func(s *state) bool { return s.Leases[hosted] == nil })
+			}
+			c.demandUnavailable, c.refreshDemand = tc.unavailable, tc.refresh
+			w.demandErr = errors.New("statistics unavailable")
+			reads := w.demandCalls
+			_, err := c.HandleDesiredRunnerCount(t.Context(), tc.count)
+			if tc.failCleanup {
+				must(t, isJournalWrite(err) && errors.Is(err, syscall.ENOSPC), "expected failed hosted deletion", err)
+				p := testPlatform(t, t.Context(), c, &controlledMessages{})
+				defer func() { p.cancel() }()
+				p.store = store
+				reloadWithDemand(p, w, tc.count)
+				noErr(t, p.reload(t.Context(), mustRouter(t, p.loop), c))
+				c = p.loop.worker
+			} else {
+				noErr(t, err)
+				must(t, c.state.Leases[hosted] == nil, "hosted cleanup did not finish")
+			}
+			must(t, w.demandCalls == reads, "hosted cleanup waited for a demand read")
+			saved, err := store.read()
+			noErr(t, err)
+			renewed := 0
+			for _, req := range reqs {
+				allowed := mustRenew(t, c, req).Continue
+				must(t, allowed == !saved.Leases[req.Runner].Local.Expires.Equal(expiredSentinel), "renewal disagreed with the journal", req.Slot)
+				if allowed {
+					renewed++
+				}
+			}
+			mustf(t, renewed == tc.wantRenewals, "%d idle runners renewed, want %d", renewed, tc.wantRenewals)
+			if tc.failCleanup {
+				w.busy = true
+				must(t, mustRenew(t, c, reqs[0]).Continue && c.state.Leases[reqs[0].Runner].Local.JobStarted, "confirmed busy runner did not renew after reload")
+			}
+		})
+	}
+}
+
 func TestHostedCleanupStopsAtFirstFailedIntent(t *testing.T) {
 	c, world, store := multipleFallbackFixture(t, 3)
 	demandN(t, c, 3, 3)

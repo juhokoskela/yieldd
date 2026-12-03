@@ -454,16 +454,9 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		c.device.setVerifying(c.state.Owner, true)
 		defer c.device.setVerifying(c.state.Owner, false)
 	}
-	if a := c.nextHostedCleanup(); a != nil {
-		done, err := a.finishCleanup(ctx, false)
-		if err == nil && done && c.paused != nil && !c.verificationPaused() && len(c.state.Leases) == 0 {
-			return c.paused
-		}
-		if c.nextHostedCleanup() != nil || (err == nil && (!done || count > 0 && !c.demandUnavailable)) {
-			c.device.redrive(c.state.Owner)
-		}
-		return err
-	}
+	// Revoke grants for known surplus before hosted cleanup can fail. Demand
+	// that still needs a provider read waits until cleanup has run.
+	hostedCleanup := c.nextHostedCleanup()
 	completed, hostedCleanupAttempted, hostedCleanupCompleted, hostedProvisioned, verificationPending := false, false, false, false, false
 	retryLater := c.verificationPaused() && time.Now().Before(c.verificationRetryAt)
 	var unverifiedRunners []string
@@ -473,8 +466,10 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		c.demandRetryAt = time.Time{}
 	}
 	fullHosted := c.state.Config.DeviceID == "" && c.fallbackFull()
+	canUseCount := !c.demandUnavailable && (c.paused == nil || count == 0)
+	needsRefresh := canUseCount && count > 0 && !fullHosted && (c.needsDemandRefresh() || !c.demandRetryAt.IsZero())
 	demandRefreshed := false
-	if count > 0 && !fullHosted && !c.demandUnavailable && c.paused == nil && (c.needsDemandRefresh() || !c.demandRetryAt.IsZero()) {
+	if needsRefresh && hostedCleanup == nil {
 		var err error
 		if count, err = c.readPlacementDemand(ctx); err != nil {
 			return err
@@ -490,7 +485,7 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		}
 	}
 	var surplus map[string]bool
-	if !c.demandUnavailable && c.demandRetryAt.IsZero() && (c.paused == nil || count == 0) {
+	if canUseCount && c.demandRetryAt.IsZero() && (!needsRefresh || demandRefreshed) {
 		surplus = c.surplusAssignments(count, false)
 		var idle []string
 		for name := range surplus {
@@ -501,6 +496,16 @@ func (c *coordinator) reconcileAndProvision(ctx context.Context, count int) erro
 		if err := c.retractExpiredLocals(idle); err != nil {
 			return err
 		}
+	}
+	if hostedCleanup != nil {
+		done, err := hostedCleanup.finishCleanup(ctx, false)
+		if err == nil && done && c.paused != nil && !c.verificationPaused() && len(c.state.Leases) == 0 {
+			return c.paused
+		}
+		if c.nextHostedCleanup() != nil || (err == nil && (!done || count > 0 && !c.demandUnavailable)) {
+			c.device.redrive(c.state.Owner)
+		}
+		return err
 	}
 	var runs map[string]*bootstrapRunResult
 	if !retryLater {
