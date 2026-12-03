@@ -278,12 +278,12 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func menuDidClose(_ menu: NSMenu) { openMenu = nil; menuTimer?.invalidate(); menuTimer = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu.highlightedItem != nil else {
+        guard let highlighted = menu.highlightedItem else {
             populateMenu(menu)
             return
         }
         let updated = NSMenu()
-        populateMenu(updated)
+        populateMenu(updated, keeping: highlighted)
         updateTrackedMenu(menu, from: updated)
     }
 
@@ -310,7 +310,7 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
     }
 
-    private func populateMenu(_ menu: NSMenu) {
+    private func populateMenu(_ menu: NSMenu, keeping highlighted: NSMenuItem? = nil) {
         menu.removeAllItems(); menu.autoenablesItems = false
         let running = model.runningCount
         let title = running == 0 ? model.admission : "\(model.admission) · \(running) running"
@@ -339,8 +339,14 @@ final class CompanionDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     menu.addItem(item)
                 }
             }
-            if idleItems.count > 1 {
-                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", id: "idle-runners", items: idleItems))
+            // Moving a highlighted idle runner between the root and a group closes its submenu.
+            if let highlighted, highlighted.representedObject == nil,
+               let index = idleItems.firstIndex(where: { $0.identifier == highlighted.identifier }) {
+                menu.addItem(idleItems.remove(at: index))
+            }
+            let groupID = "idle-runners"
+            if !idleItems.isEmpty, idleItems.count > 1 || highlighted?.identifier?.rawValue == groupID {
+                menu.addItem(submenuItem("Idle Runners (\(idleItems.count))", id: groupID, items: idleItems))
             } else if let item = idleItems.first {
                 menu.addItem(item)
             }

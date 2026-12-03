@@ -7,6 +7,20 @@ import Testing
     override var highlightedItem: NSMenuItem? { item(withTag: Self.selectedTag) }
 }
 
+@MainActor private extension NSMenuItem {
+    func selectSubmenu() throws -> SelectingRunMenu {
+        let original = try #require(submenu)
+        let detail = SelectingRunMenu()
+        for item in original.items {
+            original.removeItem(item)
+            detail.addItem(item)
+        }
+        submenu = detail
+        tag = SelectingRunMenu.selectedTag
+        return detail
+    }
+}
+
 @MainActor @Test
 func companionLinksDistinctRunsAndKeepsSelectionOnTheSameURL() async throws {
     let fixture = try AgentControlFixture(liveClock: true, linuxSlots: 5)
@@ -129,16 +143,9 @@ func companionKeepsOpenSubmenusAcrossSiblingJobPickup(title: String) async throw
     await model.update()
     let menu = SelectingRunMenu(), delegate = CompanionDelegate(model: model)
     delegate.menuNeedsUpdate(menu)
-    let row = try #require(menu.item(withTitle: title)), original = try #require(row.submenu)
-    let detail = SelectingRunMenu()
-    for item in original.items {
-        original.removeItem(item)
-        detail.addItem(item)
-    }
-    row.submenu = detail
+    let row = try #require(menu.item(withTitle: title)), detail = try row.selectSubmenu()
     let child = try #require(detail.items.first(where: { $0.submenu != nil || $0.action != nil }))
     let childMenu = child.submenu
-    row.tag = SelectingRunMenu.selectedTag
     child.tag = SelectingRunMenu.selectedTag
 
     fixture.control.session(worker: "linux-0", state: .jobStarted(runner, workflowRunID: 729))
@@ -150,4 +157,51 @@ func companionKeepsOpenSubmenusAcrossSiblingJobPickup(title: String) async throw
         #expect(child.representedObject as? AgentControlRequest == AgentControlRequest(action: "pause", durationSeconds: 30 * 60))
     }
     #expect(menu.item(withTitle: "Open Run for \(offer.repository)…") != nil)
+}
+
+@MainActor @Test(arguments: [true, false])
+func companionKeepsIdleRunnerDetailsOpenWhenTheIdleCountCrossesTwo(initiallyGrouped: Bool) async throws {
+    let fixture = try AgentControlFixture(liveClock: true, linuxSlots: 2), control = fixture.control
+    let neighbor = testOffer()
+    if !initiallyGrouped { try #require(control.beginAssignment(worker: "linux-0", offer: neighbor)) }
+    let model = CompanionModel { try control.request($0) }
+    await model.update()
+    let menu = SelectingRunMenu(), delegate = CompanionDelegate(model: model)
+    delegate.menuNeedsUpdate(menu)
+    let workers = if initiallyGrouped {
+        try #require(menu.item(withTitle: "Idle Runners (2)")).selectSubmenu()
+    } else {
+        menu
+    }
+    let row = try #require(workers.item(withTitle: "Linux · Slot 2")), detail = try row.selectSubmenu()
+    let copy = try #require(detail.item(withTitle: "Copy Runner Details"))
+    copy.tag = SelectingRunMenu.selectedTag
+
+    if initiallyGrouped {
+        try #require(control.beginAssignment(worker: "linux-0", offer: neighbor))
+    } else {
+        control.finishAssignment(worker: "linux-0")
+    }
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    if initiallyGrouped {
+        #expect(menu.item(withTitle: "Idle Runners (1)")?.submenu === workers)
+        #expect(workers.items == [row])
+    }
+    #expect(row.menu === workers && row.submenu === detail && detail.item(withTitle: "Copy Runner Details") === copy)
+
+    let reopened = NSMenu()
+    delegate.menuNeedsUpdate(reopened)
+    if initiallyGrouped {
+        #expect(reopened.item(withTitle: "Linux · Slot 2") != nil)
+    } else {
+        #expect(reopened.item(withTitle: "Idle Runners (2)")?.submenu?.item(withTitle: "Linux · Slot 2") != nil)
+    }
+
+    let assignment = testOffer(runner: testRunnerSecond, slot: 1)
+    try #require(control.beginAssignment(worker: "linux-1", offer: assignment))
+    await model.update(); delegate.menuNeedsUpdate(menu)
+    let active = try #require(menu.item(withTitle: "Linux · Slot 2"))
+    let newCopy = try #require(active.submenu?.item(withTitle: "Copy Runner Details"))
+    #expect(menu.highlightedItem == nil && active !== row && newCopy !== copy)
+    #expect((newCopy.representedObject as? String)?.contains(assignment.runner) == true)
 }
